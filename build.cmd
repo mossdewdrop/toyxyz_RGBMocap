@@ -52,6 +52,16 @@ if /i "%~1"=="--generator" ( set "GENERATOR=%~2" & shift & shift & goto parse )
 if /i "%~1"=="--arch" ( set "ARCH=%~2" & shift & shift & goto parse )
 if /i "%~1"=="--clean" ( set "CLEAN=1" & shift & goto parse )
 if /i "%~1"=="--no-install" ( set "INSTALL=0" & shift & goto parse )
+rem A bare argument is the ONNX Runtime package root; anything else starting
+rem with a dash is a typo.
+set "ARG=%~1"
+if "!ARG:~0,1!"=="-" goto unknown_option
+if not "%ORT_ARG%"=="" goto unknown_option
+set "ORT_ARG=!ARG!"
+shift
+goto parse
+
+:unknown_option
 echo unknown option: %~1 1>&2
 goto usage_error
 :parsed

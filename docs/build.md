@@ -215,6 +215,7 @@ pkill -f 'sam_servic[e]'
 |---|---|
 | `ONNX Runtime was not found: .../include/onnxruntime_cxx_api.h is missing` | Pass the package root, or export `ORT_DIR`, or unpack it as `sdk/onnxruntime`. |
 | Services run but the job takes 3–4× longer, logs mention the CPU provider | `onnxruntime_providers_cuda` is not beside the executable, or on Linux the CUDA/cuDNN libraries are not on the loader path. Check `LD_LIBRARY_PATH` / `CUDA_PATH`. |
+| `LoadLibrary failed with error 126` for `onnxruntime_providers_cuda.dll` | The provider is there but *its* dependencies are not: cuDNN ships its DLLs in a versioned subfolder (`CUDNN\v9.5\bin\12.x`) that a plain `PATH` does not cover. Copy `cudart64_*`, `cublas64_*`, `cublasLt64_*` and `cudnn*64_9.dll` into the executable's folder, or into `runtime_cuda/` at the application root — both are searched first. |
 | TensorRT paths never engage | The provider library is missing, or `LD_LIBRARY_PATH` in `dist/.env` does not point at the TensorRT `libs` folder (see the performance notes). The fallback is silent. |
 | `PkgConfig::AV` not found (Linux) | Install `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`, or set `PKG_CONFIG_PATH`. |
 | `The Kimodo sources are missing` | `third_party/KimodoMotionCorrection` was not checked out. |
