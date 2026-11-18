@@ -1,0 +1,24 @@
+# Build output and the installed layout
+native_engine/build_gpu/
+dist/
+
+# Data, not source: exported ONNX graphs and body models are installed separately
+models/
+# Downloaded third-party packages (the ONNX Runtime build, for one)
+sdk/
+_legacy_python/
+
+# Per-project working data (sources, caches, generated stages)
+projects/
+
+# The SMPL-H body model is licensed separately and is installed, not committed
+third_party/FlowHMR/assets/body_models/
+
+# Editor/IDE noise
+.vs/
+*.user
+*.suo
+
+# Python bytecode from the validation checks
+__pycache__/
+*.pyc

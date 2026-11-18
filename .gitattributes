@@ -1,0 +1,5 @@
+# The tree is checked out on Windows and Linux and the same bytes must land on
+# both: build.sh has to keep its LF shebang, and the Python exporters are compared
+# against the reference tree by hash. Disable newline translation, as the project
+# root already does for its own manifests.
+* -text

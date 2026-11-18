@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RGB MoCap</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="workspace">
+  <nav class="menubar" id="menubar">
+    <div class="menu-root">
+      <button class="menu-button" id="menu-file-button" data-menu="file" data-i18n="menu.file">File</button>
+      <div class="menu-panel" id="menu-file" hidden>
+        <button class="menu-item" id="action-open-video" data-i18n="menu.file.openVideo">Open Video…</button>
+        <button class="menu-item" id="action-open-project" data-i18n="menu.file.openProject">Open Project…</button>
+        <button class="menu-item" id="action-import-character" data-i18n="menu.file.importCharacter" data-i18n-note="note.importCharacter" disabled>Import Character…</button>
+        <hr>
+        <button class="menu-item" id="action-save-as" data-i18n="menu.file.saveProjectAs">Save Project As…</button>
+        <button class="menu-item" id="action-export" data-i18n="menu.file.export">Export…</button>
+        <button class="menu-item" id="action-export-preview" data-i18n="menu.file.exportPreview">Export Preview…</button>
+        <hr>
+        <button class="menu-item" id="action-open-folder" data-i18n="menu.file.openProjectFolder">Open Project Folder</button>
+        <button class="menu-item" id="action-exit" data-i18n="menu.file.exit">Exit</button>
+      </div>
+    </div>
+    <div class="menu-root">
+      <button class="menu-button" id="menu-help-button" data-menu="help" data-i18n="menu.help">Help</button>
+      <div class="menu-panel" id="menu-help" hidden>
+        <button class="menu-item" id="action-check-system" data-i18n="menu.help.checkSystem">Check System</button>
+        <button class="menu-item" id="action-controls" data-i18n="menu.help.controls">Controls</button>
+        <hr>
+        <div class="menu-label" data-i18n="menu.help.language">Language</div>
+        <div id="language-menu" class="menu-submenu"></div>
+      </div>
+    </div>
+    <input id="video-input" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" hidden>
+  </nav>
+
+  <header class="workspace-head">
+    <div class="brand">RGB MoCap</div>
+    <div class="head-sep" data-i18n="header.workspace">Motion Workspace |</div>
+    <div id="project-title" class="head-project" data-i18n="header.noProject">Open a video or drop it into the workspace</div>
+    <div id="gpu-status" class="head-gpu"></div>
+  </header>
+
+  <main class="split-outer" id="split-outer">
+    <section class="split-main" id="split-main">
+      <div class="split-inner" id="split-inner">
+        <section class="panel" id="panel-clip">
+          <header class="panel-head">
+            <span class="panel-title" data-i18n="movie.title">Movie Clip</span>
+            <span id="clip-name" class="panel-note clip-name"></span>
+            <span id="clip-fps" class="panel-note" data-i18n="movie.fpsNone">No clip loaded</span>
+            <label class="check"><input id="toggle-overlays" type="checkbox" checked><span data-i18n="movie.overlays">Overlays</span></label>
+          </header>
+          <div class="clip-body">
+            <aside class="people-strip">
+              <div class="people-head">
+                <span data-i18n="people.title">People</span>
+                <span class="help-dot" id="people-help" title="">?</span>
+              </div>
+              <div id="people-list" class="people-list"></div>
+              <select id="take-combo" class="take-combo" hidden></select>
+            </aside>
+            <div class="clip-stage">
+              <video id="clip" muted playsinline preload="auto" hidden></video>
+              <canvas id="clip-overlay" class="clip-overlay" hidden></canvas>
+              <div id="clip-empty" class="stage-empty" data-i18n="header.noProject">Open a video or drop it into the workspace</div>
+            </div>
+          </div>
+          <footer class="panel-foot">
+            <button id="action-find-people" class="button" data-i18n="people.find">Find person</button>
+          </footer>
+        </section>
+
+        <div class="splitter" data-split="inner"></div>
+
+        <section class="panel" id="panel-viewport">
+          <header class="panel-head">
+            <span class="panel-title" data-i18n="viewport.title">3D Viewport</span>
+            <label class="check"><input id="toggle-bones" type="checkbox" checked><span data-i18n="viewport.boneOverlay">Bone Overlay</span></label>
+            <select id="view-combo" class="compact">
+              <option value="perspective" data-i18n="viewport.perspective">Perspective</option>
+              <option value="front" data-i18n="viewport.front">Front</option>
+              <option value="back" data-i18n="viewport.back">Back</option>
+              <option value="right" data-i18n="viewport.right">Right</option>
+              <option value="left" data-i18n="viewport.left">Left</option>
+              <option value="top" data-i18n="viewport.top">Top</option>
+              <option value="bottom" data-i18n="viewport.bottom">Bottom</option>
+              <option value="camera" data-i18n="viewport.cameraPreview" data-i18n-note="note.cameraPreview" disabled>Camera Preview</option>
+            </select>
+            <button id="action-frame-all" class="button small" data-i18n="viewport.frameAll">Frame All</button>
+          </header>
+          <div class="viewport-stage">
+            <canvas id="stage"></canvas>
+            <canvas id="viewport-labels" class="viewport-labels"></canvas>
+            <div id="viewport-empty" class="stage-empty" data-i18n="viewport.noMotion">Reconstruct 3D to see the motion.</div>
+          </div>
+          <footer class="panel-foot toggles">
+            <label class="check" data-i18n-note="note.viewportGrid"><input id="toggle-grid" type="checkbox" checked><span data-i18n="viewport.floorGrid">Floor Grid</span></label>
+            <label class="check" data-i18n-note="note.viewportFloor"><input id="toggle-floor" type="checkbox"><span data-i18n="viewport.correctionFloor">Correction Floor</span></label>
+            <label class="check" data-i18n-note="note.viewportPath"><input id="toggle-path" type="checkbox" checked><span data-i18n="viewport.motionPath">Motion Path</span></label>
+            <label class="check" data-i18n-note="note.viewportLock"><input id="toggle-lock" type="checkbox" checked><span data-i18n="viewport.lock">Lock</span></label>
+            <label class="check" data-i18n-note="note.viewportName"><input id="toggle-names" type="checkbox" checked><span data-i18n="viewport.name">Name</span></label>
+            <label class="check" data-i18n-note="note.cameraOverlay"><input id="toggle-camera" type="checkbox"><span data-i18n="viewport.camera">Cameras</span></label>
+            <label class="check" data-i18n-note="note.viewportFollow"><input id="toggle-follow" type="checkbox" checked><span data-i18n="viewport.follow">Follow Actor</span></label>
+          </footer>
+        </section>
+      </div>
+
+      <div class="splitter" data-split="main"></div>
+
+      <section class="panel" id="panel-timeline">
+        <header class="panel-head">
+          <span class="panel-title" data-i18n="timeline.title">Timeline</span>
+          <span class="help-dot" id="timeline-help" data-i18n-note="note.timeline" title="">?</span>
+          <button id="tl-first" class="button tiny">|&lt;</button>
+          <button id="tl-prev" class="button tiny">&lt;</button>
+          <button id="tl-play" class="button tiny" data-i18n="timeline.play">Play</button>
+          <button id="tl-next" class="button tiny">&gt;</button>
+          <button id="tl-last" class="button tiny">&gt;|</button>
+          <input id="tl-frame" class="frame-spin" type="number" min="0" value="0">
+          <span id="tl-seconds" class="panel-note">0.00 / 0.00 s</span>
+          <select id="tl-speed" class="compact">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2×</option>
+          </select>
+        </header>
+        <div class="timeline-body">
+          <canvas id="timeline"></canvas>
+        </div>
+        <footer class="panel-foot">
+          <span id="timeline-clip" class="panel-note" data-i18n="timeline.clipNone">Clip: no video</span>
+          <button id="action-reset-locks" class="button small" data-i18n="timeline.resetLocks">Reset Locks</button>
+          <button id="action-tl-frame-all" class="button small" data-i18n="timeline.frameAll">Frame All</button>
+          <button id="action-reset-trim" class="button small" data-i18n="timeline.resetTrim">Reset Trim</button>
+        </footer>
+      </section>
+    </section>
+
+    <div class="splitter" data-split="outer"></div>
+
+    <aside class="sidebar" id="sidebar">
+      <section class="side-block">
+        <h3 data-i18n="sidebar.model">AI Motion Model</h3>
+        <select id="model-combo" class="wide">
+          <option value="flowhmr" selected>FlowHMR</option>
+          <option value="exmr" disabled>ExMR</option>
+          <option value="gvhmr" disabled>GVHMR</option>
+          <option value="mamma" disabled>MAMMA</option>
+          <option value="prompthmr" disabled>PromptHMR</option>
+          <option value="pear" disabled>PEAR</option>
+        </select>
+        <p class="side-note" data-i18n="note.models">The C++ engine runs FlowHMR only.</p>
+        <label class="check disabled" data-i18n-note="note.addons"><input type="checkbox" checked disabled><span>HTD Refine</span></label>
+        <label class="check disabled" data-i18n-note="note.addons"><input type="checkbox" checked disabled><span>FootMR</span></label>
+        <label class="check disabled" data-i18n-note="note.addons"><input type="checkbox" checked disabled><span>HandFlow</span></label>
+      </section>
+
+      <section class="side-block">
+        <h3 data-i18n="sidebar.flowhmr">FlowHMR Settings</h3>
+        <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.fastSam">Fast SAM</span></label>
+        <p class="side-note" data-i18n="sidebar.flowAcceleration">Fast SAM Acceleration</p>
+        <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.batch4">Adaptive Batching</span></label>
+        <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.gpuCrop">GPU Hand Crops</span></label>
+        <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.handStride">4-Frame Hand Sampling</span></label>
+        <label class="check"><input type="checkbox" id="toggle-hamer" checked><span data-i18n="sidebar.hamer">HaMeR Finger Refinement</span></label>
+        <label class="side-row"><span data-i18n="sidebar.cameraSampling">Camera / Sampling</span>
+          <select id="flow-sampling" class="wide">
+            <option value="0" data-i18n="sampling.auto">Moving / Unknown - Auto</option>
+            <option value="-1" data-i18n="sampling.static">Static Camera</option>
+            <option value="1" data-i18n="sampling.every1">Every Frame</option>
+            <option value="2" data-i18n="sampling.every2">Every 2 Frames</option>
+            <option value="5" data-i18n="sampling.every5">Every 5 Frames</option>
+            <option value="10" data-i18n="sampling.every10">Every 10 Frames</option>
+            <option value="30" data-i18n="sampling.every30">Every 30 Frames</option>
+          </select>
+        </label>
+        <p class="side-note" id="sampling-hint"></p>
+        <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" disabled><span data-i18n="sidebar.refineCamera">Refine Camera Rotation</span></label>
+      </section>
+
+      <section class="side-block">
+        <h3 data-i18n="sidebar.correction">Motion Correction</h3>
+        <label class="check"><input id="corr-enabled" type="checkbox" checked><span data-i18n="sidebar.enableCorrection">Enable Correction</span></label>
+        <label class="side-row"><span data-i18n="sidebar.mode">Correction Mode</span>
+          <select id="corr-mode" class="wide">
+            <option value="flat" data-i18n="sidebar.modeFlat">Flat Ground</option>
+            <option value="multi_level" data-i18n="sidebar.modeMulti">Multi Level</option>
+          </select>
+        </label>
+        <div class="check-row">
+          <label class="check"><input id="corr-foot" type="checkbox" checked><span data-i18n="sidebar.foot">Foot</span></label>
+          <label class="check"><input id="corr-hand" type="checkbox"><span data-i18n="sidebar.hand">Hand</span></label>
+        </div>
+        <label class="side-row"><span data-i18n="sidebar.preset">Lock Preset</span>
+          <select id="corr-preset" class="wide">
+            <option value="weak" data-i18n="sidebar.presetWeak">Weak</option>
+            <option value="normal" data-i18n="sidebar.presetNormal" selected>Normal</option>
+            <option value="strong" data-i18n="sidebar.presetStrong">Strong</option>
+          </select>
+        </label>
+        <label class="check"><input id="corr-auto-floor" type="checkbox" checked><span data-i18n="sidebar.autoFloor">Auto Floor Height</span></label>
+        <label class="side-row"><span data-i18n="sidebar.floorHeight">Floor Height (World Y)</span>
+          <input id="corr-floor" class="number" type="number" step="0.01" value="0" disabled>
+        </label>
+        <label class="side-row"><span data-i18n="sidebar.pelvis">Pelvis Height Offset (from Auto)</span>
+          <input id="corr-pelvis" class="number" type="number" step="0.01" min="-0.25" max="0.25" value="0">
+        </label>
+        <button id="action-apply-correction" class="button wide" data-i18n="sidebar.applyCorrection">Apply Correction</button>
+      </section>
+
+      <section class="side-block">
+        <h3 data-i18n="sidebar.resources">Processing Resources</h3>
+        <label class="side-row" data-i18n-note="note.resources"><span data-i18n="sidebar.resourceMode">Resource Mode</span>
+          <select id="resource-mode" class="wide">
+            <option value="auto" data-i18n="sidebar.resourceAutomatic">Automatic</option>
+            <option value="low_memory" data-i18n="sidebar.resourceLow">Low Memory</option>
+          </select>
+        </label>
+        <label class="check" data-i18n-note="note.resourceSafety"><input type="checkbox" id="resource-safety" checked><span data-i18n="sidebar.resourceSafety">Resource Safety</span></label>
+      </section>
+
+      <section class="side-block">
+        <h3><span data-i18n="sidebar.models">Models</span> <span id="models-summary" class="side-note"></span></h3>
+        <button id="action-model-manager" class="button wide" data-i18n="sidebar.modelManager">Model Manager</button>
+      </section>
+
+      <section class="side-block actions">
+        <button id="action-analyze" class="button wide" data-i18n-note="note.analyze" hidden data-i18n="sidebar.analyze">Analyze 2D</button>
+        <button id="action-reconstruct" class="button primary wide" data-i18n="sidebar.reconstruct">Reconstruct 3D</button>
+        <button id="action-prepare-preview" class="button wide" data-i18n="sidebar.preparePreview">Prepare Preview</button>
+        <button id="action-cancel" class="button wide" data-i18n="sidebar.cancelJob" disabled>Cancel Job</button>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="foot">
+    <div class="progress"><div id="progress-bar"></div></div>
+    <div class="foot-row">
+      <span id="status" class="status" data-i18n="footer.noProject">No project open</span>
+      <span id="task-info" class="task"></span>
+      <label class="check"><input id="console-toggle" type="checkbox"><span data-i18n="footer.console">Console</span></label>
+    </div>
+    <pre id="console" class="console" hidden data-i18n="footer.logEmpty">No output yet.</pre>
+  </footer>
+
+  <div id="dialogs" class="dialogs"></div>
+
+  <script src="bvh.js"></script>
+  <script src="i18n.js"></script>
+  <script src="lang/en.js"></script>
+  <script src="lang/zh.js"></script>
+  <script src="lang/ja.js"></script>
+  <script src="lang/ko.js"></script>
+  <script src="lang/it.js"></script>
+  <script src="lang/de.js"></script>
+  <script src="lang/fr.js"></script>
+  <script src="lang/es.js"></script>
+  <script src="api.js"></script>
+  <script src="motion.js"></script>
+  <script src="renderer.js"></script>
+  <script src="timeline.js"></script>
+  <script src="people.js"></script>
+  <script src="sidebar.js"></script>
+  <script src="shell.js"></script>
+  <script src="workspace.js"></script>
+</body>
+</html>

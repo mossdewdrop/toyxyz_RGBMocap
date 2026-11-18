@@ -1,0 +1,2269 @@
+// Workspace boot: one project per window, like the original desktop app.
+(function () {
+  "use strict";
+  const t = (key, params) => RGB.I18n.t(key, params);
+  const shell = RGB.Shell;
+  const api = RGB.Api;
+
+  const state = {
+    projectId: "",
+    project: null,
+    motion: null,
+    renderer: null,
+    tracking: null,
+    job: null,
+    jobStartedAt: 0,
+    assets: [],
+    health: null,
+    frame: 0,
+    frames: 0,
+  };
+
+  function totalFrames() {
+    const frames = state.project && state.project.frames ? Number(state.project.frames) : 0;
+    return Math.max(0, frames || state.frames || 0);
+  }
+
+  const elements = {
+    clip: document.getElementById("clip"),
+    clipOverlay: document.getElementById("clip-overlay"),
+    clipEmpty: document.getElementById("clip-empty"),
+    clipFps: document.getElementById("clip-fps"),
+    viewportEmpty: document.getElementById("viewport-empty"),
+    frameSpin: document.getElementById("tl-frame"),
+    seconds: document.getElementById("tl-seconds"),
+    speed: document.getElementById("tl-speed"),
+    play: document.getElementById("tl-play"),
+    timelineClip: document.getElementById("timeline-clip"),
+    progress: document.getElementById("progress-bar"),
+    videoInput: document.getElementById("video-input"),
+  };
+
+  // --- project -----------------------------------------------------------------
+  async function projectDetail(id) {
+    try {
+      return await api.get(`${api.projectPath(id)}`);
+    } catch (problem) {
+      // Older servers only list projects; find it there instead.
+      const list = await api.get("/api/projects");
+      return (list || []).find((entry) => entry.id === id || entry.rel === id) || null;
+    }
+  }
+
+  function describeLabel(project) {
+    if (!project) return t("header.noProject");
+    const take = project.person_frames;
+    const count = take
+      ? Number(take[1]) - Number(take[0])
+      : project.frames;
+    const frames = count ? ` · ${t("header.frames", {count})}` : "";
+    // A take is one window of its project, and saying so beats a path.
+    if (take) {
+      const name = `${t("people.take")} ${Number(take[0]) + 1}–${Number(take[1])}`;
+      return `${projectId(project.id)} · ${name}${frames}`;
+    }
+    return `${project.id}${frames}`;
+  }
+
+  async function refreshProject() {
+    if (!state.projectId) return;
+    const project = await projectDetail(state.projectId);
+    if (!project) return;
+    state.project = project;
+    shell.setProjectTitle(describeLabel(project));
+    shell.state.project = project.id;
+    RGB.People.apply(project);
+    RGB.Timeline.setProject(project, windowRange(project));
+  }
+
+  // The run settings panel: the hand pass, the camera sampling and the provider.
+  function applyRunOptions(body) {
+    if (!body) return;
+    const sampling = document.getElementById("flow-sampling");
+    if (sampling && body.camera_interval !== undefined)
+      sampling.value = String(body.camera_interval);
+    const resources = document.getElementById("resource-mode");
+    if (resources && body.compute_mode !== undefined) resources.value = body.compute_mode;
+    const hamer = document.getElementById("toggle-hamer");
+    if (hamer && body.hamer !== undefined) hamer.checked = Boolean(body.hamer);
+  }
+
+  // The camera and the overlay switches belong to the project, as in the original:
+  // reopening a project restores the view it was left in.
+  const OVERLAY_BOXES = {
+    grid: "toggle-grid", bones: "toggle-bones", correctionFloor: "toggle-floor",
+    motionPath: "toggle-path", locks: "toggle-lock", names: "toggle-names",
+    camera: "toggle-camera", followActor: "toggle-follow",
+  };
+
+  function applyWorkspace(project) {
+    const workspace = project && project.workspace;
+    if (!workspace || !state.renderer) return;
+    const saved = workspace.settings || {};
+    for (const [name, id] of Object.entries(OVERLAY_BOXES)) {
+      if (typeof saved[name] !== "boolean") continue;
+      const box = document.getElementById(id);
+      if (!box) continue;
+      box.checked = saved[name];
+      state.renderer.setOverlay(name, saved[name]);
+    }
+    if (workspace.view) {
+      state.renderer.setCamera(workspace.view);
+      const combo = document.getElementById("view-combo");
+      if (combo && workspace.view.view) combo.value = workspace.view.view;
+    }
+  }
+
+  let workspaceTimer = 0;
+  function saveWorkspace() {
+    if (!state.projectId || !state.renderer) return;
+    window.clearTimeout(workspaceTimer);
+    workspaceTimer = window.setTimeout(async () => {
+      const settings = {};
+      for (const name of Object.keys(OVERLAY_BOXES))
+        settings[name] = Boolean(state.renderer.state.overlays[name]);
+      try {
+        await api.post(`${api.projectPath(state.projectId)}/workspace`,
+                       {view: state.renderer.getCamera(), settings});
+      } catch (problem) {
+        /* a workspace that cannot be saved must not block the viewport */
+      }
+    }, 600);
+  }
+
+  // The actor's colour and name come from the People list, like the original's
+  // body colour and name badge.
+  function applyActorStyle() {
+    if (!state.renderer) return;
+    const project = state.project || {};
+    const people = project.people || [];
+    const active = Number(project.active) || (people[0] && people[0].id) || 1;
+    // The viewport's primary body is the root motion, which belongs to the person
+    // the reconstruction ran as; the active row may be someone else.
+    const owner = Number(project.root_person) || active;
+    const person = people.find((entry) => Number(entry.id) === owner);
+    state.renderer.setBodyColor((person && person.color) || "#b5b5b5");
+    state.renderer.setActorName((person && person.name) || `Person ${owner}`);
+  }
+
+  // Everyone else the operator ticked, drawn beside the active actor: their own
+  // motion, their own mesh and their own colour from the People list.
+  function actorColour(value) {
+    const text = String(value || "").replace("#", "");
+    if (!/^[0-9a-fA-F]{6}$/.test(text)) return [0.42, 0.63, 0.53];
+    const number = parseInt(text, 16);
+    return [((number >> 16) & 255) / 255, ((number >> 8) & 255) / 255, (number & 255) / 255];
+  }
+
+  async function fetchBytes(url) {
+    try {
+      const reply = await fetch(url);
+      return reply.ok ? await reply.arrayBuffer() : null;
+    } catch (problem) {
+      return null;
+    }
+  }
+
+  // A person's own results: the BVH and the surface the reconstruction wrote into
+  // their folder, not the project root.
+  async function loadActor(id, slot) {
+    const base = `${api.projectPath(id)}/people/${slot}`;
+    let parsed = null;
+    try {
+      const reply = await fetch(`${base}/motion.bvh`);
+      if (!reply.ok) return null;
+      parsed = window.BvhView.parseBvh(await reply.text());
+    } catch (problem) {
+      return null;
+    }
+    let surface = null;
+    try {
+      const metadata = await api.get(`${base}/motion_mesh.json`);
+      if (metadata && metadata.vertices) {
+        const [vertices, faces] = await Promise.all([
+          fetchBytes(`${base}/${metadata.vertices}`),
+          fetchBytes(`${base}/${metadata.triangles}`),
+        ]);
+        if (vertices && faces)
+          surface = {metadata, vertices: new Float32Array(vertices),
+                     faces: new Uint32Array(faces)};
+      }
+    } catch (problem) {
+      surface = null;
+    }
+    return {parsed, surface};
+  }
+
+  async function loadOtherActors(id, project) {
+    if (!state.renderer) return;
+    const people = (project && project.people) || [];
+    const active = Number(project && project.active) || (people[0] && people[0].id) || 1;
+    // The root motion belongs to the person the reconstruction ran as; skipping
+    // that one (not the active row) keeps a person from being drawn twice.
+    const owner = Number(project && project.root_person) || active;
+    const others = [];
+    for (const person of people) {
+      const slot = Number(person.id);
+      if (!Number.isFinite(slot) || slot === owner) continue;
+      if (!RGB.People.isChecked(person)) continue;
+      // The server already knows whether anything was reconstructed for them, so
+      // a person without results costs no request.
+      if (person.has_motion === false) continue;
+      const loaded = await loadActor(id, slot);
+      if (!loaded) continue;
+      others.push({parsed: loaded.parsed, surface: loaded.surface, slot,
+                   colour: actorColour(person.color),
+                   name: person.name || `Person ${slot}`});
+    }
+    state.renderer.setOtherActors(others);
+  }
+
+  // Camera Preview is offered only when the project carries a camera track, and a
+  // project that loses it falls back to the user view.
+  function applyCameraAvailability() {
+    const option = document.querySelector('#view-combo option[value="camera"]');
+    if (!option || !state.renderer) return;
+    const available = Boolean(state.renderer.state.cameras);
+    option.disabled = !available;
+    if (!available && state.renderer.state.view === "camera") {
+      state.renderer.setView("perspective");
+      const combo = document.getElementById("view-combo");
+      if (combo) combo.value = "perspective";
+    }
+  }
+
+  // The correction floor is the plane the last correction run grounded to; the
+  // viewport draws its reference square and the height readout from it.
+  async function loadAppliedFloor(id) {
+    if (!state.renderer) return;
+    try {
+      const body = await api.get(`${api.projectPath(id)}/correction`);
+      const floor = body && Number.isFinite(Number(body.applied_floor))
+        ? Number(body.applied_floor) : 0;
+      state.renderer.setFloor(floor, {
+        auto: !body || body.applied_auto_floor !== false,
+        enabled: !body || body.enabled !== false,
+      });
+    } catch (problem) {
+      state.renderer.setFloor(0);
+    }
+  }
+
+  async function loadRunOptions(id) {
+    try {
+      applyRunOptions(await api.get(`${api.projectPath(id)}/options`));
+    } catch (problem) {
+      /* older servers have no options route; the defaults still work */
+    }
+  }
+
+  function wireRunOptions() {
+    if (wireRunOptions.done) return;
+    wireRunOptions.done = true;
+    const save = async (control, payload) => {
+      if (!state.projectId) {
+        shell.setStatus("message.noProject", "bad");
+        return;
+      }
+      const previous = control.value;
+      try {
+        const updated = await api.post(`${api.projectPath(state.projectId)}/options`, payload);
+        applyRunOptions(updated);
+        // The answer is the options document, not the project: re-reading the
+        // project is what keeps the strip, the timeline and the freshness of the
+        // recorded motion in step with the new settings.
+        await refreshProject();
+        const stages = (state.project && state.project.stages) || {};
+        const stale = stages.flowhmr && stages.flowhmr.fresh === false;
+        shell.setStatus(stale ? "message.optionsChanged" : "message.optionsSaved", "ok");
+      } catch (problem) {
+        control.value = previous;
+        shell.setStatus("message.error", "bad", {message: problem.message});
+      }
+    };
+    const sampling = document.getElementById("flow-sampling");
+    if (sampling)
+      sampling.addEventListener("change",
+        () => save(sampling, {camera_interval: Number(sampling.value)}));
+    const resources = document.getElementById("resource-mode");
+    if (resources)
+      resources.addEventListener("change",
+        () => save(resources, {compute_mode: resources.value}));
+  }
+
+  // The finger pass is one project option; the checkbox only mirrors it.
+  async function loadHandsOption(id) {
+    const toggle = document.getElementById("toggle-hamer");
+    if (!toggle) return;
+    try {
+      const body = await api.get(`${api.projectPath(id)}/hands`);
+      toggle.checked = body.hamer !== false;
+    } catch (problem) {
+      /* keep the default when the route is unavailable */
+    }
+  }
+
+  async function openProject(id) {
+    if (!id) return;
+    // A reload after a job keeps the frame the user was looking at.
+    const resumed = state.projectId === id ? state.frame : 0;
+    state.projectId = id;
+    const project = await projectDetail(id);
+    if (!project) {
+      shell.setStatus("message.error", "bad", {message: `no project ${id}`});
+      return;
+    }
+    state.project = project;
+    // The timeline always spans the whole clip; `person_frames` is the working
+    // range the stages run on, exactly like the original window's trim.
+    const clipFrames = Math.max(0, Number(project.frames) || 0);
+    const window_ = windowRange(project);
+    state.takeBegin = window_[0];
+    state.windowEnd = window_[1];
+    state.frames = clipFrames;
+    shell.state.project = project.id;
+    shell.setProjectTitle(describeLabel(project));
+    const url = new URL(location.href);
+    url.searchParams.set("project", id);
+    history.replaceState(null, "", url);
+    await refreshProject();
+
+    // The clip, the people strip, the sidebar and the timeline describe the
+    // project, so they are set up whether or not a motion has been exported yet;
+    // only the 3D viewport needs one.
+    state.motion = RGB.Motion({projectId: id});
+    state.motion.on("frame", (index) => showFrame((state.takeBegin || 0) + index));
+    state.motion.on("contacts", (document_) => state.renderer.setContacts(document_));
+    state.motion.on("cameras", (document_) => {
+      state.renderer.setCameras(document_);
+      applyCameraAvailability();
+    });
+    wireTransport();
+    wireViewport();
+    loadClip();
+    loadTracking();
+    RGB.Sidebar.load(state.project);
+    loadHandsOption(id);
+    loadRunOptions(id);
+    wireRunOptions();
+    applyActorStyle();
+    loadAppliedFloor(id);
+    elements.clipFps.textContent = t("movie.fps", {fps: Number(project.fps || 0).toFixed(2)});
+    const clipName = document.getElementById("clip-name");
+    if (clipName) clipName.textContent = (project && project.name) || "";
+    updateClipLabel();
+    RGB.Timeline.init({
+      motion: state.motion,
+      canvas: document.getElementById("timeline"),
+      onSeek: seekTo,
+      onTrim: (start, end) => setTrim(start, end),
+      clipLabel: (project && project.name) || projectId(id),
+      trim: window_,
+      project: state.project,
+    });
+
+    let hasMotion = true;
+    try {
+      await state.motion.load();
+    } catch (problem) {
+      hasMotion = false;
+      shell.setStatus(problem.code === "no-motion" ? "message.saveFirst" : "message.error",
+                      "bad", {message: problem.message});
+      elements.viewportEmpty.hidden = false;
+    }
+    if (hasMotion) {
+      state.renderer.setMotion(state.motion.state.parsed);
+      applyWorkspace(state.project);
+      elements.viewportEmpty.hidden = true;
+      state.renderer.setSurface(state.motion.state.surface || null);
+      state.renderer.setContacts(state.motion.state.contacts || null);
+      state.renderer.setCameras(state.motion.state.cameras || null);
+      applyCameraAvailability();
+      loadOtherActors(id, state.project);
+    } else if (state.renderer) {
+      // A project without a motion carries neither other actors nor a camera
+      // track, so the preview cannot stay on from the previous one.
+      state.renderer.setOtherActors([]);
+      state.renderer.setCameras(null);
+      applyCameraAvailability();
+    }
+    // The clip, the timeline and the person boxes work without a motion too.
+    state.frames = clipFrames || totalFrames();
+    // `?frame=N` deep-links to a frame (1-based, like the transport spin box).
+    const linked = new URL(location.href).searchParams.get("frame");
+    const linkedFrame = linked ? Math.max(0, Number(linked) - 1) : null;
+    // A trimmed project opens inside its window: outside it there is neither
+    // tracking nor motion, so the clip would show with no boxes on it.
+    const first = state.takeBegin || 0;
+    const last = Math.max(first, (state.windowEnd || state.frames) - 1);
+    let start = Number.isFinite(linkedFrame) ? linkedFrame : resumed;
+    if (start < first || start > last) start = first;
+    showFrame(Math.min(start, Math.max(0, state.frames - 1)));
+    watchLayout();
+    shell.setStatus("footer.ready", "");
+  }
+
+  function projectId(id) {
+    return String(id).split("/")[0];
+  }
+
+  // Exports are named after the person, like the reference: characters Windows
+  // forbids become underscores and a device name is prefixed.
+  function exportStem(value) {
+    const stem = String(value || "").replace(/[<>:"/\|?*]/g, "_")
+      .replace(/^[ .]+/, "").replace(/[ .]+$/, "");
+    if (!stem) return "Person";
+    const head = stem.split(".")[0];
+    return /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(head) ? `_${stem}` : stem;
+  }
+
+  // A take is one interval of that person's motion, so it carries the number the
+  // People strip shows.
+  function exportName(project) {
+    const people = (project && project.people) || [];
+    const active = Number(project && project.active) || (people[0] && people[0].id) || 1;
+    const person = people.find((entry) => Number(entry.id) === active);
+    let stem = exportStem(person && person.name);
+    const takes = (person && person.takes) || [];
+    const index = takes.findIndex((take) => take.project === (project && project.id));
+    if (index >= 0) stem += `_take_${String(index + 1).padStart(2, "0")}`;
+    return stem;
+  }
+
+  // `person_frames` is the project's working window; without one the window is
+  // the whole clip.
+  function windowRange(project) {
+    const frames = Math.max(1, Number(project && project.frames) || 1);
+    const range = project && project.person_frames;
+    if (Array.isArray(range) && range.length === 2) {
+      const begin = Math.max(0, Math.min(frames - 1, Number(range[0]) || 0));
+      const end = Math.max(begin + 1, Math.min(frames, Number(range[1]) || frames));
+      return [begin, end];
+    }
+    return [0, frames];
+  }
+
+  // The box overlay and the timeline are sized from pixels, so a resized panel
+  // has to repaint both before the user sees a stale frame.
+  let layoutObserver = null;
+  function watchLayout() {
+    const stage = elements.clip ? elements.clip.parentElement : null;
+    if (!layoutObserver && typeof ResizeObserver === "function") {
+      layoutObserver = new ResizeObserver(() => {
+        redrawOverlays();
+        RGB.Timeline.repaint();
+      });
+    }
+    if (layoutObserver && stage && !watchLayout.stage) {
+      layoutObserver.observe(stage);
+      watchLayout.stage = stage;
+    }
+    if (layoutObserver && !watchLayout.timeline) {
+      const timeline = document.getElementById("timeline");
+      if (timeline) {
+        layoutObserver.observe(timeline);
+        watchLayout.timeline = timeline;
+      }
+    }
+  }
+
+  function showFrame(frame) {
+    const motion = state.motion;
+    const parsed = motion && motion.state.parsed;
+    const fps = parsed ? 1 / parsed.frameTime : (Number(state.project && state.project.fps) || 30);
+    const last = Math.max(0, (state.frames || 0) - 1);
+    // The page works in clip frames; the motion covers only the trimmed window.
+    const value = Math.max(0, Math.min(last, Math.round(Number(frame) || 0)));
+    state.frame = value;
+    elements.frameSpin.value = String(value + 1);
+    elements.seconds.textContent = t("timeline.seconds", {
+      time: (value / fps).toFixed(2),
+      total: ((state.frames || 0) / fps).toFixed(2),
+    });
+    const index = value - (state.takeBegin || 0);
+    if (parsed && index >= 0 && index < parsed.frames.length && state.renderer)
+      state.renderer.setFrame(index);
+    RGB.Timeline.onFrame(value);
+    drawOverlays(index);
+    if (elements.clip && !elements.clip.hidden && elements.clip.readyState >= 2) {
+      const wanted = value / fps;
+      if (Math.abs(elements.clip.currentTime - wanted) > 0.2)
+        elements.clip.currentTime = wanted;
+    }
+  }
+
+  // The footer reads the working range, as the original's did.
+  function updateClipLabel() {
+    if (!elements.timelineClip) return;
+    const range = windowRange(state.project);
+    const fps = Number(state.project && state.project.fps) || 30;
+    elements.timelineClip.textContent = t("timeline.clip", {
+      range: `${range[0] + 1}–${range[1]}`,
+      seconds: ((range[1] - range[0]) / fps).toFixed(2),
+    });
+  }
+
+  // --- clip and overlays -------------------------------------------------------
+  function loadClip() {
+    const clip = elements.clip;
+    if (!clip || !state.project) return;
+    const show = () => {
+      if (clip.readyState < 2) return;
+      clip.hidden = false;
+      elements.clipEmpty.dataset.i18n = "header.noProject";
+      elements.clipEmpty.hidden = true;
+      elements.clipOverlay.hidden = !document.getElementById("toggle-overlays").checked;
+      redrawOverlays();
+    };
+    clip.addEventListener("loadeddata", show, {once: true});
+    clip.addEventListener("seeked", show);
+    clip.addEventListener("error", () => {
+      clip.hidden = true;
+      // A browser without H.264 support cannot show the clip at all; say so in
+      // the panel and in the status line instead of "open a video".
+      elements.clipEmpty.dataset.i18n = "message.clipUnsupported";
+      elements.clipEmpty.textContent = t("message.clipUnsupported");
+      elements.clipEmpty.hidden = false;
+      shell.setStatus("message.clipUnsupported", "bad");
+    }, {once: true});
+    // A browser that only reads the metadata never decodes a frame, so the clip
+    // stays hidden until something asks for one; seeking to the first frame does.
+    clip.addEventListener("loadedmetadata", () => {
+      if (clip.readyState >= 2) {
+        show();
+        return;
+      }
+      try {
+        clip.currentTime = Math.min(0.001, (clip.duration || 1) / 2);
+      } catch (problem) { /* playback will decode it instead */ }
+    }, {once: true});
+    clip.src = `${api.projectPath(state.projectId)}/input.mp4`;
+    clip.load();
+  }
+
+  async function loadTracking() {
+    try {
+      state.tracking = await api.get(`${api.projectPath(state.projectId)}/tracking.json`);
+    } catch (problem) {
+      state.tracking = null;
+    }
+    redrawOverlays();
+  }
+
+  function redrawOverlays() {
+    drawOverlays((state.frame || 0) - (state.takeBegin || 0));
+  }
+
+  function drawOverlays(frame) {
+    const canvas = elements.clipOverlay;
+    const clip = elements.clip;
+    if (!canvas || !clip) return;
+    const width = clip.clientWidth;
+    const height = clip.clientHeight;
+    if (!width || !height) return;
+    const ratio = window.devicePixelRatio || 1;
+    const pixelsW = Math.round(width * ratio);
+    const pixelsH = Math.round(height * ratio);
+    if (canvas.width !== pixelsW || canvas.height !== pixelsH) {
+      canvas.width = pixelsW;
+      canvas.height = pixelsH;
+    }
+    const context = canvas.getContext("2d");
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    if (canvas.hidden || !state.tracking) return;
+    const sourceWidth = state.tracking.width || clip.videoWidth || width;
+    const sourceHeight = state.tracking.height || clip.videoHeight || height;
+    // The clip is drawn with `object-fit: contain`, so it is letterboxed inside the
+    // element; the boxes are in clip pixels and belong on the picture itself.
+    const scale = Math.min(width / sourceWidth, height / sourceHeight);
+    const left = (width - sourceWidth * scale) / 2;
+    const top = (height - sourceHeight * scale) / 2;
+    // A take's tracking is already trimmed to its window, so the boxes are
+    // indexed in the same frames the timeline shows.
+    const index = Math.round(Number(frame) || 0);
+    // Every person the people stage found, in their own colour; the active row is
+    // drawn thicker so it is clear whose motion the viewport is editing.
+    const people = Array.isArray(state.tracking.people) && state.tracking.people.length
+      ? state.tracking.people
+      : [{id: state.tracking.person, color: "", boxes: state.tracking.boxes}];
+    for (const person of people) {
+      const box = person.boxes && person.boxes[index];
+      if (!Array.isArray(box) || !box.every(Number.isFinite)) continue;
+      const active = Number(person.id) === Number(state.tracking.person);
+      context.strokeStyle = person.color || "#56b6a7";
+      context.lineWidth = active ? 2.5 : 1.5;
+      context.strokeRect(left + box[0] * scale, top + box[1] * scale,
+                         (box[2] - box[0]) * scale, (box[3] - box[1]) * scale);
+    }
+  }
+
+  // --- transport ---------------------------------------------------------------
+  // Every control that changes the frame goes through here, so a project without
+  // a delivered motion still scrubs its clip and its boxes.
+  function seekTo(frame) {
+    const last = Math.max(0, (state.frames || 0) - 1);
+    const value = Math.max(0, Math.min(last, Math.round(Number(frame) || 0)));
+    const begin = state.takeBegin || 0;
+    const parsed = state.motion && state.motion.state.parsed;
+    if (parsed) {
+      // Inside the window the motion drives the frame; outside it the clip does,
+      // so the playhead still lands where the pointer is.
+      const index = value - begin;
+      if (index >= 0 && index < parsed.frames.length) {
+        state.motion.seek(index);
+        return;
+      }
+    }
+    showFrame(value);
+  }
+
+  // The clip drives the playhead while a project has no motion yet.
+  let clipDriver = 0;
+  function driveClip() {
+    const clip = elements.clip;
+    if (!clip || clip.paused) {
+      clipDriver = 0;
+      return;
+    }
+    const fps = Number(state.project && state.project.fps) || 30;
+    const frame = Math.floor(clip.currentTime * fps);
+    if (frame !== state.frame) showFrame(frame);
+    if (frame >= (state.windowEnd || totalFrames()) - 1) {
+      clip.pause();
+      clipDriver = 0;
+      elements.play.textContent = t("timeline.play");
+      return;
+    }
+    clipDriver = requestAnimationFrame(driveClip);
+  }
+
+  function wireTransport() {
+    if (wireTransport.done) return;
+    wireTransport.done = true;
+    elements.play.addEventListener("click", () => {
+      const parsed = state.motion && state.motion.state.parsed;
+      if (parsed) {
+        const playing = state.motion.toggle();
+        elements.play.textContent = playing ? t("timeline.pause") : t("timeline.play");
+        if (elements.clip && !elements.clip.hidden) {
+          if (playing) elements.clip.play().catch(() => {});
+          else elements.clip.pause();
+        }
+        return;
+      }
+      // Without a motion the clip is the clock: it still plays, inside the trim.
+      const clip = elements.clip;
+      if (!clip || clip.hidden) return;
+      if (!clip.paused) {
+        clip.pause();
+        elements.play.textContent = t("timeline.play");
+        return;
+      }
+      const fps = Number(state.project && state.project.fps) || 30;
+      const begin = (state.takeBegin || 0) / fps;
+      if (clip.currentTime < begin - 0.01 || clip.currentTime >= ((state.windowEnd || 0) / fps)) {
+        clip.currentTime = begin;
+      }
+      clip.play().catch(() => {});
+      elements.play.textContent = t("timeline.pause");
+      if (!clipDriver) clipDriver = requestAnimationFrame(driveClip);
+    });
+    document.getElementById("tl-first").addEventListener("click", () => seekTo(state.takeBegin || 0));
+    document.getElementById("tl-prev").addEventListener("click", () => seekTo(state.frame - 1));
+    document.getElementById("tl-next").addEventListener("click", () => seekTo(state.frame + 1));
+    document.getElementById("tl-last").addEventListener("click",
+      () => seekTo(Math.max(0, (state.windowEnd || totalFrames()) - 1)));
+    // `change` fires on blur and on the spinner arrows; `input` fires while typing.
+    elements.frameSpin.addEventListener("change",
+      () => seekTo((Number(elements.frameSpin.value) || 1) - 1));
+    let spinTimer = 0;
+    elements.frameSpin.addEventListener("input", () => {
+      window.clearTimeout(spinTimer);
+      spinTimer = window.setTimeout(
+        () => seekTo((Number(elements.frameSpin.value) || 1) - 1), 200);
+    });
+    elements.speed.addEventListener("change", () => {
+      const rate = Number(elements.speed.value) || 1;
+      if (state.motion) state.motion.setRate(rate);
+      // The clip is the clock's picture, so it runs at the same speed.
+      if (elements.clip) elements.clip.playbackRate = rate;
+    });
+  }
+
+  // --- viewport ----------------------------------------------------------------
+  function wireViewport() {
+    if (wireViewport.done) return;
+    wireViewport.done = true;
+    const renderer = state.renderer;
+    document.getElementById("toggle-bones").addEventListener("change", (event) => {
+      renderer.setOverlay("bones", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-grid").addEventListener("change", (event) => {
+      renderer.setOverlay("grid", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-floor").addEventListener("change", (event) => {
+      renderer.setOverlay("correctionFloor", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-path").addEventListener("change", (event) => {
+      renderer.setOverlay("motionPath", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-lock").addEventListener("change", (event) => {
+      renderer.setOverlay("locks", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-names").addEventListener("change", (event) => {
+      renderer.setOverlay("names", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-follow").addEventListener("change", (event) => {
+      renderer.setOverlay("followActor", event.target.checked);
+      saveWorkspace();
+    });
+    document.getElementById("toggle-overlays").addEventListener("change", (event) => {
+      elements.clipOverlay.hidden = !event.target.checked;
+      redrawOverlays();
+    });
+    document.getElementById("view-combo").addEventListener("change", (event) => {
+      const wanted = event.target.value;
+      // Camera Preview needs a reconstructed camera track.
+      if (wanted === "camera" && !renderer.state.cameras) {
+        event.target.value = "perspective";
+        renderer.setView("perspective");
+        shell.setStatus("message.noCamera", "bad");
+        return;
+      }
+      renderer.setView(wanted);
+    });
+    document.getElementById("action-frame-all").addEventListener("click", () => renderer.frameAll());
+    document.getElementById("action-tl-frame-all").addEventListener("click", () => {
+      RGB.Timeline.frameAll && RGB.Timeline.frameAll();
+    });
+  }
+
+  // Trimming writes a take (the engine has no sub-range analysis) and opens it.
+  // Dragging the trim grips sets the project's working range: the stages run on
+  // it, it survives a reload, and nothing is copied.
+  async function setTrim(start, end) {
+    const id = state.projectId;
+    if (!id || !(end > start)) return;
+    try {
+      const body = await api.post(`${api.projectPath(id)}/trim`, {start, end});
+      if (body) state.project = body;
+      state.takeBegin = start;
+      state.windowEnd = end;
+      shell.setProjectTitle(describeLabel(state.project));
+      RGB.Timeline.setTrim([start, end]);
+      updateClipLabel();
+      const stages = (state.project && state.project.stages) || {};
+      const stale = ["people", "flowhmr", "correct", "export"]
+        .some((name) => stages[name] && stages[name].fresh === false);
+      if (stale) shell.setStatus("message.trimChanged", "ok");
+      else shell.setStatus("footer.ready", "");
+      seekTo(Math.max(start, Math.min(end - 1, state.frame)));
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: problem.message});
+    }
+  }
+
+  // --- jobs --------------------------------------------------------------------
+  async function startJob(from, options) {
+    // The project the job names comes from the page's own state, so it has to be
+    // a real project document: a run-settings answer or a cleared panel would
+    // otherwise post a request with no project at all.
+    const id = state.project && state.project.id;
+    if (!id) {
+      shell.setStatus("message.noProject", "bad");
+      return null;
+    }
+    try {
+      const job = await api.post("/api/jobs", {project: id, from});
+      state.job = job;
+      state.jobStartedAt = Date.now();
+      shell.setStatus("footer.jobQueued", "", {});
+      elements.progress.dataset.mode = "running";
+      pollJob(job.id, options);
+      return job;
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: problem.message});
+      return null;
+    }
+  }
+
+  async function pollJob(id, options) {
+    const cancelButton = document.getElementById("action-cancel");
+    cancelButton.disabled = false;
+    let state_ = "queued";
+    while (state_ === "queued" || state_ === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      let detail;
+      try {
+        detail = await api.get(`/api/jobs/${id}`);
+      } catch (problem) {
+        break;
+      }
+      state_ = detail.state;
+      const tail = (detail.log || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
+      const stage = detail.progress;
+      // A stage that reports `progress <done> <total> <label>` drives the bar; the
+      // rest of the chain gets the indeterminate pulse.
+      if (stage && stage.total > 0) {
+        shell.setTask(`${stage.label || ""} ${stage.current}/${stage.total}`.trim());
+        shell.setProgress(stage.current / stage.total);
+        elements.progress.dataset.mode = "running";
+      } else {
+        shell.setTask(tail);
+        shell.setProgress(null);
+        elements.progress.dataset.mode = "running";
+      }
+      if (state_ === "queued") shell.setStatus("footer.jobQueued", "", {});
+      else if (state_ === "running")
+        shell.setStatus("footer.jobRunning", "", {stage: tail.split(" ")[0] || ""});
+    }
+    cancelButton.disabled = true;
+    elements.progress.dataset.mode = "";
+    const seconds = ((Date.now() - state.jobStartedAt) / 1000).toFixed(1);
+    if (state_ === "finished") shell.setStatus("footer.jobDone", "ok", {seconds});
+    else if (state_ === "cancelled") shell.setStatus("footer.jobFailed", "bad", {message: "cancelled"});
+    else shell.setStatus("footer.jobFailed", "bad", {message: shell.state.lastTail || state_});
+    await refreshProject();
+    if (options && options.then) options.then(state_);
+    else if (state_ === "finished") reloadMotion();
+  }
+
+  async function reloadMotion() {
+    if (!state.projectId) return;
+    const id = state.projectId;
+    await openProject(id);
+  }
+
+  function cancelJob() {
+    if (!state.job) return;
+    api.post(`/api/jobs/${state.job.id}/cancel`).catch(() => {});
+  }
+
+  // --- dialogs -----------------------------------------------------------------
+  function openProjectDialog() {
+    shell.openDialog({
+      titleKey: "dialog.openProject",
+      async render(body) {
+        const note = document.createElement("p");
+        note.className = "dialog-text";
+        note.textContent = t("dialog.openProject.hint");
+        body.appendChild(note);
+        let projects = [];
+        try {
+          projects = await api.get("/api/projects");
+        } catch (problem) {
+          projects = [];
+        }
+        if (!projects.length) {
+          const empty = document.createElement("p");
+          empty.className = "dialog-text";
+          empty.textContent = t("dialog.openProject.empty");
+          body.appendChild(empty);
+          return;
+        }
+        const list = document.createElement("div");
+        list.className = "dialog-list";
+        for (const project of projects) {
+          const row = document.createElement("div");
+          row.className = "dialog-row";
+          const label = document.createElement("button");
+          label.className = "dialog-open";
+          label.textContent = describeLabel(project);
+          label.addEventListener("click", () => {
+            document.querySelectorAll(".dialog-overlay").forEach((node) => node.remove());
+            RGB.Shell.state.dialogs.length = 0;
+            openProject(project.id);
+          });
+          row.appendChild(label);
+          const retire = document.createElement("button");
+          retire.className = "button small";
+          retire.textContent = t("dialog.openProject.retire");
+          retire.addEventListener("click", async () => {
+            try {
+              await api.del(api.projectPath(project.id));
+              shell.setStatus("message.retired", "ok");
+              row.remove();
+            } catch (problem) {
+              shell.setStatus("message.error", "bad", {message: problem.message});
+            }
+          });
+          row.appendChild(retire);
+          list.appendChild(row);
+          for (const take of project.takes || []) {
+            const takeRow = document.createElement("div");
+            takeRow.className = "dialog-row take";
+            const takeLabel = document.createElement("button");
+            takeLabel.className = "dialog-open";
+            takeLabel.textContent = `${t("dialog.openProject.take")} ` +
+              `${take.person_frames ? `${take.person_frames[0] + 1}–${take.person_frames[1]}` : take.id}` +
+              ` · ${take.frames}`;
+            takeLabel.addEventListener("click", () => {
+              document.querySelectorAll(".dialog-overlay").forEach((node) => node.remove());
+              RGB.Shell.state.dialogs.length = 0;
+              openProject(take.rel || `${project.id}/takes/${take.id}`);
+            });
+            takeRow.appendChild(takeLabel);
+            list.appendChild(takeRow);
+          }
+        }
+        body.appendChild(list);
+      },
+      buttons: [{labelKey: "dialog.close"}],
+    });
+  }
+
+  function exportDialog() {
+    if (!state.project) {
+      shell.setStatus("message.noProject", "bad");
+      return;
+    }
+    const project = state.project;
+    shell.openDialog({
+      titleKey: "dialog.export",
+      render(body) {
+        const row = (labelKey, control) => {
+          const element = document.createElement("label");
+          element.className = "side-row";
+          const text = document.createElement("span");
+          text.textContent = t(labelKey);
+          element.append(text, control);
+          body.appendChild(element);
+          return element;
+        };
+        const format = document.createElement("select");
+        format.className = "wide";
+        format.id = "export-format";
+        // Blender is provisioned by whoever runs the server, so the bundle option is
+        // only offered when the deployment actually has one.
+        const tools = (state.health && state.health.tools) || {};
+        const blenderReady = !state.health || !tools.blender || Boolean(tools.blender.ready);
+        for (const [value, key] of [
+          ["bvh", "dialog.export.formatBvh"],
+          ["fbx", "dialog.export.formatFbx"],
+          ["blend", "dialog.export.formatBlend"],
+        ]) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = t(key);
+          if (value === "blend" && !blenderReady) {
+            option.disabled = true;
+            option.title = t("note.blendUnavailable");
+          }
+          format.appendChild(option);
+        }
+        row("dialog.export.format", format);
+        format.value = "bvh";
+
+        const profile = document.createElement("select");
+        profile.className = "wide";
+        profile.id = "export-profile";
+        for (const [value, key] of [["generic", "dialog.export.profileGeneric"],
+                                    ["biped", "dialog.export.profileBiped"]]) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = t(key);
+          profile.appendChild(option);
+        }
+        row("dialog.export.profile", profile);
+
+        const tpose = document.createElement("input");
+        tpose.type = "checkbox";
+        row("dialog.export.tpose", tpose);
+
+        const origin = document.createElement("input");
+        origin.type = "checkbox";
+        origin.title = t("dialog.export.origin");
+        row("dialog.export.origin", origin);
+
+        const symmetric = document.createElement("input");
+        symmetric.type = "checkbox";
+        symmetric.title = t("dialog.export.symmetric");
+        row("dialog.export.symmetric", symmetric);
+
+        // Both belong to the Blender project: the surface the person actually had,
+        // and whether the checked people end up in one file instead of one each.
+        const mesh = document.createElement("input");
+        mesh.type = "checkbox";
+        mesh.id = "export-mesh";
+        mesh.title = t("dialog.export.meshNote");
+        row("dialog.export.mesh", mesh);
+
+        const scene = document.createElement("input");
+        scene.type = "checkbox";
+        scene.id = "export-scene";
+        scene.title = t("dialog.export.sceneNote");
+        row("dialog.export.scene", scene);
+
+        const name = document.createElement("input");
+        name.type = "text";
+        name.className = "wide";
+        name.id = "export-name";
+        name.value = `${exportName(project)}.bvh`;
+        row("dialog.export.fileName", name);
+
+        // One stage pass delivers both files; the choice only picks the download.
+        const syncFormat = () => {
+          const choice = format.value;
+          // The Blender bundle is a folder of files, so it travels as a zip.
+          profile.disabled = choice !== "bvh";
+          mesh.disabled = choice !== "blend";
+          scene.disabled = choice !== "blend";
+          const extension = choice === "fbx" ? ".fbx" : choice === "blend" ? ".zip" : ".bvh";
+          name.value = name.value.replace(/\.(bvh|fbx|zip)$/i, "") + extension;
+        };
+        format.addEventListener("change", syncFormat);
+        syncFormat();
+
+        if (project.bvh_current === false) {
+          const stale = document.createElement("p");
+          stale.className = "dialog-text warn";
+          stale.textContent = t("dialog.export.stale");
+          body.appendChild(stale);
+        }
+
+        // A function cannot live in `dataset` (it stringifies), so the reader is a
+        // plain property of the body element the button handler is handed.
+        body.read = () => ({format: format.value, profile: profile.value,
+                            tpose: tpose.checked, origin: origin.checked,
+                            symmetric: symmetric.checked, mesh: mesh.checked,
+                            scene: scene.checked, name: name.value});
+        api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
+          profile.value = settings.profile || "generic";
+          tpose.checked = Boolean(settings.tpose);
+          origin.checked = Boolean(settings.origin);
+          symmetric.checked = Boolean(settings.symmetric);
+          mesh.checked = Boolean(settings.mesh);
+          scene.checked = Boolean(settings.scene);
+        }).catch(() => {});
+      },
+      buttons: [
+        {labelKey: "dialog.cancel"},
+        {labelKey: "dialog.export.run", primary: true, onClick: (dialog) => {
+          const body = dialog.body;
+          const values = body && typeof body.read === "function" ? body.read() : null;
+          dialog.close();
+          runExport(project.id, values).catch((problem) => {
+            shell.setStatus("message.error", "bad", {message: problem.message});
+          });
+        }},
+      ],
+    });
+  }
+
+  async function runExport(id, values) {
+    const settings = values || {format: "bvh", profile: "generic", tpose: false};
+    const format = settings.format === "fbx" ? "fbx"
+      : settings.format === "blend" ? "blend" : "bvh";
+    await api.post(`${api.projectPath(id)}/export`,
+                   {profile: settings.profile, tpose: settings.tpose,
+                    origin: Boolean(settings.origin),
+                    symmetric: Boolean(settings.symmetric), fbx: true,
+                    mesh: Boolean(settings.mesh), scene: Boolean(settings.scene)});
+    if (format === "blend") {
+      // Blender itself saves the project, so the bundle is a job; the zip follows.
+      await startJob("blend", {
+        then: (outcome) => {
+          if (outcome === "finished") downloadFile(id, "blend.zip", settings.name);
+        },
+      });
+      return;
+    }
+    const project = await projectDetail(id);
+    const delivered = format === "fbx" ? project && project.has_fbx : project && project.has_bvh;
+    const stale = !delivered || project.bvh_current === false;
+    if (stale) {
+      await startJob("export", {
+        then: (outcome) => {
+          if (outcome === "finished") downloadMotion(id, format, settings.name);
+        },
+      });
+      return;
+    }
+    downloadMotion(id, format, settings.name);
+  }
+
+  function downloadFile(id, file, name) {
+    const link = document.createElement("a");
+    link.href = `${api.projectPath(id)}/${file}`;
+    link.download = name || file;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    shell.setStatus("message.exported", "ok", {name: link.download});
+  }
+
+  function downloadMotion(id, format, name) {
+    const extension = format === "fbx" ? "fbx" : "bvh";
+    downloadFile(id, `motion.${extension}`, name || `motion.${extension}`);
+  }
+
+  // The preview video is the clip and the viewport side by side, one composed
+  // frame per request: the server encodes with the OS encoder when the last one
+  // arrives.
+  function waitForClip(video, timeout) {
+    return new Promise((resolve) => {
+      if (!video || !video.src) return resolve(false);
+      if (video.readyState >= 2) return resolve(true);
+      const done = () => {
+        video.removeEventListener("loadeddata", done);
+        video.removeEventListener("canplay", done);
+        resolve(video.readyState >= 2);
+      };
+      video.addEventListener("loadeddata", done);
+      video.addEventListener("canplay", done);
+      setTimeout(() => {
+        video.removeEventListener("loadeddata", done);
+        video.removeEventListener("canplay", done);
+        resolve(video.readyState >= 2);
+      }, timeout || 5000);
+    });
+  }
+
+  // Seeks and resolves once the decoder has presented the frame; the fallback
+  // timer keeps a stalled clip from hanging the export.
+  function seekClip(video, time) {
+    return new Promise((resolve) => {
+      if (!video || !video.src) return resolve();
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        video.removeEventListener("seeked", done);
+        resolve();
+      };
+      video.addEventListener("seeked", done);
+      try {
+        video.currentTime = Math.max(0, Math.min(video.duration || time, time));
+      } catch (problem) {
+        done();
+      }
+      if (typeof video.requestVideoFrameCallback === "function") {
+        try {
+          video.requestVideoFrameCallback(done);
+        } catch (problem) { /* the seeked event still resolves it */ }
+      }
+      setTimeout(done, 800);
+    });
+  }
+
+  async function exportPreview() {
+    if (!state.project) return shell.setStatus("message.noProject", "bad");
+    const motion = state.motion;
+    const stage = document.getElementById("stage");
+    const total = motion ? motion.frameCount() : 0;
+    if (!motion || !total || !stage) return shell.setStatus("message.saveFirst", "bad");
+    const fps = Number(state.project.fps || 30) || 30;
+    const height = 360;
+    const video = elements.clip;
+    const clipReady = await waitForClip(video, 6000);
+    const clipWidth = clipReady && video.videoWidth
+      ? Math.round(height * video.videoWidth / video.videoHeight) : 0;
+    const viewWidth = Math.round(height * (stage.clientWidth || 640) /
+                                 Math.max(1, stage.clientHeight || 360));
+    const even = (value) => Math.max(2, Math.round(value / 2) * 2);
+    const left = clipWidth ? even(clipWidth) : 0;
+    const right = even(viewWidth);
+    const width = left + right;
+    const outHeight = even(height);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = outHeight;
+    const context = canvas.getContext("2d");
+    const frameBytes = width * outHeight * 3;
+    const path = `${api.projectPath(state.project.id)}/preview`;
+    shell.setProgress(0);
+    try {
+      for (let index = 0; index < total; index += 1) {
+        motion.seek(index);
+        state.renderer.setFrame(index);
+        state.renderer.draw();
+        context.fillStyle = "#202020";
+        context.fillRect(0, 0, width, outHeight);
+        if (left && video) {
+          await seekClip(video, index / fps);
+          context.drawImage(video, 0, 0, left, outHeight);
+        }
+        context.drawImage(stage, left, 0, right, outHeight);
+        const pixels = context.getImageData(0, 0, width, outHeight).data;
+        const bgr = new Uint8Array(frameBytes);
+        for (let from = 0, to = 0; from < pixels.length; from += 4, to += 3) {
+          bgr[to] = pixels[from + 2];
+          bgr[to + 1] = pixels[from + 1];
+          bgr[to + 2] = pixels[from];
+        }
+        const query = `?width=${width}&height=${outHeight}&frame=${index}&total=${total}` +
+                      `&fps_milli=${Math.round(fps * 1000)}`;
+        const reply = await fetch(`${path}${query}`, {
+          method: "POST", body: bgr, headers: {"Content-Type": "application/octet-stream"},
+        });
+        if (!reply.ok) {
+          let detail = `${reply.status}`;
+          try {
+            const body = await reply.json();
+            if (body && body.error) detail = body.error;
+          } catch (problem) { /* keep the status */ }
+          throw new Error(detail);
+        }
+        shell.setProgress((index + 1) / total);
+        if (index % 5 === 0)
+          shell.setStatus("message.previewEncoding", "", {frame: index + 1, total});
+      }
+      shell.setProgress(null);
+      // A self-test reports; navigating to the download would wipe the report.
+      if (!state.selftest) {
+        downloadFile(state.project.id, "preview.mp4",
+                     `${projectId(state.project.id)}-preview.mp4`);
+      }
+      shell.setStatus("message.previewExported", "ok", {frames: total});
+    } catch (problem) {
+      shell.setProgress(null);
+      shell.setStatus("message.error", "bad", {message: problem.message});
+    }
+  }
+
+  function saveAsDialog() {
+    if (!state.project) {
+      shell.setStatus("message.noProject", "bad");
+      return;
+    }
+    shell.promptDialog("dialog.saveAs", "dialog.saveAs.name", `${projectId(state.project.id)}-copy`)
+      .then(async (name) => {
+        if (!name) return;
+        try {
+          const project = await api.post(
+            `${api.projectPath(state.project.id)}/copy`,
+            {name: RGB.Shell.slugFor(name)});
+          shell.setStatus("message.copied", "ok", {id: project.id});
+          await openProject(project.id);
+        } catch (problem) {
+          shell.setStatus("message.error", "bad", {message: problem.message});
+        }
+      });
+  }
+
+  function systemDialog() {
+    shell.openDialog({
+      titleKey: "dialog.system",
+      async render(body) {
+        const add = (label, value, kind) => {
+          const row = document.createElement("div");
+          row.className = "dialog-row" + (kind ? " " + kind : "");
+          const left = document.createElement("span");
+          left.textContent = label;
+          const right = document.createElement("span");
+          right.textContent = value;
+          row.append(left, right);
+          body.appendChild(row);
+        };
+        try {
+          const health = await api.get("/api/health");
+          add(t("dialog.system.version"), health.version || "?");
+          add(t("dialog.system.root"), health.root || "?");
+          if (health.gpu) {
+            add(t("dialog.system.gpu"), t("dialog.system.gpuValue", {
+              name: health.gpu.name,
+              driver: health.gpu.driver,
+              free: `${(health.gpu.free_mb / 1024).toFixed(2)} GB`,
+              total: `${(health.gpu.total_mb / 1024).toFixed(2)} GB`,
+            }));
+          } else {
+            add(t("dialog.system.gpu"), t("dialog.system.gpuNone"), "warn");
+          }
+          // The CPU budget each model service pool gets, like the reference's report.
+          const settings = await api.get("/api/settings");
+          const threads = (settings && settings.threads) || null;
+          if (threads && threads.logical) {
+            add(t("dialog.system.threads"), t("dialog.system.threadsValue", {
+              logical: threads.logical,
+              services: threads.flowhmr,
+              refine: threads.refine,
+            }));
+          }
+          const assets = await api.get("/api/models");
+          const list = document.createElement("div");
+          list.className = "dialog-list";
+          for (const asset of assets.assets || []) {
+            const row = document.createElement("div");
+            row.className = "dialog-row" + (asset.ready ? "" : " warn");
+            const left = document.createElement("span");
+            left.textContent = asset.role;
+            const right = document.createElement("span");
+            right.textContent = asset.ready ? t("sidebar.ready") : t("sidebar.missing");
+            row.append(left, right);
+            list.appendChild(row);
+          }
+          body.appendChild(list);
+        } catch (problem) {
+          add(t("message.error", {message: problem.message}), "", "warn");
+        }
+      },
+      buttons: [{labelKey: "dialog.close"}],
+    });
+  }
+
+  function controlsDialog() {
+    shell.openDialog({
+      titleKey: "dialog.controls",
+      render(body) {
+        const text = document.createElement("p");
+        text.className = "dialog-text";
+        text.textContent = t("dialog.controls.text");
+        body.appendChild(text);
+      },
+      buttons: [{labelKey: "dialog.close"}],
+    });
+  }
+
+  // Model Manager: what the runtime needs, whether it is the file the last check
+  // accepted, and the two ways to fix it — verify in place, or import a file the
+  // operator already has on this machine.
+  function modelManagerDialog() {
+    shell.openDialog({
+      titleKey: "sidebar.modelManager",
+      async render(body) {
+        const note = document.createElement("p");
+        note.className = "dialog-text";
+        note.textContent = t("note.modelsDownload");
+        body.appendChild(note);
+        let selected = null;
+        const target = document.createElement("p");
+        target.className = "dialog-text mono";
+        const list = document.createElement("div");
+        list.className = "dialog-list";
+        const path = document.createElement("input");
+        path.className = "dialog-input";
+        path.placeholder = t("dialog.models.path");
+        const link = document.createElement("input");
+        link.className = "dialog-input";
+        link.placeholder = t("dialog.models.url");
+        const digest = document.createElement("input");
+        digest.className = "dialog-input";
+        digest.placeholder = t("dialog.models.sha");
+        const actions = document.createElement("div");
+        actions.className = "dialog-actions";
+        const importButton = document.createElement("button");
+        importButton.textContent = t("dialog.models.import");
+        const downloadButton = document.createElement("button");
+        downloadButton.textContent = t("dialog.models.download");
+        const verifyButton = document.createElement("button");
+        verifyButton.textContent = t("dialog.models.verify");
+
+        const describe = (asset) => {
+          if (!asset.ready) return t("sidebar.missing");
+          const size = asset.size ? ` · ${(asset.size / 1048576).toFixed(1)} MB` : "";
+          const state = asset.verified ? t("sidebar.verified") : t("sidebar.unverified");
+          return `${t("sidebar.ready")}${size} · ${state}`;
+        };
+
+        async function reload() {
+          try {
+            const models = await api.get("/api/models");
+            const folder = document.getElementById("models-folder");
+            if (folder) folder.textContent = models.folder || "";
+            const job = models.download || {};
+            if (job.status === "running") {
+              const size = job.bytes ? ` · ${(job.bytes / 1048576).toFixed(1)} MB` : "";
+              target.textContent = t("message.modelDownloading", {role: job.role}) + size;
+              window.setTimeout(reload, 1000);
+            } else if (job.status === "failed") {
+              target.textContent = t("message.modelDownloadFailed", {message: job.message});
+            }
+            list.replaceChildren();
+            for (const asset of models.assets || []) {
+              const row = document.createElement("div");
+              row.className = "dialog-row" + (asset.ready ? (asset.verified ? "" : " warn")
+                                                           : " warn");
+              if (selected && selected.role === asset.role) row.classList.add("active");
+              const left = document.createElement("span");
+              left.textContent = asset.role;
+              const right = document.createElement("span");
+              right.textContent = describe(asset);
+              row.append(left, right);
+              row.addEventListener("click", () => {
+                selected = asset;
+                target.textContent = asset.path;
+                for (const other of list.children) other.classList.remove("active");
+                row.classList.add("active");
+              });
+              list.appendChild(row);
+            }
+          } catch (problem) {
+            const text = document.createElement("p");
+            text.className = "dialog-text warn";
+            text.textContent = t("message.error", {message: problem.message});
+            list.replaceChildren(text);
+          }
+        }
+
+        importButton.addEventListener("click", async () => {
+          if (!selected) return shell.setStatus("message.modelsPick", "bad");
+          const from = path.value.trim();
+          if (!from) return shell.setStatus("message.modelsPick", "bad");
+          try {
+            await api.post("/api/models", {action: "import", role: selected.role, path: from});
+            path.value = "";
+            shell.setStatus("message.modelImported", "ok", {role: selected.role});
+            await reload();
+          } catch (problem) {
+            shell.setStatus("message.error", "bad", {message: problem.message});
+          }
+        });
+        downloadButton.addEventListener("click", async () => {
+          if (!selected) return shell.setStatus("message.modelsPick", "bad");
+          try {
+            await api.post("/api/models", {action: "download", role: selected.role,
+                                           url: link.value.trim(),
+                                           sha256: digest.value.trim()});
+            shell.setStatus("message.modelDownloading", "", {role: selected.role});
+            await reload();
+          } catch (problem) {
+            shell.setStatus("message.error", "bad", {message: problem.message});
+          }
+        });
+        verifyButton.addEventListener("click", async () => {
+          try {
+            await api.post("/api/models", {action: "verify"});
+            shell.setStatus("message.modelsVerified", "ok");
+            await reload();
+          } catch (problem) {
+            shell.setStatus("message.error", "bad", {message: problem.message});
+          }
+        });
+
+        const folder = document.createElement("p");
+        folder.className = "dialog-text mono";
+        folder.id = "models-folder";
+        actions.append(importButton, downloadButton, verifyButton);
+        body.append(folder, list, target, path, link, digest, actions);
+        await reload();
+      },
+      buttons: [
+        {labelKey: "dialog.close"},
+        {labelKey: "sidebar.modelManager", primary: true, onClick: () => {
+          api.post("/api/models", {open: true}).catch(() => {});
+        }},
+      ],
+    });
+  }
+
+  // --- shortcuts ---------------------------------------------------------------
+  function initShortcuts() {
+    document.addEventListener("keydown", (event) => {
+      const target = event.target;
+      if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" ||
+                     target.tagName === "TEXTAREA")) return;
+      const motion = state.motion;
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        saveAsDialog();
+        return;
+      }
+      if (event.ctrlKey && event.key.toLowerCase() === "z") {
+        if (RGB.Timeline.undo) { event.preventDefault(); RGB.Timeline.undo(); }
+        return;
+      }
+      if (event.ctrlKey && (event.key.toLowerCase() === "y" ||
+                            (event.shiftKey && event.key.toLowerCase() === "z"))) {
+        if (RGB.Timeline.redo) { event.preventDefault(); RGB.Timeline.redo(); }
+        return;
+      }
+      if (event.key === " ") {
+        event.preventDefault();
+        elements.play.click();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        seekTo(state.frame - 1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        seekTo(state.frame + 1);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        seekTo(0);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        seekTo(Math.max(0, totalFrames() - 1));
+      } else if (event.key.toLowerCase() === "f") {
+        if (state.renderer) state.renderer.frameAll();
+      } else if (event.key === "Delete" && RGB.Timeline.removeSelected) {
+        RGB.Timeline.removeSelected();
+      } else if (event.key === "Escape" && RGB.Timeline.cancelDrag) {
+        if (RGB.Timeline.cancelDrag()) event.preventDefault();
+      }
+    });
+  }
+
+
+  // Headless check: drive the timeline the way a pointer would and report.
+  async function timelineSelftest() {
+    // The contact runs arrive after the clip; let them land before driving.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const canvas = document.getElementById("timeline");
+    const rect = canvas.getBoundingClientRect();
+    const before = RGB.Timeline.state.runs[3].length;
+    const y = rect.top + 28 + 5 * 26 + 13;   // R hand row (empty in the fixture)
+    const x = rect.left + 64 + 40;
+    const send = (type, extra) => canvas.dispatchEvent(new PointerEvent(type,
+      Object.assign({bubbles: true, pointerId: 1, button: 0, clientX: x, clientY: y}, extra)));
+    send("pointerdown");
+    send("pointermove", {clientX: x + 80});
+    send("pointerup");
+    const added = RGB.Timeline.state.runs[3].length - before;
+    RGB.Timeline.undo();
+    const undone = RGB.Timeline.state.runs[3].length === before;
+    RGB.Timeline.redo();
+    const redone = RGB.Timeline.state.runs[3].length > before;
+    // Escape drops the drag in progress, leaving the runs as they were.
+    const beforeCancel = RGB.Timeline.state.runs[3].length;
+    send("pointerdown");
+    send("pointermove", {clientX: x + 120});
+    document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+    const cancelled = RGB.Timeline.state.runs[3].length === beforeCancel;
+    send("pointerup");
+    // The speed control drives the motion clock and the clip together.
+    const speed = document.getElementById("tl-speed");
+    let fast = true;
+    if (speed) {
+      speed.value = "2";
+      speed.dispatchEvent(new Event("change", {bubbles: true}));
+      fast = Boolean(state.motion) && state.motion.state.rate === 2;
+      speed.value = "1";
+      speed.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    // The wheel zooms around the pointer; shift-wheel scrolls the same window.
+    const spanBefore = RGB.Timeline.state.view.span;
+    const wheel = (extra) => canvas.dispatchEvent(new WheelEvent("wheel",
+      Object.assign({bubbles: true, cancelable: true, clientX: rect.left + 200,
+                     clientY: rect.top + 60, deltaY: -240}, extra)));
+    wheel({});
+    const zoomed = RGB.Timeline.state.view.span < spanBefore;
+    const startBefore = RGB.Timeline.state.view.start;
+    wheel({shiftKey: true, deltaY: 240});
+    const panned = RGB.Timeline.state.view.start !== startBefore;
+    // The playhead: dragging in the ruler seeks, the frame readout follows it and
+    // the person's box is redrawn for that frame. This runs before the trim drag,
+    // which opens the take and starts over at frame 0.
+    const rulerY = rect.top + 10;
+    const startX = rect.left + 64 + 120;
+    const endX = startX + 60;
+    const dragHead = (type, clientX) => canvas.dispatchEvent(new PointerEvent(type,
+      {bubbles: true, pointerId: 3, button: 0, clientX, clientY: rulerY}));
+    dragHead("pointerdown", startX);
+    dragHead("pointermove", endX);
+    dragHead("pointerup", endX);
+    const expected = Math.max(0, Math.min(RGB.Timeline.state.frames,
+      Math.round(RGB.Timeline.frameFor(endX - rect.left))));
+    const seeked = RGB.Timeline.state.frame === expected &&
+      Number(document.getElementById("tl-frame").value) === expected + 1;
+    const overlay = document.getElementById("clip-overlay");
+    let boxed = true;
+    if (overlay && !overlay.hidden && overlay.width > 0 && overlay.height > 0) {
+      const pixels = overlay.getContext("2d")
+        .getImageData(0, 0, overlay.width, overlay.height).data;
+      boxed = false;
+      for (let at = 3; at < pixels.length; at += 4)
+        if (pixels[at]) { boxed = true; break; }
+    }
+    // Trim grips: dragging the right one has to shrink the kept range, which the
+    // video row follows.
+    const trimBefore = RGB.Timeline.state.trim.end;
+    const gripOffset = RGB.Timeline.xFor(RGB.Timeline.state.trim.end - 1);
+    const gripY = rect.top + 28 + 13;   // video row centre
+    const gripX = rect.left + gripOffset;
+    const dragGrip = (type, clientX) => canvas.dispatchEvent(new PointerEvent(type,
+      {bubbles: true, pointerId: 2, button: 0, clientX, clientY: gripY}));
+    dragGrip("pointerdown", gripX);
+    dragGrip("pointermove", gripX - 90);
+    dragGrip("pointerup", gripX - 90);
+    const trimAfter = RGB.Timeline.state.trim.end;
+    const trimmed = trimAfter < trimBefore;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    // Reset Trim puts the whole clip back, and the server has to agree.
+    const reset = document.getElementById("action-reset-trim");
+    if (reset) reset.click();
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const full = RGB.Timeline.state.trim.end - RGB.Timeline.state.trim.start;
+    const restored = RGB.Timeline.state.trim.start === 0 &&
+                     full === RGB.Timeline.state.frames;
+    const ok = added === 1 && undone && redone && cancelled && zoomed && panned &&
+      fast && trimmed && restored && seeked;
+    const clip = elements.clip;
+    const label = `timeline-selftest: ${ok ? "ok" : "fail"} ` +
+      `added=${added} undo=${undone} redo=${redone} cancel=${cancelled} ` +
+      `zoom=${zoomed} pan=${panned} rate=${fast} ` +
+      `trim=${trimBefore}->${trimAfter} reset=${restored} ` +
+      `frame=${seeked ? expected : "0/" + expected}` +
+      ` box=${boxed} video=${clip && !clip.hidden ? "shown" : "hidden"}` +
+      `${clip ? "/" + clip.readyState + "/" + clip.videoWidth : ""}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+
+  // Headless check: drop a real clip on the page the way a user would.
+  async function uploadSelftest() {
+    let label = "upload-selftest: fail";
+    try {
+      const response = await fetch(`${api.projectPath(state.projectId)}/input.mp4`);
+      if (!response.ok) throw new Error(`http-${response.status}`);
+      const bytes = await response.arrayBuffer();
+      const file = new File([bytes], "selftest-upload.mp4", {type: "video/mp4"});
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      for (const type of ["dragover", "drop"]) {
+        document.dispatchEvent(new DragEvent(type, {
+          bubbles: true, cancelable: true, dataTransfer: transfer,
+        }));
+      }
+      // The handler uploads asynchronously, so wait for the project to appear.
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const projects = await api.get("/api/projects");
+        const found = (projects || []).find(
+          (entry) => String(entry.id).startsWith("selftest-upload"));
+        if (found) {
+          // The workspace has to adopt the new project: the clip element needs a
+          // source even though the project has no motion yet, and the timeline
+          // needs its frame count.
+          let clip = false;
+          let frames = 0;
+          for (let probe = 0; probe < 25; probe += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            const element = document.getElementById("clip");
+            frames = Number((state.project && state.project.frames) || 0);
+            clip = Boolean(element && element.src && element.src.endsWith("/input.mp4"));
+            if (clip && frames > 0) break;
+          }
+          const good = clip && frames > 0;
+          label = `upload-selftest: ${good ? "ok" : "fail"} ${found.id} ` +
+                  `clip=${clip ? "yes" : "no"} frames=${frames}`;
+          break;
+        }
+      }
+    } catch (problem) {
+      label = `upload-selftest: fail ${problem.message}`;
+    }
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+
+
+  // Headless walkthrough of the real workflow: every step clicks the control a
+  // user would, so a check exercises the page rather than the API.
+  async function flowSelftest(query) {
+    const step = query.get("step") || "";
+    state.selftest = true;
+    const report = (text) => {
+      const label = `flow-selftest: ${text}`;
+      document.getElementById("status").textContent = label;
+      document.title = label;
+    };
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    try {
+      if (step === "detect" || step === "reconstruct") {
+        // The buttons call this same function; taking its result avoids polling
+        // timers, which a virtual-time browser fast-forwards past the job.
+        const job = await startJob(step === "detect" ? "detect" : "people");
+        report(job && job.id ? `${step} ok job=${job.id}` : `${step} fail`);
+        return;
+      }
+      if (step === "trim") {
+        const start = Number(query.get("start") || 0);
+        const end = Number(query.get("end") || 0);
+        await setTrim(start, end);
+        const window_ = state.project && state.project.person_frames
+          ? state.project.person_frames.join("-") : "none";
+        const frames = state.project ? state.project.frames : 0;
+        report(`trim ok project=${state.projectId} window=${window_} frames=${frames}`);
+        return;
+      }
+      if (step === "play") {
+        // A virtual-time browser produces almost no animation frames, so the
+        // clock cannot advance here; what is verifiable is that the transport
+        // starts and stops and that the loaded motion spans the take's window.
+        const motion = state.motion && state.motion.state;
+        document.getElementById("tl-play").click();
+        const started = Boolean(motion && motion.playing);
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        document.getElementById("tl-play").click();
+        const stopped = Boolean(motion && !motion.playing);
+        const frames = motion && motion.parsed ? motion.parsed.frames.length : 0;
+        report(`${started && stopped ? "play ok" : "play fail"}`
+               + ` frames=${frames} started=${started} stopped=${stopped}`
+               + ` frame=${motion ? motion.frame : -1}`);
+        return;
+      }
+      if (step === "export") {
+        document.getElementById("menu-file-button").click();
+        document.getElementById("action-export").click();
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const buttons = Array.from(document.querySelectorAll(".dialog-foot .button"));
+        const primary = buttons[buttons.length - 1];
+        if (!primary) {
+          report("export fail no dialog");
+          return;
+        }
+        const label = primary.textContent;
+        primary.click();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        report(`export ok button=${label}`);
+        return;
+      }
+      if (step === "preview") {
+        document.getElementById("menu-file-button").click();
+        document.getElementById("action-export-preview").click();
+        // Encoding the whole preview is covered by the dedicated checks; here what
+        // matters is that the menu item composes frames and the server takes them.
+        let reached = 0;
+        for (let attempt = 0; attempt < 120; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          const width = document.getElementById("progress-bar").style.width || "";
+          reached = Math.max(reached, parseFloat(width) || 0);
+          const head = await fetch(`${api.projectPath(state.projectId)}/preview.mp4`,
+                                   {method: "HEAD"});
+          if (head.ok) {
+            report(`preview ok bytes=${head.headers.get("content-length") || "?"}`);
+            return;
+          }
+          const status = document.getElementById("status").textContent || "";
+          if (/error|cannot|failed/i.test(status)) {
+            report(`preview fail ${status.slice(0, 60)}`);
+            return;
+          }
+          if (reached > 0) {
+            report(`preview ok progress=${Math.round(reached)}%`);
+            return;
+          }
+        }
+        report("preview timeout");
+        return;
+      }
+      report(`unknown step ${step}`);
+    } catch (problem) {
+      report(`error ${step} ${problem.message}`);
+    }
+  }
+
+  // Headless check: report how many pixels the 3D viewport actually drew.
+  async function renderSelftest() {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // The camera overlay is off by default; the check turns it on and looks
+    // through the track, which is what Camera Preview does at runtime.
+    if (state.renderer.state.cameras) {
+      state.renderer.setOverlay("camera", true);
+      state.renderer.setView("camera");
+    }
+    state.renderer.draw();
+    const label = state.renderer.selftestReport().replace("selftest:", "render-selftest:");
+    // The panels must actually be on screen: the timeline used to sit below the
+    // fold of a window whose body was not a flex column.
+    const measure = (id) => {
+      const element = document.getElementById(id);
+      if (!element) return "0x0";
+      const box = element.getBoundingClientRect();
+      return `${Math.round(box.height)}x${Math.round(box.width)}`;
+    };
+    const layout = `layout-selftest: timeline=${measure("panel-timeline")} ` +
+                   `viewport=${measure("panel-viewport")}`;
+    document.getElementById("status").textContent = `${label} · ${layout}`;
+    document.title = `${label} · ${layout}`;
+  }
+
+  // Headless check: the export dialog switches format, which retargets the file
+  // name, greys out the profile that only applies to BVH and opens the two
+  // Blender-only options only for the project format.
+  async function exportSelftest() {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    exportDialog();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const format = document.getElementById("export-format");
+    const profile = document.getElementById("export-profile");
+    const name = document.getElementById("export-name");
+    const mesh = document.getElementById("export-mesh");
+    const scene = document.getElementById("export-scene");
+    const bvh = Boolean(name && name.value.endsWith(".bvh"));
+    const blenderOff = Boolean(mesh && mesh.disabled && scene && scene.disabled);
+    if (format) {
+      format.value = "fbx";
+      format.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    const fbx = Boolean(name && name.value.endsWith(".fbx"));
+    const profileOff = Boolean(profile && profile.disabled);
+    // A deployment without Blender greys the option out, so the check reports that
+    // case instead of demanding a project it cannot build.
+    const blendOption = format &&
+      Array.from(format.options).find((option) => option.value === "blend");
+    const canBlend = !blendOption || !blendOption.disabled;
+    if (format && canBlend) {
+      format.value = "blend";
+      format.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    const blend = !canBlend ? "skipped" : String(
+      Boolean(name && name.value.endsWith(".zip") && mesh && !mesh.disabled &&
+              scene && !scene.disabled));
+    if (format) {
+      format.value = "bvh";
+      format.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    const back = Boolean(name && name.value.endsWith(".bvh") && profile && !profile.disabled);
+    const ok = bvh && fbx && blend !== "false" && blenderOff && profileOff && back;
+    const label = `export-selftest: ${ok ? "ok" : "fail"} bvh=${bvh} fbx=${fbx} ` +
+                  `blend=${blend} blenderOff=${blenderOff} profileOff=${profileOff} ` +
+                  `back=${back}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+  // Headless check: switching the language re-renders the chrome, the sidebar,
+  // the People strip, the timeline and the status line.
+  async function languageSelftest(query) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const target = (query && query.get("to")) || "ja";
+    const applied = RGB.I18n.setLanguage(target);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const lang = document.documentElement.lang;
+    const missing = RGB.I18n.missing();
+    // Compare against the dictionary rather than "did it change": the browser may
+    // already start in the target language.
+    const menu = document.getElementById("menu-file-button").textContent ===
+      RGB.I18n.t("menu.file");
+    const heading = document.querySelector(".sidebar h3").textContent ===
+      RGB.I18n.t("sidebar.model");
+    // The People strip and its help text are rebuilt by the languagechange hook.
+    const help = document.getElementById("people-help").title === RGB.I18n.t("people.help");
+    const ok = applied && menu && heading && help && lang === target && missing.length === 0;
+    const label = `lang-selftest: ${ok ? "ok" : "fail"} to=${target} lang=${lang} ` +
+                  `missing=${missing.length} menu=${menu} heading=${heading} help=${help}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+  // Headless check: dragging a foot lock must not disturb the hand locks. The
+  // contacts payload carries `hands` only when a hand track was edited, so a
+  // foot-only edit leaves the automatic palm contacts alone.
+  async function footLockSelftest() {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const canvas = document.getElementById("timeline");
+    const rect = canvas.getBoundingClientRect();
+    // Ask the timeline which y belongs to the left-foot row instead of guessing.
+    let local = -1;
+    for (let probe = 0; probe < rect.height && local < 0; probe += 2)
+      if (RGB.Timeline.rowAt(probe) === 3) local = probe;
+    if (local < 0) local = 28 + 3 * 26 + 13;
+    const y = rect.top + local + 2;
+    const x = rect.left + 64 + 30;
+    const send = (type, extra) => canvas.dispatchEvent(new PointerEvent(type,
+      Object.assign({bubbles: true, pointerId: 7, button: 0, clientX: x, clientY: y},
+                    extra)));
+    const before = JSON.stringify(RGB.Timeline.state.runs[0]);
+    send("pointerdown");
+    send("pointermove", {clientX: x + 60});
+    send("pointerup");
+    // The save is debounced by 250 ms; give it time to land.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const after = JSON.stringify(RGB.Timeline.state.runs[0]);
+    // The fixture already carries an automatic range, so the edit may move it
+    // rather than add one: what matters is that the foot track changed.
+    const changed = after !== before;
+    const ok = changed && !RGB.Timeline.state.handsDirty;
+    const label = `footlock-selftest: ${ok ? "ok" : "fail"} feet=${changed} ` +
+                  `handsDirty=${RGB.Timeline.state.handsDirty}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+  // Headless check: the Model Manager lists the assets the runtime needs.
+  async function modelSelftest(query) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    modelManagerDialog();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    // `?import=<path>` drives the dialog itself: pick the slot, paste the file's
+    // path and press Import, then read the row back.
+    let imported = "";
+    const source = (query && query.get("import")) || "";
+    // `?download=<url>&sha=<hex>` drives the Download button the same way.
+    const remote = (query && query.get("download")) || "";
+    let remoteState = "";
+    if (remote) {
+      const overlay = document.querySelector(".dialog-overlay");
+      const row = overlay && Array.from(overlay.querySelectorAll(".dialog-row"))
+        .find((element) => element.firstChild &&
+                            element.firstChild.textContent === "yolo_model");
+      const fields = overlay && overlay.querySelectorAll(".dialog-input");
+      const buttons = overlay && overlay.querySelectorAll(".dialog-actions button");
+      if (row && fields && fields.length >= 3 && buttons && buttons.length >= 3) {
+        row.click();
+        fields[1].value = remote;
+        fields[2].value = query.get("sha") || "";
+        buttons[1].click();
+        // The server reports the download; wait for it instead of guessing from
+        // the row, which stays "ready" from a previous file.
+        remoteState = "pending";
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          const models = await api.get("/api/models").catch(() => null);
+          const job = (models && models.download) || {};
+          if (job.status === "done" || job.status === "failed") {
+            remoteState = job.status;
+            break;
+          }
+        }
+      } else {
+        remoteState = "failed";
+      }
+    }
+    if (source) {
+      const overlay = document.querySelector(".dialog-overlay");
+      const row = overlay && Array.from(overlay.querySelectorAll(".dialog-row"))
+        .find((element) => element.firstChild &&
+                            element.firstChild.textContent === "yolo_model");
+      const field = overlay && overlay.querySelector(".dialog-input");
+      const button = overlay && overlay.querySelector(".dialog-actions button");
+      if (row && field && button) {
+        row.click();
+        field.value = source;
+        button.click();
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        const after = Array.from(overlay.querySelectorAll(".dialog-row"))
+          .find((element) => element.firstChild &&
+                              element.firstChild.textContent === "yolo_model");
+        imported = after && !after.classList.contains("warn") ? "ok" : "fail";
+      } else {
+        imported = "fail";
+      }
+    }
+    const rows = Array.from(
+      document.querySelectorAll(".dialog-overlay .dialog-row"));
+    const warn = rows.filter((row) => row.classList.contains("warn")).length;
+    // Import, download and verify must all be reachable from the dialog.
+    const buttons = document.querySelectorAll(".dialog-overlay .dialog-actions button").length;
+    const ok = rows.length > 0 && buttons >= 3 && imported !== "fail" &&
+               remoteState !== "failed" && remoteState !== "pending";
+    const label = `models-selftest: ${ok ? "ok" : "fail"} rows=${rows.length} warn=${warn}` +
+                  ` buttons=${buttons}` + (imported ? ` import=${imported}` : "") +
+                  (remoteState ? ` remote=${remoteState}` : "");
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+  // Headless check: every ticked person is posed and drawn, not only the actor
+  // the timeline edits.
+  async function actorSelftest() {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const project = state.project || {};
+    const people = project.people || [];
+    const active = Number(project.active) || 1;
+    const owner = Number(project.root_person) || active;
+    const expected = people.filter(
+      (person) => Number(person.id) !== owner && RGB.People.isChecked(person));
+    const others = (state.renderer.state.others || []).slice();
+    const posed = others.filter((actor) => actor.parsed && actor.parsed.frames.length);
+    state.renderer.setOverlay("bones", true);
+    state.renderer.draw();
+    const withOthers = state.renderer.state.boneCount || 0;
+    state.renderer.setOtherActors([]);
+    state.renderer.draw();
+    const without = state.renderer.state.boneCount || 0;
+    state.renderer.setOtherActors(others);
+    state.renderer.draw();
+    const ok = posed.length === expected.length && withOthers > without;
+    const names = (state.renderer.state.actorBadges || []).length;
+    const slots = [owner].concat(others.map((actor) => actor.slot)
+      .filter((slot) => Number.isFinite(Number(slot)))).join("-");
+    const label = `actors-selftest: ${ok ? "ok" : "fail"} others=${posed.length}/` +
+                  `${expected.length} bones=${without}->${withOthers} names=${names} ` +
+                  `slots=${slots}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+  // Headless check: exercise the viewport and transport controls so a handler
+  // that throws (or a control that does nothing) fails here instead of in the
+  // field.
+  async function interactionSelftest() {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const problems = [];
+    const toggle = (id) => {
+      const element = document.getElementById(id);
+      if (!element) {
+        problems.push(`missing ${id}`);
+        return;
+      }
+      try {
+        element.checked = !element.checked;
+        element.dispatchEvent(new Event("change", {bubbles: true}));
+      } catch (problem) {
+        problems.push(`${id}: ${problem.message}`);
+      }
+    };
+    // Each control is toggled twice: the handler runs, and the panel is left the
+    // way it was so the pixel count below still measures the rendered actor.
+    for (const id of ["toggle-bones", "toggle-grid", "toggle-floor", "toggle-path",
+                      "toggle-lock", "toggle-names", "toggle-follow", "toggle-overlays"]) {
+      toggle(id);
+      toggle(id);
+    }
+
+    const view = document.getElementById("view-combo");
+    for (const value of ["front", "top", "right", "perspective"]) {
+      try {
+        view.value = value;
+        view.dispatchEvent(new Event("change", {bubbles: true}));
+      } catch (problem) {
+        problems.push(`view ${value}: ${problem.message}`);
+      }
+    }
+
+    for (const id of ["action-frame-all", "action-reset-locks", "tl-first", "tl-next",
+                      "tl-last", "tl-play"]) {
+      try {
+        document.getElementById(id).click();
+      } catch (problem) {
+        problems.push(`${id}: ${problem.message}`);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    document.getElementById("tl-play").click();   // stop playback again
+
+    // The camera: dragging orbits, the wheel zooms, a gizmo endpoint switches the
+    // preset, and a double click reframes. All of it is pointer-driven.
+    const stage = document.getElementById("stage");
+    const stageBox = stage.getBoundingClientRect();
+    const camera = state.renderer.state;
+    const pointer = (type, extra) => stage.dispatchEvent(new PointerEvent(type,
+      Object.assign({bubbles: true, pointerId: 9, button: 0,
+                     clientX: stageBox.left + stageBox.width / 2,
+                     clientY: stageBox.top + stageBox.height / 2}, extra)));
+    const yawBefore = camera.orbit.yaw;
+    pointer("pointerdown");
+    pointer("pointermove", {clientX: stageBox.left + stageBox.width / 2 + 40});
+    pointer("pointerup");
+    if (Math.abs(camera.orbit.yaw - yawBefore) < 0.01) problems.push("orbit did not turn");
+    const distanceBefore = camera.orbit.distance;
+    stage.dispatchEvent(new WheelEvent("wheel", {bubbles: true, cancelable: true,
+                                                 deltaY: -120}));
+    if (Math.abs(camera.orbit.distance - distanceBefore) < 1e-3) problems.push("wheel did not zoom");
+    const gizmo = (camera.gizmo || []).find((entry) => entry[2] === "Front");
+    if (!gizmo) {
+      problems.push("gizmo endpoint missing");
+    } else {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        bubbles: true, pointerId: 10, button: 0,
+        clientX: stageBox.left + gizmo[0], clientY: stageBox.top + gizmo[1],
+      }));
+      if (camera.view !== "front") problems.push(`gizmo left view ${camera.view}`);
+      const view = document.getElementById("view-combo");
+      view.value = "perspective";
+      view.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    stage.dispatchEvent(new MouseEvent("dblclick", {bubbles: true}));
+
+    // The trim reset must restore the whole clip and the timeline must still paint.
+    RGB.Timeline.state.trim = {start: 2, end: Math.max(3, RGB.Timeline.state.frames - 2)};
+    RGB.Timeline.repaint();
+    document.getElementById("action-reset-trim").click();
+    const trim = RGB.Timeline.state.trim;
+    const reset = trim.start === 0 && trim.end >= RGB.Timeline.state.frames;
+    if (!reset) problems.push(`trim reset left ${trim.start}..${trim.end}`);
+
+    state.renderer.draw();
+    const report = state.renderer.selftestReport();
+    const lit = Number((report.match(/(\d+) lit pixels/) || [0, "0"])[1]);
+    if (!lit) problems.push("viewport stopped drawing");
+    const ok = problems.length === 0;
+    const label = `interaction-selftest: ${ok ? "ok" : "fail"} lit=${lit} ` +
+                  `problems=${problems.slice(0, 3).join(" | ") || "none"}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
+  // --- boot --------------------------------------------------------------------
+  async function refreshHealth() {
+    try {
+      const health = await api.get("/api/health");
+      state.health = health;
+      shell.setGpu(health.gpu || null);
+    } catch (problem) {
+      state.health = null;
+      shell.setGpu(null);
+    }
+    try {
+      state.assets = (await api.get("/api/models")).assets || [];
+      RGB.Sidebar.setModels(state.assets);
+    } catch (problem) {
+      state.assets = [];
+    }
+  }
+
+  // Resource Safety belongs to this installation, not to a project, so it loads
+  // once and is written through /api/settings.
+  async function loadLocalSettings() {
+    const toggle = document.getElementById("resource-safety");
+    if (!toggle) return;
+    try {
+      const body = await api.get("/api/settings");
+      if (body && typeof body.resource_safety === "boolean")
+        toggle.checked = body.resource_safety;
+      const hint = document.getElementById("sampling-hint");
+      if (hint && body && body.camera_views)
+        hint.textContent = t("sidebar.samplingHint", {views: body.camera_views});
+    } catch (problem) {
+      /* an older server has no settings route; the guard defaults on */
+    }
+    if (toggle.dataset.wired) return;
+    toggle.dataset.wired = "1";
+    toggle.addEventListener("change", async () => {
+      try {
+        const body = await api.post("/api/settings", {resource_safety: toggle.checked});
+        if (body && typeof body.resource_safety === "boolean")
+          toggle.checked = body.resource_safety;
+        const hint = document.getElementById("sampling-hint");
+        if (hint && body && body.camera_views)
+          hint.textContent = t("sidebar.samplingHint", {views: body.camera_views});
+        shell.setStatus("message.settingsSaved", "ok");
+      } catch (problem) {
+        toggle.checked = !toggle.checked;
+        shell.setStatus("message.error", "bad", {message: problem.message});
+      }
+    });
+  }
+
+  async function boot() {
+    shell.init();
+    state.renderer = RGB.StageRenderer(document.getElementById("stage"), {
+      labels: document.getElementById("viewport-labels"),
+      onCamera: () => saveWorkspace(),
+      // Dragging leaves the fixed presets; the combo has to follow.
+      onView: (name) => {
+        const combo = document.getElementById("view-combo");
+        if (combo && combo.value !== name) combo.value = name;
+      },
+    });
+    // The page owns a translated empty state (#viewport-empty); the viewport HUD
+    // must not draw a second one underneath it.
+    state.renderer.setEmptyHint(false);
+    // Ticking a row changes who is reconstructed and therefore what the viewport
+    // shows; picking the active row only moves the editing focus.
+    RGB.People.init({onChange: (project) => {
+      state.project = project;
+      applyActorStyle();
+      if (!state.projectId) return;
+      RGB.Timeline.setProject(project, windowRange(project));
+      loadOtherActors(state.projectId, project);
+    }});
+    RGB.Sidebar.init({
+      callbacks: {
+        reconstruct: () => startJob("people"),
+        applyCorrection: () => startJob("correct"),
+        preparePreview: () => startJob("export"),
+        cancel: cancelJob,
+        modelManager: modelManagerDialog,
+      },
+    });
+    initShortcuts();
+    loadLocalSettings();
+    const hamer = document.getElementById("toggle-hamer");
+    if (hamer) {
+      hamer.addEventListener("change", async () => {
+        if (!state.projectId) {
+          hamer.checked = !hamer.checked;
+          shell.setStatus("message.noProject", "bad");
+          return;
+        }
+        try {
+          await api.post(`${api.projectPath(state.projectId)}/hands`, {hamer: hamer.checked});
+          shell.setStatus("message.handsSaved", "ok");
+        } catch (problem) {
+          hamer.checked = !hamer.checked;
+          shell.setStatus("message.error", "bad", {message: problem.message});
+        }
+      });
+    }
+
+    document.getElementById("action-open-project").addEventListener("click", () => {
+      shell.closeMenus();
+      openProjectDialog();
+    });
+    document.getElementById("action-export").addEventListener("click", () => {
+      shell.closeMenus();
+      exportDialog();
+    });
+    document.getElementById("action-export-preview").addEventListener("click", () => {
+      shell.closeMenus();
+      exportPreview();
+    });
+    document.getElementById("action-save-as").addEventListener("click", () => {
+      shell.closeMenus();
+      saveAsDialog();
+    });
+    document.getElementById("action-open-folder").addEventListener("click", () => {
+      shell.closeMenus();
+      if (!state.project) return shell.setStatus("message.noProject", "bad");
+      api.post(`${api.projectPath(state.project.id)}/open`, {}).catch((problem) => {
+        shell.setStatus("message.error", "bad", {message: problem.message});
+      });
+    });
+    document.getElementById("action-check-system").addEventListener("click", () => {
+      shell.closeMenus();
+      systemDialog();
+    });
+    document.getElementById("action-controls").addEventListener("click", () => {
+      shell.closeMenus();
+      controlsDialog();
+    });
+    document.getElementById("action-find-people").addEventListener("click", () => {
+      if (!state.project) return shell.setStatus("message.noProject", "bad");
+      startJob("detect");
+    });
+    document.getElementById("action-reset-locks").addEventListener("click", () => {
+      if (RGB.Timeline.clearLocks) RGB.Timeline.clearLocks();
+    });
+    document.getElementById("action-reset-trim").addEventListener("click", () => {
+      if (RGB.Timeline.resetTrim) RGB.Timeline.resetTrim();
+    });
+    document.getElementById("take-combo").addEventListener("change", (event) => {
+      if (event.target.value) openProject(event.target.value);
+    });
+
+    const query = new URLSearchParams(location.search);
+    const initial = query.get("project");
+    await refreshHealth();
+    if (initial) await openProject(initial);
+    else shell.setStatus("footer.noProject", "");
+    const selftest = query.get("selftest");
+    // The Model Manager needs no project, so it runs either way.
+    if (selftest === "models") await modelSelftest(query);
+    else if (initial && selftest === "footlock") await footLockSelftest();
+    else if (initial && selftest === "lang") await languageSelftest(query);
+    else if (initial && selftest === "export") await exportSelftest();
+    else if (initial && selftest === "timeline") await timelineSelftest();
+    else if (initial && selftest === "upload") await uploadSelftest();
+    else if (initial && selftest === "render") await renderSelftest();
+    else if (initial && selftest === "interactions") await interactionSelftest();
+    else if (initial && selftest === "actors") await actorSelftest();
+    else if (initial && selftest === "flow") await flowSelftest(query);
+  }
+
+  window.RGB.App = {
+    openProject,
+    refreshProject,
+    startJob,
+    openProjectDialog,
+    exportDialog,
+    saveAsDialog,
+    systemDialog,
+    refreshStatus: () => shell.setProjectTitle(describeLabel(state.project)),
+    state,
+  };
+
+  boot().catch((problem) => {
+    shell.setStatus("message.error", "bad", {message: problem.message});
+  });
+})();

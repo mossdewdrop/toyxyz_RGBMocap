@@ -1,0 +1,4869 @@
+// Local HTTP server for the browser front end.
+//
+// The application opens a browser instead of a desktop window: this process serves
+// the static UI, the project listing and (from the next milestone) the pipeline
+// API. It binds loopback only, prints the URL it is serving, and can open the
+// default browser itself.
+//
+// usage: mocap_server [--port 8765] [--open] [--root <application root>]
+#ifdef _WIN32
+// Before every Windows header: `ws2tcpip.h` pulls in the min/max macros otherwise.
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+// The names Winsock gives the socket layer, so the code below stays one text.
+using SOCKET = int;
+using socket_length = socklen_t;
+constexpr SOCKET INVALID_SOCKET = -1;
+constexpr int SD_SEND = SHUT_WR;
+inline int closesocket(SOCKET socket) { return ::close(socket); }
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "artifacts.h"
+#include "blender.h"
+#include "dotenv.h"
+#include "foot_records.h"
+#include "gpu.h"
+#include "compute_policy.h"
+#include "json.h"
+#include "placement.h"
+#include "platform.h"
+#include "project.h"
+#include "scene_floor.h"
+#include "services.h"
+#include "transcode.h"
+#include "video.h"
+
+#ifdef _WIN32
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "psapi.lib")
+using socket_length = int;
+#endif
+
+namespace fs = std::filesystem;
+using jsonlite::Value;
+
+namespace {
+
+constexpr const char* kVersion = "0.1.0";
+constexpr int kDefaultPort = 8765;
+constexpr size_t kMaxRequestBytes = 8 << 20;
+// Clips are uploaded as the raw request body, so they get their own, larger bound.
+constexpr size_t kMaxUploadBytes = 4ull << 30;
+
+struct Options {
+    int port = kDefaultPort;
+    bool open_browser = false;
+    // Whether the command line set them, so `.env` can supply the ones it did not.
+    bool port_given = false;
+    bool open_given = false;
+    fs::path root;
+    std::string tools;  // where the stage executables live; defaults under `root`
+};
+
+// -- process log -------------------------------------------------------------
+//
+// One file per start under `log/`, plus everything on the console: a run is long,
+// and what it did has to outlive the window. Stage output is echoed here as it
+// arrives, so the console shows progress instead of a single banner.
+
+std::mutex g_log_mutex;
+std::FILE* g_log_file = nullptr;
+
+std::string stamp_now(bool with_date) {
+    const std::time_t seconds = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &seconds);
+#else
+    localtime_r(&seconds, &local);
+#endif
+    char text[40] = {0};
+    std::strftime(text, sizeof(text), with_date ? "%Y%m%d-%H%M%S" : "%H:%M:%S", &local);
+    return text;
+}
+
+void log_line(const std::string& text) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    const std::string line = "[" + stamp_now(false) + "] " + text + "\n";
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    std::fflush(stdout);
+    if (g_log_file != nullptr) {
+        std::fwrite(line.data(), 1, line.size(), g_log_file);
+        std::fflush(g_log_file);
+    }
+}
+
+std::string log_open(const fs::path& root) {
+    std::error_code code;
+    const fs::path folder = root / "log";
+    fs::create_directories(folder, code);
+    if (!fs::is_directory(folder, code)) return {};
+    fs::path file = folder / ("mocap-" + stamp_now(true) + ".log");
+    // Two starts in the same second keep their own files.
+    for (int suffix = 1; fs::exists(file, code) && suffix < 100; ++suffix)
+        file = folder / ("mocap-" + stamp_now(true) + "-" + std::to_string(suffix) + ".log");
+    g_log_file = std::fopen(file.generic_string().c_str(), "w");
+    return g_log_file == nullptr ? std::string() : file.generic_string();
+}
+
+// -- resource safety ---------------------------------------------------------
+//
+// The desktop preference the original keeps in `config/local.json`: stop a run
+// when RAM or Windows commit headroom runs out, and cap the model arena so the
+// rest of the desktop keeps working. It is local, not part of a project.
+
+#ifdef _WIN32
+std::string narrow_text(const std::wstring& text);
+std::wstring widen_text(const std::string& text);
+#endif
+
+// FlowHMR's per-branch RoPE table pins this; the reference refuses longer clips.
+constexpr int64_t kMaxMotionFrames = 5000;
+
+constexpr unsigned long long kGiB = 1024ull * 1024 * 1024;
+constexpr unsigned long long kMiB = 1024ull * 1024;
+
+struct MemoryFacts {
+    unsigned long long available = 0;
+    unsigned long long total = 0;
+    unsigned long long commit = 0;  // commit limit minus commit total
+    bool commit_known = false;
+};
+
+MemoryFacts read_memory() {
+    MemoryFacts facts;
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        facts.available = status.ullAvailPhys;
+        facts.total = status.ullTotalPhys;
+    }
+    PERFORMANCE_INFORMATION info{};
+    info.cb = sizeof(info);
+    if (GetPerformanceInfo(&info, sizeof(info)) != 0) {
+        facts.commit = (info.CommitLimit - info.CommitTotal) * info.PageSize;
+        facts.commit_known = true;
+    }
+#else
+    // Linux has no commit charge to read, so the guard watches available RAM.
+    std::ifstream stream("/proc/meminfo");
+    std::string line;
+    while (std::getline(stream, line)) {
+        unsigned long long value = 0;
+        if (std::sscanf(line.c_str(), "MemTotal: %llu", &value) == 1) {
+            facts.total = value * 1024ull;
+        } else if (std::sscanf(line.c_str(), "MemAvailable: %llu", &value) == 1) {
+            facts.available = value * 1024ull;
+        }
+    }
+#endif
+    return facts;
+}
+
+// Enough left for the desktop: the reference's 8 % of RAM, between 1 and 4 GiB.
+unsigned long long ram_reserve(unsigned long long total) {
+    if (const char* text = std::getenv("RGB_MOCAP_RAM_RESERVE_MIB")) {
+        const unsigned long long mib = std::strtoull(text, nullptr, 10);
+        if (mib > 0) return mib * kMiB;
+    }
+    const unsigned long long wanted = total * 8 / 100;
+    return std::max(kGiB, std::min(4 * kGiB, wanted));
+}
+
+struct MemoryPressure {
+    bool low = false;
+    bool critical = false;
+    std::string detail;
+};
+
+MemoryPressure memory_pressure(const MemoryFacts& facts) {
+    MemoryPressure out;
+    unsigned long long reserve = ram_reserve(facts.total);
+    const bool available_low = facts.available < reserve;
+    const bool commit_low = facts.commit_known && facts.commit < kGiB;
+    if (!available_low && !commit_low) return out;
+    char text[192] = {0};
+    std::snprintf(text, sizeof(text), "available RAM %.2f GiB (system reserve %.2f GiB)",
+                  static_cast<double>(facts.available) / kGiB,
+                  static_cast<double>(reserve) / kGiB);
+    out.detail = text;
+    if (facts.commit_known) {
+        std::snprintf(text, sizeof(text), "; Windows allocation headroom %.2f GiB",
+                      static_cast<double>(facts.commit) / kGiB);
+        out.detail += text;
+    }
+    out.low = true;
+    out.critical = facts.available < 256 * kMiB || (facts.commit_known && facts.commit < 256 * kMiB);
+    return out;
+}
+
+// Naming the holders turns a dead end into something the operator can fix.
+std::string rank_holders(const std::map<std::string, unsigned long long>& by_name,
+                         size_t limit) {
+    std::vector<std::pair<unsigned long long, std::string>> ranked;
+    for (const auto& item : by_name) ranked.emplace_back(item.second, item.first);
+    std::sort(ranked.rbegin(), ranked.rend());
+    std::string text;
+    for (size_t index = 0; index < ranked.size() && index < limit; ++index) {
+        if (!text.empty()) text += ", ";
+        char size[48] = {0};
+        std::snprintf(size, sizeof(size), " %.1f GiB",
+                      static_cast<double>(ranked[index].first) / kGiB);
+        text += ranked[index].second + size;
+    }
+    return text;
+}
+
+#ifdef _WIN32
+std::string top_committers(size_t limit = 6) {
+    std::map<std::string, unsigned long long> by_name;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry) != 0) {
+            do {
+                const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                                   entry.th32ProcessID);
+                if (process == nullptr) continue;
+                PROCESS_MEMORY_COUNTERS_EX counters{};
+                if (GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                                         sizeof(counters)) != 0)
+                    by_name[narrow_text(entry.szExeFile)] += counters.PrivateUsage;
+                CloseHandle(process);
+            } while (Process32NextW(snapshot, &entry) != 0);
+        }
+        CloseHandle(snapshot);
+    }
+    return rank_holders(by_name, limit);
+}
+#else
+std::string top_committers(size_t limit = 6) {
+    // /proc/<pid>/status carries the same two facts: the name and the resident
+    // size of the process.
+    std::map<std::string, unsigned long long> by_name;
+    std::error_code code;
+    for (const auto& entry : fs::directory_iterator(
+             "/proc", fs::directory_options::skip_permission_denied, code)) {
+        if (code) break;
+        const std::string name = entry.path().filename().generic_string();
+        if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) continue;
+        std::ifstream status(entry.path() / "status");
+        std::string line;
+        std::string process_name;
+        unsigned long long resident = 0;
+        while (std::getline(status, line)) {
+            char value[256] = {0};
+            unsigned long long kb = 0;
+            if (std::sscanf(line.c_str(), "Name: %255s", value) == 1) {
+                process_name = value;
+            } else if (std::sscanf(line.c_str(), "VmRSS: %llu kB", &kb) == 1) {
+                resident = kb * 1024ull;
+            }
+        }
+        if (!process_name.empty() && resident > 0) by_name[process_name] += resident;
+    }
+    return rank_holders(by_name, limit);
+}
+#endif
+
+fs::path local_settings_path(const fs::path& root) { return root / "config" / "local.json"; }
+
+// Only an explicit opt-out disables the guard, as in the original.
+bool resource_safety_enabled(const fs::path& root) {
+    if (const char* value = std::getenv("RGB_MOCAP_RESOURCE_SAFETY"))
+        if (std::strcmp(value, "0") == 0) return false;
+    bool found = false;
+    Value settings;
+    std::string error;
+    if (project::read_json(local_settings_path(root).generic_string(), found, settings, error) &&
+        found)
+        if (const Value* value = settings.find("resource_safety"))
+            if (value->is_bool()) return value->boolean();
+    return true;
+}
+
+bool save_resource_safety(const fs::path& root, bool enabled, std::string& error) {
+    Value settings = Value::object();
+    bool found = false;
+    if (project::read_json(local_settings_path(root).generic_string(), found, settings, error) &&
+        found && settings.is_object()) {
+        // keep whatever else the file holds
+    } else {
+        settings = Value::object();
+        error.clear();
+    }
+    settings.set("resource_safety", Value(enabled));
+    std::error_code code;
+    fs::create_directories(local_settings_path(root).parent_path(), code);
+    return project::atomic_json(local_settings_path(root).generic_string(), settings, error);
+}
+
+// The VRAM this run may use: the arena cap when one is set, else the whole card.
+unsigned long long usable_vram(bool safety) {
+    const gpu::Info info = gpu::query();
+    if (!info.available || info.devices.empty()) return 0;
+    const unsigned long long total = info.devices[0].total_bytes;
+    if (!safety) return total;
+    const unsigned long long reserve = (600 + (total > 15 * kGiB ? 100 : 0)) * kMiB;
+    return total > reserve ? total - reserve : 0;
+}
+
+// Sampled camera views that budget holds: the VGGT model has a fixed footprint and
+// every view adds an activation set. The stage samples to fit this number.
+int camera_view_budget(unsigned long long bytes) {
+    if (bytes == 0) return 127;
+    const double gib = static_cast<double>(bytes) / kGiB;
+    return std::max(8, std::min(127, static_cast<int>((gib - 5.6) / 0.15)));
+}
+
+// Hands the model services the arena budget this run may use; no variable means
+// "no cap", which is what an unguarded run or a CPU run wants.
+void apply_gpu_budget(const fs::path& root, bool safety, bool on_gpu) {
+    if (!safety || !on_gpu) {
+        platform::unset_env("RGB_MOCAP_GPU_MEM_LIMIT");
+        return;
+    }
+    const gpu::Info info = gpu::query();
+    if (!info.available || info.devices.empty()) return;
+    const unsigned long long total = info.devices[0].total_bytes;
+    const unsigned long long free_bytes = info.devices[0].free_bytes;
+    // The cap is a share of the whole card. Budgeting from the free count instead
+    // makes a crowded desktop fail a model that would otherwise fit, and ORT's
+    // arena cannot grow past the cap when a later activation needs more.
+    const unsigned long long reserve = (600 + (total > 15 * kGiB ? 100 : 0)) * kMiB;
+    const unsigned long long limit = total > reserve ? total - reserve : 0;
+    if (limit == 0) {
+        platform::unset_env("RGB_MOCAP_GPU_MEM_LIMIT");
+        return;
+    }
+    const std::string text = std::to_string(limit);
+    platform::set_env("RGB_MOCAP_GPU_MEM_LIMIT", text);
+    char line[192] = {0};
+    std::snprintf(line, sizeof(line),
+                  "resource safety: VRAM budget %.2f GiB of %.2f GiB (%.2f GiB free)",
+                  static_cast<double>(limit) / kGiB, static_cast<double>(total) / kGiB,
+                  static_cast<double>(free_bytes) / kGiB);
+    log_line(line);
+}
+
+// Mirrors a stage log into the process log line by line, at whatever rate it grows.
+class LogEcho {
+public:
+    explicit LogEcho(fs::path file) : file_(std::move(file)) {}
+
+    void poll() {
+        std::error_code code;
+        const auto size = static_cast<long long>(fs::file_size(file_, code));
+        if (code || size <= offset_) return;
+        std::ifstream input(file_, std::ios::binary);
+        if (!input) return;
+        input.seekg(static_cast<std::streamoff>(offset_));
+        std::string text(static_cast<size_t>(size - offset_), '\0');
+        input.read(text.data(), static_cast<std::streamsize>(text.size()));
+        offset_ = size;
+        carry_ += text;
+        size_t start = 0;
+        for (size_t at = carry_.find('\n', start); at != std::string::npos;
+             at = carry_.find('\n', start)) {
+            std::string line = carry_.substr(start, at - start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) log_line("  " + line);
+            start = at + 1;
+        }
+        carry_.erase(0, start);
+    }
+
+private:
+    fs::path file_;
+    long long offset_ = 0;
+    std::string carry_;
+};
+
+std::string read_file(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    std::ostringstream buffer;
+    buffer << stream.rdbuf();
+    return buffer.str();
+}
+
+bool write_all(SOCKET socket, const char* data, size_t size) {
+    while (size) {
+        const int sent = ::send(socket, data, static_cast<int>(size), 0);
+        if (sent <= 0) return false;
+        data += sent;
+        size -= static_cast<size_t>(sent);
+    }
+    return true;
+}
+
+// Walk up from the executable until the web front end is found, so the binary can
+// live in build/Release, native_engine/gpu_run or the application root.
+// Every IPv4 address this machine answers on, so a wildcard bind can say which URL
+// to hand out instead of leaving the operator to guess.
+std::vector<std::string> local_addresses() {
+    std::vector<std::string> out;
+    char host[256] = {0};
+    if (::gethostname(host, sizeof(host)) != 0) return out;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    if (::getaddrinfo(host, nullptr, &hints, &found) != 0) return out;
+    for (addrinfo* entry = found; entry != nullptr; entry = entry->ai_next) {
+        if (entry->ai_addr == nullptr) continue;
+        const auto* address = reinterpret_cast<const sockaddr_in*>(entry->ai_addr);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&address->sin_addr);
+        if (bytes[0] == 127) continue;
+        char text[INET_ADDRSTRLEN] = {0};
+        if (::inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text)) == nullptr) continue;
+        const std::string value(text);
+        if (std::find(out.begin(), out.end(), value) == out.end()) out.push_back(value);
+    }
+    ::freeaddrinfo(found);
+    return out;
+}
+
+fs::path discover_root(const fs::path& override_root) {
+    if (!override_root.empty()) return override_root;
+    std::error_code error;
+    fs::path current = fs::path(platform::self_dir());
+    for (int depth = 0; depth < 5 && !current.empty(); ++depth) {
+        if (fs::is_regular_file(current / "web" / "index.html", error)) return current;
+        if (!current.has_parent_path() || current.parent_path() == current) break;
+        current = current.parent_path();
+    }
+    return fs::path(".");
+}
+
+std::string mime_type(const std::string& extension) {
+    static const std::map<std::string, std::string> types = {
+        {".html", "text/html; charset=utf-8"}, {".js", "text/javascript; charset=utf-8"},
+        {".mjs", "text/javascript; charset=utf-8"}, {".css", "text/css; charset=utf-8"},
+        {".json", "application/json; charset=utf-8"}, {".svg", "image/svg+xml"},
+        {".png", "image/png"}, {".jpg", "image/jpeg"}, {".webp", "image/webp"},
+        {".ico", "image/x-icon"}, {".wasm", "application/wasm"}, {".glb", "model/gltf-binary"},
+        {".gltf", "model/gltf+json"}, {".map", "application/json"},
+    };
+    auto item = types.find(extension);
+    return item == types.end() ? "application/octet-stream" : item->second;
+}
+
+struct Response {
+    int status = 200;
+    std::string content_type = "application/json; charset=utf-8";
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+
+Response json_response(Value value, int status = 200) {
+    Response response;
+    response.status = status;
+    response.body = value.dump();
+    return response;
+}
+
+Response error_response(int status, const std::string& message) {
+    Value body = Value::object();
+    body.set("error", message);
+    return json_response(std::move(body), status);
+}
+
+// An error the page can say in its own language: `message` stays the English
+// fallback, `code` names an i18n key and `params` supplies its placeholders.
+Response error_response(int status, const std::string& message, const std::string& code,
+                        const Value& params) {
+    Value body = Value::object();
+    body.set("error", message);
+    body.set("code", code);
+    body.set("params", params);
+    return json_response(std::move(body), status);
+}
+
+const char* status_text(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 304: return "Not Modified";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
+        case 413: return "Payload Too Large";
+        case 416: return "Range Not Satisfiable";
+        case 422: return "Unprocessable Content";
+        case 500: return "Internal Server Error";
+        default: return "OK";
+    }
+}
+
+
+
+// Every person's boxes for the clip overlay. `people/person_000N/tracking.npz`
+// holds one row per frame; frames the tracker did not see stay null.
+struct TrackingDocument {
+    bool ok = false;
+    std::string error;
+    Value value;
+};
+
+// One person's table, named in `people.json`.
+struct PersonTracking {
+    int id = 0;
+    std::string name;
+    std::string color;
+    std::string source;
+};
+
+float tracking_value(const artifacts::Array* array, size_t index) {
+    if (array == nullptr) return 0.0f;
+    switch (array->dtype) {
+        case artifacts::Dtype::F64: return static_cast<float>(array->f64()[index]);
+        case artifacts::Dtype::I64: return static_cast<float>(array->i64()[index]);
+        case artifacts::Dtype::Bool: return array->u8()[index] ? 1.0f : 0.0f;
+        default: return array->f32()[index];
+    }
+}
+
+// Projects written before the people folder layout keep one `person_NNN`
+// directory at the root. Nothing is moved on open: the port reads that layout
+// and writes the current one the next time the project is reconstructed.
+std::vector<std::pair<int, std::string>> legacy_people(const fs::path& folder) {
+    std::vector<std::pair<int, std::string>> found;
+    std::error_code code;
+    for (const auto& entry : fs::directory_iterator(folder, code)) {
+        if (code || !entry.is_directory()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("person_", 0) != 0) continue;
+        const std::string digits = name.substr(7);
+        if (digits.empty() ||
+            !std::all_of(digits.begin(), digits.end(),
+                         [](unsigned char character) { return std::isdigit(character); }))
+            continue;
+        found.emplace_back(std::atoi(digits.c_str()), name);
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+// `slot == 0` means "the first person on disk". The name stays relative to the
+// project so it can be joined or validated like a manifest's `preview`.
+std::string legacy_person_folder(const fs::path& folder, int slot) {
+    const std::vector<std::pair<int, std::string>> people = legacy_people(folder);
+    if (people.empty()) return {};
+    if (slot == 0) return people.front().second;
+    for (const auto& person : people)
+        if (person.first == slot) return person.second;
+    return {};
+}
+
+TrackingDocument read_tracking(const fs::path& folder) {
+    TrackingDocument out;
+    // A take carries its own trimmed table at its root and names its person in
+    // its manifest; a full project points at the active person's folder.
+    const fs::path own = folder / "tracking.npz";
+    std::error_code present;
+    const bool local = fs::is_regular_file(own, present);
+    bool found = false;
+    std::string error;
+    int active = 1;
+    std::string source = own.generic_string();
+    std::vector<PersonTracking> persons;
+    Value body;
+    if (!project::read_json((folder / "project.json").generic_string(), found, body, error)) {
+        out.error = "no project";
+        return out;
+    }
+    if (local) {
+        if (const Value* id = body.find("person_id"))
+            if (id->is_integer()) active = static_cast<int>(id->integer64());
+    } else if (!fs::is_regular_file(folder / "people.json", present)) {
+        std::string legacy;
+        if (const Value* id = body.find("person_id"))
+            if (id->is_integer()) legacy = legacy_person_folder(folder, id->integer());
+        if (legacy.empty()) legacy = legacy_person_folder(folder, 0);
+        if (legacy.empty()) {
+            out.error = "no people";
+            return out;
+        }
+        if (const Value* id = body.find("person_id"))
+            if (id->is_integer()) active = static_cast<int>(id->integer64());
+        source = (folder / legacy / "tracking.npz").generic_string();
+    } else {
+        Value people;
+        if (!project::read_json((folder / "people.json").generic_string(), found, people,
+                                error) ||
+            !found) {
+            out.error = "no people";
+            return out;
+        }
+        if (const Value* value = people.find("active"))
+            if (value->is_integer()) active = static_cast<int>(value->integer64());
+        std::string preview;
+        if (const Value* list = people.find("people")) {
+            for (const Value& person : list->items()) {
+                const Value* number = person.find("id");
+                const Value* guard = person.find("preview");
+                if (number == nullptr || guard == nullptr || !guard->is_string()) continue;
+                std::string manifest;
+                if (!project::safe_child(folder.generic_string(), guard->text(), manifest))
+                    continue;
+                PersonTracking entry;
+                entry.id = static_cast<int>(number->integer64());
+                if (const Value* name = person.find("name")) entry.name = name->text();
+                if (const Value* color = person.find("color")) entry.color = color->text();
+                entry.source = (fs::path(manifest) / "tracking.npz").generic_string();
+                persons.push_back(entry);
+                if (entry.id == active) preview = entry.source;
+            }
+        }
+        if (preview.empty()) {
+            out.error = "no tracking";
+            return out;
+        }
+        source = preview;
+    }
+    artifacts::Archive archive;
+    if (!artifacts::load_any(source, archive, error)) {
+        out.error = "no tracking";
+        return out;
+    }
+    const artifacts::Array* boxes = archive.find("boxes");
+    if (boxes == nullptr || boxes->shape.size() < 2) {
+        out.error = "no tracking";
+        return out;
+    }
+    Value document = Value::object();
+    if (const Value* width = body.find("width")) document.set("width", *width);
+    if (const Value* height = body.find("height")) document.set("height", *height);
+    // The window the stages ran on. people_stage writes each person's table over
+    // that window, so the rows already start at its first frame; a table that
+    // covers the whole clip (the earlier layout) is sliced down to it instead.
+    size_t window_begin = 0;
+    size_t window_length = 0;
+    if (const Value* window = body.find("person_frames")) {
+        const auto& bounds = window->items();
+        if (window->is_array() && bounds.size() == 2 && bounds[0].integer64() >= 0 &&
+            bounds[1].integer64() > bounds[0].integer64()) {
+            window_begin = static_cast<size_t>(bounds[0].integer64());
+            window_length = static_cast<size_t>(bounds[1].integer64() - bounds[0].integer64());
+        }
+    }
+    const auto window_of = [&](size_t total, size_t* from, size_t* take) {
+        *from = 0;
+        *take = total;
+        if (window_length == 0) return;
+        if (total <= window_length) {
+            *take = std::min(total, window_length);
+            return;
+        }
+        *from = std::min(window_begin, total);
+        *take = std::min(window_length, total - *from);
+    };
+    // One table's boxes over its own window, as the page indexes them.
+    const auto window_boxes = [&](const artifacts::Archive& table, Value* boxes_out,
+                                  Value* seen_out) {
+        const artifacts::Array* boxes = table.find("boxes");
+        const artifacts::Array* observed = table.find("observed");
+        const size_t total = boxes == nullptr || boxes->shape.size() < 2
+                                 ? 0
+                                 : static_cast<size_t>(boxes->shape[0]);
+        size_t first = 0, count = 0;
+        window_of(total, &first, &count);
+        Value list = Value::array();
+        Value seen = Value::array();
+        for (size_t index = 0; index < count; ++index) {
+            const size_t frame = first + index;
+            const bool visible = observed != nullptr && tracking_value(observed, frame) > 0.5f;
+            seen.push(Value(visible));
+            if (!visible) {
+                list.push(Value());
+                continue;
+            }
+            Value box = Value::array();
+            for (size_t axis = 0; axis < 4; ++axis)
+                box.push(Value(static_cast<double>(tracking_value(boxes, frame * 4 + axis))));
+            list.push(std::move(box));
+        }
+        *boxes_out = std::move(list);
+        *seen_out = std::move(seen);
+    };
+    Value list, seen;
+    window_boxes(archive, &list, &seen);
+    const size_t frames = list.items().size();
+    document.set("frames", Value(static_cast<int64_t>(frames)));
+    document.set("person", Value(active));
+    size_t first = 0, ignored = 0;
+    window_of(static_cast<size_t>(boxes->shape[0]), &first, &ignored);
+    document.set("first", Value(static_cast<int64_t>(first)));
+    document.set("observed", std::move(seen));
+    document.set("boxes", std::move(list));
+    // Every person's boxes too, so the overlay can show who is who; the active
+    // person's stay in the top level fields for the older readers.
+    if (!persons.empty()) {
+        Value everyone = Value::array();
+        for (const PersonTracking& person : persons) {
+            artifacts::Archive table;
+            std::string read_error;
+            if (!artifacts::load_any(person.source, table, read_error)) continue;
+            Value boxes_out, seen_out;
+            window_boxes(table, &boxes_out, &seen_out);
+            Value entry = Value::object();
+            entry.set("id", Value(int64_t{person.id}));
+            entry.set("name", Value(person.name));
+            entry.set("color", Value(person.color));
+            entry.set("observed", std::move(seen_out));
+            entry.set("boxes", std::move(boxes_out));
+            everyone.push(std::move(entry));
+        }
+        document.set("people", std::move(everyone));
+    }
+    out.ok = true;
+    out.value = std::move(document);
+    return out;
+}
+
+// A project reference: a plain id, or any `<...>/takes/<window>` path, because a
+// person's takes live in their own folder (`people/person_0001/takes/...`). Every
+// segment has to be safe, so a reference can never leave the projects folder.
+fs::path project_folder(const fs::path& root, const std::string& ref) {
+    const auto safe = [](const std::string& piece) {
+        return !piece.empty() && piece.find("..") == std::string::npos &&
+               piece.find('/') == std::string::npos && piece.find('\\') == std::string::npos;
+    };
+    std::vector<std::string> pieces;
+    size_t at = 0;
+    while (true) {
+        const size_t hit = ref.find('/', at);
+        pieces.push_back(ref.substr(at, hit == std::string::npos ? std::string::npos : hit - at));
+        if (hit == std::string::npos) break;
+        at = hit + 1;
+    }
+    for (const std::string& piece : pieces)
+        if (!safe(piece)) return fs::path();
+    if (pieces.size() == 1) return root / "projects" / pieces[0];
+    if (pieces.size() < 3 || pieces[pieces.size() - 2] != "takes") return fs::path();
+    fs::path path = root / "projects";
+    for (const std::string& piece : pieces) path /= piece;
+    return path;
+}
+
+// What a stage read and the settings it ran with. Equal fingerprints mean the
+// recorded result still describes this project, the reference's content check.
+std::string stage_fingerprint(const fs::path& project, const std::string& stage) {
+    std::string payload = "v1|" + stage;
+    const auto add_file = [&payload](const char* label, const fs::path& path) {
+        project::Stat stamp;
+        payload += "|";
+        payload += label;
+        if (project::file_stat(path.generic_string(), stamp))
+            payload += "=" + std::to_string(stamp.size) + ":" + std::to_string(stamp.modified);
+        else
+            payload += "=missing";
+    };
+    add_file("clip", project / "input.mp4");
+    if (stage == "people" || stage == "flowhmr") {
+        add_file("observations", project / "people" / "observations.npz");
+    } else if (stage == "hand_refine") {
+        add_file("prediction", project / "flow_prediction.npz");
+        add_file("hand_boxes", project / "flow_hand_boxes.npy");
+    } else if (stage == "correct") {
+        add_file("prediction", project / "flow_prediction.npz");
+        add_file("hamer", project / "flow_hamer_prediction.npz");
+    } else if (stage == "flow_export" || stage == "motion_mesh") {
+        add_file("corrected", project / "corrected_initial.npz");
+    }
+    bool found = false;
+    jsonlite::Value state;
+    std::string error;
+    if (project::read_json((project / "project.json").generic_string(), found, state, error) &&
+        found) {
+        for (const char* key : {"flow_options", "correction", "export", "person_frames"}) {
+            if (const Value* value = state.find(key))
+                payload += "|" + std::string(key) + "=" + value->dump();
+        }
+    }
+    return project::digest_text(payload).substr(0, 16);
+}
+
+// Where one person's motion lives: their own `motion/` folder (this port), the
+// newest take (the reference keeps every reconstructed interval as a take), or
+// the legacy `person_NNN` folder at the project root.
+fs::path person_motion_path(const fs::path& project, int slot, const std::string& name) {
+    char folder[24] = {0};
+    std::snprintf(folder, sizeof(folder), "person_%04d", slot);
+    std::error_code code;
+    const fs::path base = project / "people" / folder;
+    fs::path candidate = base / "motion" / name;
+    if (fs::is_regular_file(candidate, code)) return candidate;
+    std::vector<fs::path> windows;
+    for (const auto& entry : fs::directory_iterator(base / "takes", code)) {
+        if (code || !entry.is_directory()) continue;
+        windows.push_back(entry.path());
+    }
+    std::sort(windows.begin(), windows.end());
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        candidate = *it / name;
+        if (fs::is_regular_file(candidate, code)) return candidate;
+    }
+    const std::string legacy = legacy_person_folder(project, slot);
+    if (!legacy.empty()) {
+        candidate = project / legacy / name;
+        if (fs::is_regular_file(candidate, code)) return candidate;
+    }
+    return {};
+}
+
+// The one camera every placed actor is viewed with: the anchor take's camera, its
+// heading folded out, standing at the shared camera height. Mirrors
+// `flow_scene.prepare_cameras`; false when the scene has no placement yet.
+// The one camera every placed actor is viewed with, in the form
+// `flow_scene.prepare_cameras` publishes: the anchor take's camera with its own
+// heading folded out, standing at the shared camera height.
+struct SceneCamera {
+    bool ok = false;
+    double view[16] = {0};   // world-to-camera, OpenCV axes
+    double height = 0.0;
+    double intrinsics[9] = {0};
+    int anchor_id = 0;
+    double rotation[9] = {0};
+};
+
+SceneCamera resolve_scene_camera(const fs::path& project) {
+    SceneCamera scene;
+    std::error_code code;
+    artifacts::Archive camera;
+    std::string error;
+    if (!artifacts::load_any((project / "flow_camera.npz").generic_string(), camera, error))
+        return scene;
+    const artifacts::Array* track = camera.find("camera_RT_yup");
+    if (track == nullptr || track->dtype != artifacts::Dtype::F32 || track->count() < 16)
+        return scene;
+    for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column)
+            scene.rotation[row * 3 + column] =
+                static_cast<double>(track->f32()[row * 4 + column]);
+    {
+        Value state;
+        bool found = false;
+        std::string ignored;
+        if (project::read_json((project / "project.json").generic_string(), found, state, ignored) &&
+            found) {
+            if (const Value* owner = state.find("root_person"))
+                if (owner->is_integer()) scene.anchor_id = static_cast<int>(owner->integer64());
+        }
+    }
+    std::vector<int> ids;
+    {
+        Value people;
+        bool found = false;
+        std::string ignored;
+        if (project::read_json((project / "people.json").generic_string(), found, people,
+                               ignored) &&
+            found) {
+            if (const Value* list = people.find("people"))
+                for (const Value& person : list->items()) {
+                    const Value* id = person.find("id");
+                    if (id != nullptr && id->is_integer())
+                        ids.push_back(static_cast<int>(id->integer64()));
+                }
+        }
+    }
+    // Equal-actor median of the fitted camera heights; one take per actor here, so
+    // each actor contributes its own estimate.
+    std::vector<double> heights;
+    for (const int id : ids) {
+        fs::path record = person_motion_path(project, id, "flow_world.json");
+        if (id == scene.anchor_id && fs::is_regular_file(project / "flow_world.json", code))
+            record = project / "flow_world.json";
+        if (record.empty()) continue;
+        Value placement_record;
+        bool found = false;
+        std::string ignored;
+        if (!project::read_json(record.generic_string(), found, placement_record, ignored) ||
+            !found)
+            continue;
+        const Value* height = placement_record.find("camera_height");
+        if (height != nullptr && height->is_number()) heights.push_back(height->number());
+        // The intrinsics the anchors were measured with; every actor shares them.
+        if (scene.intrinsics[0] == 0.0) {
+            if (const Value* intrinsic = placement_record.find("intrinsics"))
+                if (intrinsic->is_array() && intrinsic->items().size() == 3) {
+                    int row = 0;
+                    for (const Value& line : intrinsic->items()) {
+                        if (!line.is_array() || line.items().size() != 3 || row > 2) break;
+                        int column = 0;
+                        for (const Value& number : line.items()) {
+                            if (column > 2) break;
+                            scene.intrinsics[row * 3 + column] = number.number();
+                            ++column;
+                        }
+                        ++row;
+                    }
+                }
+        }
+    }
+    if (heights.empty()) return scene;
+    std::sort(heights.begin(), heights.end());
+    const size_t middle = heights.size() / 2;
+    scene.height = heights.size() % 2 == 1
+                       ? heights[middle]
+                       : (heights[middle - 1] + heights[middle]) * 0.5;
+    std::string camera_error;
+    scene.ok = placement::scene_camera(scene.rotation, scene.height, scene.view, camera_error);
+    return scene;
+}
+
+bool scene_view(const fs::path& project, double view[16]) {
+    const SceneCamera scene = resolve_scene_camera(project);
+    if (!scene.ok) return false;
+    std::memcpy(view, scene.view, sizeof(scene.view));
+    return true;
+}
+
+// The scene camera as the reference keeps it: `scene_camera.json` in the take that
+// carries the camera and `people_scene.json` at the scene root. The page reads the
+// same numbers from `/cameras.json`, which derives them; these files exist so the
+// layout and any outside reader see what the reference sees.
+bool write_scene_camera(const fs::path& root, const fs::path& project, std::string& error) {
+    const SceneCamera scene = resolve_scene_camera(project);
+    if (!scene.ok) return false;
+    Value sources = Value::object();
+    for (const char* name : {"flow_camera.npz", "people.json", "flow_world.json"}) {
+        project::Stat stamp;
+        if (!project::file_stat((project / name).generic_string(), stamp)) continue;
+        Value entry = Value::array();
+        entry.push(Value(int64_t{static_cast<int64_t>(stamp.size)}));
+        entry.push(Value(int64_t{static_cast<int64_t>(stamp.modified)}));
+        sources.set(name, std::move(entry));
+    }
+    Value model = Value::array();
+    {
+        project::Stat stamp;
+        if (project::file_stat((root / "models" / "body_models" / "smplh" / "neutral" / "model.npz")
+                                   .generic_string(),
+                               stamp)) {
+            model.push(Value(int64_t{static_cast<int64_t>(stamp.size)}));
+            model.push(Value(int64_t{static_cast<int64_t>(stamp.modified)}));
+        }
+    }
+    const auto matrix = [](const double* values, int rows, int columns) {
+        Value out = Value::array();
+        for (int row = 0; row < rows; ++row) {
+            Value line = Value::array();
+            for (int column = 0; column < columns; ++column)
+                line.push(Value(values[row * columns + column]));
+            out.push(std::move(line));
+        }
+        return out;
+    };
+    Value camera_record = Value::object();
+    camera_record.set("version", Value(int64_t{2}));
+    camera_record.set("source_model", Value("flowhmr"));
+    camera_record.set("sources", sources);
+    camera_record.set("model", model);
+    camera_record.set("world_to_camera", matrix(scene.view, 4, 4));
+    camera_record.set("K", matrix(scene.intrinsics, 3, 3));
+    camera_record.set("htd_compatible", Value(false));
+    camera_record.set("placement_version", Value(int64_t{2}));
+    camera_record.set("camera_height", Value(scene.height));
+    camera_record.set("method",
+                      Value("Shared FlowHMR WV world; SAM XZ placement; common camera "
+                            "height; native body height"));
+    // The take that carries the camera is the one at the project root.
+    const std::string camera_text = (project / "scene_camera.json").generic_string();
+    if (!project::atomic_json(camera_text, camera_record, error)) return false;
+    Value scene_record = Value::object();
+    scene_record.set("version", Value(int64_t{2}));
+    Value input = Value::array();
+    {
+        project::Stat receipt;
+        if (project::media_receipt(project.generic_string(), receipt)) {
+            input.push(Value(int64_t{static_cast<int64_t>(receipt.size)}));
+            input.push(Value(int64_t{static_cast<int64_t>(receipt.modified)}));
+        }
+    }
+    scene_record.set("input", std::move(input));
+    scene_record.set("anchor", Value("."));
+    scene_record.set("anchor_id", Value(int64_t{scene.anchor_id}));
+    scene_record.set("world_to_camera", matrix(scene.view, 4, 4));
+    scene_record.set("sources", sources);
+    scene_record.set("floor", Value(0.0));
+    scene_record.set("K", matrix(scene.intrinsics, 3, 3));
+    scene_record.set("camera_mode", Value("shared_rotation"));
+    scene_record.set("scale", Value(1.0));
+    scene_record.set("placement_version", Value(int64_t{2}));
+    scene_record.set("camera_height", Value(scene.height));
+    return project::atomic_json((project / "people_scene.json").generic_string(), scene_record,
+                                error);
+}
+
+// A person's name as a file stem, the way `person_names.export_stem` does it:
+// characters Windows forbids become underscores, trailing dots and spaces go,
+// and a reserved device name is prefixed so the file can still be written.
+std::string sanitized_stem(const std::string& name) {
+    std::string stem;
+    for (const char character : name) {
+        const bool bad = std::string("<>:\"/\\|?*").find(character) != std::string::npos;
+        stem.push_back(bad ? '_' : character);
+    }
+    while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.')) stem.pop_back();
+    const size_t first = stem.find_first_not_of(' ');
+    if (first != std::string::npos) stem.erase(0, first);
+    if (stem.empty()) return "Person";
+    std::string head = stem.substr(0, stem.find('.'));
+    for (char& character : head)
+        character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
+    static const char* kReserved[] = {"CON", "PRN", "AUX", "NUL"};
+    bool reserved = false;
+    for (const char* word : kReserved) reserved = reserved || head == word;
+    for (int number = 1; number <= 9 && !reserved; ++number) {
+        reserved = head == "COM" + std::to_string(number) || head == "LPT" + std::to_string(number);
+    }
+    return reserved ? "_" + stem : stem;
+}
+
+// What a download is called: the active person's name, and for a take its number
+// inside that person's list, exactly like the reference's source export.
+std::string download_filename(const fs::path& folder, int slot, const std::string& file) {
+    bool found = false;
+    std::string error;
+    Value state;
+    project::read_json((folder / "project.json").generic_string(), found, state, error);
+    fs::path group = folder;
+    std::string own;
+    if (found) {
+        if (const Value* id = state.find("person_id"))
+            if (id->is_integer()) slot = static_cast<int>(id->integer64());
+        if (const Value* relative = state.find("people_root")) {
+            if (relative->is_string()) {
+                std::error_code code;
+                group = fs::weakly_canonical(folder / relative->text(), code);
+                if (code) group = folder;
+                own = fs::relative(folder, group, code).generic_string();
+                if (code) own.clear();
+            }
+        }
+    }
+    std::string name;
+    int take_number = 0;
+    Value people;
+    if (project::read_json((group / "people.json").generic_string(), found, people, error) &&
+        found) {
+        if (slot <= 0)
+            if (const Value* active = people.find("active"))
+                if (active->is_integer()) slot = static_cast<int>(active->integer64());
+        if (slot <= 0) slot = 1;
+        if (const Value* list = people.find("people")) {
+            for (const Value& person : list->items()) {
+                const Value* id = person.find("id");
+                if (id == nullptr || !id->is_integer() || id->integer() != slot) continue;
+                if (const Value* label = person.find("name")) name = label->text();
+                if (const Value* takes = person.find("takes")) {
+                    int index = 0;
+                    for (const Value& take : takes->items()) {
+                        ++index;
+                        const Value* path = take.find("project");
+                        if (path != nullptr && !own.empty() && path->text() == own)
+                            take_number = index;
+                    }
+                }
+            }
+        }
+    }
+    if (name.empty() && slot > 0) name = "Person " + std::to_string(slot);
+    std::string stem = sanitized_stem(name);
+    if (take_number > 0) {
+        char suffix[16] = {0};
+        std::snprintf(suffix, sizeof(suffix), "_take_%02d", take_number);
+        stem += suffix;
+    }
+    return stem + fs::path(file).extension().string();
+}
+
+// One project directory: the manifest plus whatever stages were recorded in it.
+// `id` is the path relative to `root/projects`, so a take reads `demo/takes/30_42`.
+Value describe_project(const fs::path& root, const fs::path& directory) {
+    Value project = Value::object();
+    std::error_code rel_code;
+    fs::path relative = fs::relative(directory, root / "projects", rel_code);
+    if (rel_code || relative.empty()) relative = directory.filename();
+    project.set("id", relative.generic_string());
+    project.set("rel", relative.generic_string());
+    project.set("path", directory.generic_string());
+    const fs::path manifest = directory / "project.json";
+    Value state;
+    std::string error;
+    if (!fs::is_regular_file(manifest) || !Value::parse(read_file(manifest), state, error))
+        return project;
+    if (const Value* name = state.find("name")) project.set("name", name->text());
+    // Which person the root motion belongs to (written by the reconstruction).
+    if (const Value* root_person = state.find("root_person"))
+        project.set("root_person", *root_person);
+    for (const char* key : {"frames", "fps", "width", "height", "start", "end"}) {
+        if (const Value* item = state.find(key)) project.set(key, item->number());
+    }
+    // A take keeps the clip's frame grid and names its window; the page needs the
+    // window to lay out a timeline as long as the trimmed motion.
+    if (const Value* window = state.find("person_frames"))
+        if (window->is_array() && window->items().size() == 2)
+            project.set("person_frames", *window);
+    // The page's camera and overlay choices belong to the project, as they did in
+    // the original: reopening a project restores the view it was left in.
+    if (const Value* workspace = state.find("workspace"))
+        if (workspace->is_object()) project.set("workspace", *workspace);
+    if (const Value* pipeline = state.find("pipeline")) {
+        if (const Value* model = pipeline->find("model")) project.set("model", model->text());
+        if (const Value* result = pipeline->find("result")) project.set("result", result->text());
+    }
+    if (const Value* stages = state.find("stages")) {
+        Value summary = Value::object();
+        for (const auto& stage : stages->members()) {
+            Value entry = Value::object();
+            if (const Value* status = stage.second.find("status"))
+                entry.set("status", status->text());
+            if (const Value* elapsed = stage.second.find("elapsed"))
+                entry.set("elapsed", elapsed->number());
+            // A failed stage says why, so the page can show it without the log.
+            if (const Value* problem = stage.second.find("error"))
+                entry.set("error", problem->text());
+            // Freshness is content based: the inputs and settings the stage read
+            // are compared with what is on disk now.
+            const std::string current = stage_fingerprint(directory, stage.first);
+            entry.set("current", Value(current));
+            if (const Value* key = stage.second.find("key")) {
+                if (key->is_string()) {
+                    entry.set("key", *key);
+                    entry.set("fresh", Value(key->text() == current));
+                }
+            }
+            summary.set(stage.first, std::move(entry));
+        }
+        project.set("stages", std::move(summary));
+    }
+    std::error_code code;
+    project.set("has_motion",
+                fs::is_regular_file(directory / "hmr4d_results.npz", code) ||
+                    fs::is_regular_file(directory / "hmr4d_results.pt", code) ||
+                    fs::is_regular_file(directory / "flow_prediction.npz", code));
+    project.set("has_tracking", fs::is_regular_file(directory / "tracking.npz", code));
+    project.set("has_bvh", fs::is_regular_file(directory / "motion.bvh", code));
+    project.set("has_fbx", fs::is_regular_file(directory / "motion.fbx", code));
+    project.set("has_hands",
+                fs::is_regular_file(directory / "flow_hamer_hands.npz", code));
+
+    // A delivered BVH is current only while the receipt still matches it. Older
+    // projects have no receipt at all, which is unknown rather than stale.
+    Value bvh_current;
+    if (fs::is_regular_file(directory / "motion_artifacts.json", code) &&
+        fs::is_regular_file(directory / "motion.bvh", code)) {
+        Value receipt;
+        std::string problem;
+        if (Value::parse(read_file(directory / "motion_artifacts.json"), receipt, problem)) {
+            const Value* outputs = receipt.find("outputs");
+            const Value* delivered = outputs == nullptr ? nullptr : outputs->find("motion.bvh");
+            project::Stat stamp;
+            if (delivered != nullptr && delivered->items().size() == 2 &&
+                project::file_stat((directory / "motion.bvh").generic_string(), stamp))
+                bvh_current = Value(delivered->items()[0].integer64() == stamp.size &&
+                                    delivered->items()[1].integer64() == stamp.modified);
+        }
+    }
+    project.set("bvh_current", std::move(bvh_current));
+
+    // Which person the motion chain follows, and who else is available.
+    bool found = false;
+    Value people_state;
+    std::string people_error;
+    if (project::read_json((directory / "people.json").generic_string(), found, people_state,
+                           people_error) &&
+        found && people_state.is_object()) {
+        if (const Value* list = people_state.find("people")) {
+            Value entries = Value::array();
+            for (const Value& person : list->items()) {
+                Value entry = Value::object();
+                if (const Value* slot = person.find("id")) entry.set("id", *slot);
+                if (const Value* label = person.find("name")) entry.set("name", *label);
+                // The timeline paints the motion row in the person'''s colour.
+                if (const Value* colour = person.find("color")) entry.set("color", *colour);
+                if (const Value* tick = person.find("checked")) entry.set("checked", *tick);
+                // The People strip lists this person's takes, one interval each.
+                if (const Value* takes = person.find("takes")) entry.set("takes", *takes);
+                // Whether this person has their own reconstruction on disk.
+                if (const Value* slot = person.find("id")) {
+                    if (slot->is_integer()) {
+                        entry.set("has_motion",
+                                  Value(!person_motion_path(
+                                            directory, static_cast<int>(slot->integer64()),
+                                            "motion.bvh")
+                                             .empty()));
+                    }
+                }
+                entries.push(std::move(entry));
+            }
+            project.set("people", std::move(entries));
+        }
+        if (const Value* active = people_state.find("active")) project.set("active", *active);
+    }
+    if (project.find("people") == nullptr) {
+        const std::vector<std::pair<int, std::string>> legacy = legacy_people(directory);
+        if (!legacy.empty()) {
+            Value entries = Value::array();
+            for (const auto& person : legacy) {
+                Value item = Value::object();
+                item.set("id", Value(int64_t{person.first}));
+                item.set("name", Value("Person " + std::to_string(person.first)));
+                item.set("checked", Value(person.first == legacy.front().first));
+                item.set("preview", Value(person.second));
+                entries.push(std::move(item));
+            }
+            project.set("people", std::move(entries));
+            project.set("active", Value(int64_t{legacy.front().first}));
+            project.set("legacy", Value(true));
+        }
+    }
+
+    // Takes live deeper in the tree (people/<id>/person_*/takes/<range>); find them
+    // wherever the manifest sits so the UI can open one directly.
+    Value takes = Value::array();
+    const fs::path base = directory;
+    fs::recursive_directory_iterator iterator(base, fs::directory_options::skip_permission_denied,
+                                             code);
+    for (const auto& entry : iterator) {
+        if (code) break;
+        if (!entry.is_regular_file() || entry.path().filename() != "project.json") continue;
+        const fs::path take = entry.path().parent_path();
+        if (take.parent_path().filename() != "takes") continue;
+        Value item = Value::object();
+        item.set("id", take.filename().string());
+        item.set("path", take.generic_string());
+        Value state;
+        std::string problem;
+        if (Value::parse(read_file(entry.path()), state, problem)) {
+            if (const Value* frames = state.find("frames")) item.set("frames", frames->number());
+            if (const Value* range = state.find("person_frames")) {
+                // Older manifests carry a plain frame count here; only a pair is
+                // a window, and only a window can be laid out on the timeline.
+                if (range->is_array() && range->items().size() == 2) {
+                    item.set("person_frames", *range);
+                    item.set("frames", Value(range->items()[1].integer64() -
+                                             range->items()[0].integer64()));
+                }
+            }
+        }
+        // `code` belongs to the iterator: probing a missing file must not stop the scan.
+        std::error_code probe;
+        item.set("has_motion", fs::is_regular_file(take / "hmr4d_results.npz", probe));
+        takes.push(std::move(item));
+    }
+    project.set("takes", std::move(takes));
+    return project;
+}
+
+Value list_projects(const fs::path& root) {
+    Value projects = Value::array();
+    std::error_code code;
+    const fs::path directory = root / "projects";
+    if (!fs::is_directory(directory, code)) return projects;
+    for (const auto& entry : fs::directory_iterator(directory, code)) {
+        if (!entry.is_directory()) continue;
+        if (!fs::is_regular_file(entry.path() / "project.json", code)) continue;
+        projects.push(describe_project(root, entry.path()));
+    }
+    return projects;
+}
+
+// The FlowHMR runtime needs these. The layout is resolved once: `engine/` +
+// `models/graphs/` in a clean install, or the older `native_engine/{gpu_run,onnx}`.
+struct ModelAsset {
+    const char* role;
+    fs::path path;
+};
+
+std::vector<ModelAsset> model_assets(const fs::path& root) {
+    const fs::path engine = services::engine_dir(root.generic_string());
+    const fs::path graphs = services::graph_dir(root.generic_string());
+    return {
+        {"sam_service", engine / platform::exe("sam_service")},
+        {"detector_service", engine / platform::exe("detector_service")},
+        {"reid_service", engine / platform::exe("reid_service")},
+        {"flow_dit_service", engine / platform::exe("flow_dit_service")},
+        {"vggt_service", engine / platform::exe("vggt_service")},
+        {"hamer_service", engine / platform::exe("hamer_service")},
+        {"sam_graphs", graphs / "sam" / "backbone.onnx"},
+        {"yolo_graph", graphs / "yolov8x.onnx"},
+        {"osnet_graph", graphs / "osnet_x0_25.onnx"},
+        {"dit_graph", graphs / "flow" / "denoise_step.onnx"},
+        {"vggt_graph", graphs / "flow" / "vggt_pose_enc_mha.onnx"},
+        {"hamer_graph", graphs / "hamer" / "hand_pose.onnx"},
+        {"yolo_model", root / "models" / "yolo" / "yolov8x.pt"},
+        {"reid_model", root / "models" / "reid" / "osnet_x0_25_msmt17.pth"},
+        {"smplh_model", root / "models" / "body_models" / "smplh" / "neutral" / "model.npz"},
+    };
+}
+
+// A receipt remembers the digest a file had when it was last accepted, so a
+// replaced or truncated file is visible instead of silently trusted.
+fs::path receipt_path(const fs::path& asset) {
+    return fs::path(asset.generic_string() + ".receipt.json");
+}
+
+// `true` when the receipt still describes the file on disk.
+bool receipt_current(const fs::path& asset, const Value& receipt, const project::Stat& stamp) {
+    const Value* stat = receipt.find("stat");
+    if (stat == nullptr || !stat->is_array() || stat->items().size() != 2) return false;
+    const Value* digest = receipt.find("sha256");
+    return digest != nullptr && digest->is_string() &&
+           stat->items()[0].integer64() == stamp.size &&
+           stat->items()[1].integer64() == stamp.modified;
+}
+
+bool write_receipt(const fs::path& asset, const std::string& digest, const project::Stat& stamp,
+                   std::string& error) {
+    Value receipt = Value::object();
+    receipt.set("sha256", Value(digest));
+    Value stat = Value::array();
+    stat.push(Value(static_cast<int64_t>(stamp.size)));
+    stat.push(Value(static_cast<int64_t>(stamp.modified)));
+    receipt.set("stat", std::move(stat));
+    return project::atomic_json(receipt_path(asset).generic_string(), receipt, error);
+}
+
+// One model download at a time: the operator gives a URL and the digest the file
+// must have, and the slot is replaced only after the bytes verify.
+struct ModelDownloadState {
+    std::mutex mutex;
+    std::string role;
+    std::string status;  // "", "running", "done", "failed"
+    std::string message;
+    long long bytes = 0;
+};
+
+ModelDownloadState g_model_download;
+
+// The reference honours HF_ENDPOINT; a mirror is the working default here because
+// direct Hugging Face access is not available on every network.
+std::string huggingface_endpoint() {
+    if (const char* value = std::getenv("HF_ENDPOINT")) {
+        std::string endpoint = value;
+        while (!endpoint.empty() && endpoint.back() == '/') endpoint.pop_back();
+        if (!endpoint.empty()) return endpoint;
+    }
+    return "https://hf-mirror.com";
+}
+
+std::string mirror_url(const std::string& url) {
+    const std::string prefix = "https://huggingface.co";
+    if (url.rfind(prefix, 0) != 0) return url;
+    return huggingface_endpoint() + url.substr(prefix.size());
+}
+
+void set_download(const std::string& role, const std::string& status, const std::string& message,
+                  long long bytes) {
+    std::lock_guard<std::mutex> lock(g_model_download.mutex);
+    g_model_download.role = role;
+    g_model_download.status = status;
+    g_model_download.message = message;
+    g_model_download.bytes = bytes;
+}
+
+Value model_download_document() {
+    std::lock_guard<std::mutex> lock(g_model_download.mutex);
+    Value state = Value::object();
+    state.set("role", Value(g_model_download.role));
+    state.set("status", Value(g_model_download.status));
+    state.set("message", Value(g_model_download.message));
+    state.set("bytes", Value(g_model_download.bytes));
+    return state;
+}
+
+// curl ships with Windows 10 and up and every distribution has it: it handles
+// TLS, redirects and resumption, which is what a model download needs and the
+// hand-written server does not.
+bool run_curl(const std::string& url, const fs::path& target, const std::string& role,
+              std::string& error) {
+    const std::string curl = platform::find_on_path("curl");
+    if (curl.empty()) {
+        error = "curl is not installed";
+        return false;
+    }
+    const std::vector<std::string> arguments{"--silent", "--show-error", "--fail", "--location",
+                                             "--retry", "2", "--connect-timeout", "30",
+                                             "--output", target.generic_string(), url};
+    const std::string log =
+        (fs::path(platform::temp_dir()) / "rgbmocap_curl.log").generic_string();
+    platform::Handle process = nullptr;
+    if (!platform::spawn_logged(curl, arguments, log, false, "", process, error)) {
+        error = "curl could not be started";
+        return false;
+    }
+    while (!platform::wait(process, 400)) {
+        std::error_code code;
+        const auto size = fs::file_size(target, code);
+        if (!code) set_download(role, "running", "", static_cast<long long>(size));
+    }
+    const int code = platform::exit_code(process);
+    platform::close_handle(process);
+    if (code != 0) {
+        error = "the download failed (curl exit " + std::to_string(code) + ")";
+        return false;
+    }
+    return true;
+}
+
+void start_model_download(const fs::path& target, const std::string& role,
+                          const std::string& url, const std::string& sha256) {
+    set_download(role, "running", "", 0);
+    std::thread worker([target, role, url, sha256]() {
+        std::error_code code;
+        fs::create_directories(target.parent_path(), code);
+        const fs::path part(target.generic_string() + ".part");
+        std::string error;
+        bool ok = run_curl(mirror_url(url), part, role, error);
+        std::string digest;
+        if (ok) {
+            digest = project::sha256(part.generic_string(), error);
+            if (digest.empty()) {
+                ok = false;
+                error = "cannot read the downloaded file";
+            } else if (digest != sha256) {
+                ok = false;
+                error = "the file does not match its sha256";
+            }
+        }
+        if (ok) {
+            fs::rename(part, target, code);
+            if (code) {
+                ok = false;
+                error = "cannot replace the model file";
+            }
+        }
+        if (ok) {
+            project::Stat stamp;
+            std::string write_error;
+            if (!project::file_stat(target.generic_string(), stamp) ||
+                !write_receipt(target, digest, stamp, write_error)) {
+                ok = false;
+                error = "cannot record the model receipt";
+            }
+        }
+        if (!ok) {
+            fs::remove(part, code);
+            log_line("model download failed: " + role + ": " + error);
+            set_download(role, "failed", error, 0);
+            return;
+        }
+        const auto size = fs::file_size(target, code);
+        log_line("model downloaded: " + role + " from " + mirror_url(url));
+        set_download(role, "done", "", code ? 0 : static_cast<long long>(size));
+    });
+    worker.detach();
+}
+
+Value describe_assets(const fs::path& root) {
+    Value list = Value::array();
+    std::error_code code;
+    for (const ModelAsset& asset : model_assets(root)) {
+        Value item = Value::object();
+        item.set("role", asset.role);
+        item.set("path", asset.path.generic_string());
+        const bool ready = fs::is_regular_file(asset.path, code);
+        item.set("ready", Value(ready));
+        // The size makes a placeholder or truncated download obvious.
+        if (ready) {
+            project::Stat stamp;
+            if (project::file_stat(asset.path.generic_string(), stamp)) {
+                item.set("size", Value(static_cast<int64_t>(stamp.size)));
+                bool found = false;
+                Value receipt;
+                std::string error;
+                if (project::read_json(receipt_path(asset.path).generic_string(), found, receipt,
+                                       error) &&
+                    found && receipt.is_object()) {
+                    if (const Value* digest = receipt.find("sha256"))
+                        item.set("sha256", *digest);
+                    item.set("verified", Value(receipt_current(asset.path, receipt, stamp)));
+                } else {
+                    item.set("verified", Value(false));
+                }
+            }
+        }
+        list.push(std::move(item));
+    }
+    return list;
+}
+
+// One numeric query parameter (`?key=value`), or `fallback` when it is absent.
+long long query_number(const std::string& path, const std::string& key, long long fallback) {
+    const std::string needle = key + "=";
+    size_t at = path.find("?" + needle);
+    if (at == std::string::npos) {
+        at = path.find("&" + needle);
+        if (at == std::string::npos) return fallback;
+    }
+    at += needle.size() + 1;
+    const size_t end = path.find('&', at);
+    const std::string text = path.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    if (text.empty()) return fallback;
+    return std::atoll(text.c_str());
+}
+
+std::string url_decode(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t index = 0; index < text.size(); ++index) {
+        const char character = text[index];
+        if (character == '%' && index + 2 < text.size()) {
+            const auto hex = [](char digit) -> int {
+                if (digit >= '0' && digit <= '9') return digit - '0';
+                if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+                if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+                return -1;
+            };
+            const int high = hex(text[index + 1]);
+            const int low = hex(text[index + 2]);
+            if (high >= 0 && low >= 0) {
+                out.push_back(static_cast<char>(high * 16 + low));
+                index += 2;
+                continue;
+            }
+        }
+        out.push_back(character == '+' ? ' ' : character);
+    }
+    return out;
+}
+
+Response serve_static(const fs::path& root, std::string path) {
+    if (path == "/" || path.empty()) path = "/index.html";
+    if (path.find("..") != std::string::npos) return error_response(403, "forbidden path");
+    const fs::path file = root / "web" / path.substr(1);
+    std::error_code code;
+    if (!fs::is_regular_file(file, code)) return error_response(404, "not found");
+    Response response;
+    response.body = read_file(file);
+    response.content_type = mime_type(file.extension().string());
+    response.headers.emplace_back("Cache-Control", "no-cache");
+    return response;
+}
+// A clip is played by the browser, which asks for byte ranges while it seeks;
+// project files are otherwise small enough to send whole.
+Response file_response(const fs::path& file, const std::string& type,
+                       const std::string& range) {
+    std::error_code code;
+    const auto total = static_cast<long long>(fs::file_size(file, code));
+    if (code) return error_response(404, "no such file");
+    long long begin = 0;
+    long long end = total - 1;
+    bool partial = false;
+    if (range.rfind("bytes=", 0) == 0) {
+        const std::string spec = range.substr(6);
+        const size_t dash = spec.find('-');
+        if (dash == std::string::npos) return error_response(416, "invalid range");
+        const std::string first = spec.substr(0, dash);
+        const std::string last = spec.substr(dash + 1);
+        try {
+            if (!first.empty()) {
+                begin = std::stoll(first);
+                if (!last.empty()) end = std::stoll(last);
+            } else if (!last.empty()) {
+                begin = total - std::stoll(last);
+            }
+        } catch (...) {
+            return error_response(416, "invalid range");
+        }
+        if (begin < 0) begin = 0;
+        if (begin >= total || end < begin) return error_response(416, "range not satisfiable");
+        end = std::min(end, total - 1);
+        partial = true;
+    }
+    std::ifstream input(file, std::ios::binary);
+    if (!input) return error_response(404, "no such file");
+    input.seekg(begin);
+    Response response;
+    response.status = partial ? 206 : 200;
+    response.content_type = type;
+    response.body.assign(static_cast<size_t>(end - begin + 1), '\0');
+    input.read(response.body.data(), static_cast<std::streamsize>(response.body.size()));
+    response.body.resize(static_cast<size_t>(input.gcount()));
+    response.headers.emplace_back("Accept-Ranges", "bytes");
+    if (partial) {
+        const long long last =
+            begin + static_cast<long long>(response.body.size()) - (response.body.empty() ? 0 : 1);
+        response.headers.emplace_back("Content-Range", "bytes " + std::to_string(begin) + "-" +
+                                                          std::to_string(last) + "/" +
+                                                          std::to_string(total));
+    }
+    return response;
+}
+
+
+// -- jobs -------------------------------------------------------------------
+//
+// A job is one run of the native pipeline for a project. The tool is started with
+// its output going to a log file in the project, so the browser can poll the
+// state and show what the run is doing without holding a connection open.
+
+struct Job {
+    std::string id;
+    std::string project;
+    fs::path log;
+    // What the chain needs; kept on the job so the worker owns it.
+    std::string root;
+    std::string folder;
+    std::string tools;
+    std::string start;
+    std::atomic<int> state{4};    // 0 running, 1 finished, 2 failed, 3 cancelled, 4 queued
+    std::atomic<int> cancel{0};   // set by the API; the chain and the worker honour it
+    std::atomic<void*> process{nullptr};  // the child currently running
+};
+
+// File > Exit stops the application, which for this front end means stopping the
+// local server the launcher started.
+std::atomic<bool> g_shutdown{false};
+std::atomic<int> g_listen_port{0};
+// The address the listener was bound to, so the shutdown wake-up can reach it.
+std::atomic<unsigned long> g_listen_address{INADDR_LOOPBACK};
+
+std::mutex g_jobs_mutex;
+std::map<std::string, std::shared_ptr<Job>> g_jobs;
+int g_job_counter = 0;
+// One chain at a time: two runs would start two sets of GPU services at once,
+// which an 8 GiB card cannot hold. Extra jobs wait here.
+std::deque<std::shared_ptr<Job>> g_queue;
+std::mutex g_queue_mutex;
+std::condition_variable g_queue_signal;
+// Where the stage executables live; `--tools` overrides the shipped layout.
+std::string g_tools;
+
+#ifdef _WIN32
+std::string narrow_text(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return {};
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out.data(), size, nullptr, nullptr);
+    out.resize(static_cast<size_t>(size - 1));
+    return out;
+}
+
+std::wstring widen_text(const std::string& text) {
+    if (text.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (size <= 1) return {};
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), size);
+    out.resize(static_cast<size_t>(size - 1));
+    return out;
+}
+#endif
+
+std::string tail_of(const fs::path& path, size_t limit = 4000) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    std::ostringstream buffer;
+    buffer << stream.rdbuf();
+    const std::string text = buffer.str();
+    return text.size() > limit ? text.substr(text.size() - limit) : text;
+}
+
+// Starts the tool with stdout and stderr both going to `log`.
+bool spawn_logged(const std::string& executable, const std::vector<std::string>& arguments,
+                  const fs::path& log, bool append, void*& process, std::string& error) {
+    platform::Handle child = nullptr;
+    if (!platform::spawn_logged(executable, arguments, log.generic_string(), append, "", child,
+                                error)) {
+        if (error.empty()) error = "cannot open the job log";
+        return false;
+    }
+    process = child;
+    return true;
+}
+
+// The correction options that actually reach the stage.
+struct CorrectionSettings {
+    bool enabled = true;
+    std::string preset = "normal";
+    std::string mode = "flat";
+    bool auto_floor = true;
+    double floor = 0.0;
+    bool foot_lock = true;
+    bool hand_lock = false;
+    double pelvis_offset = 0.0;
+    bool shared = false;  // the floor and mode come from the scene record
+};
+
+// The project's own block, overridden by the shared floor when this project is
+// part of a people group. The floor record is only created for such projects.
+bool effective_correction(const fs::path& project, CorrectionSettings& out, std::string& error) {
+    error.clear();
+    out = CorrectionSettings{};
+    bool found = false;
+    Value manifest;
+    if (!project::read_json((project / "project.json").generic_string(), found, manifest, error))
+        return false;
+    if (!found) {
+        error = "no project.json";
+        return false;
+    }
+    if (const Value* correction = manifest.find("correction")) {
+        if (const Value* value = correction->find("enabled")) out.enabled = value->boolean(true);
+        if (const Value* value = correction->find("foot_lock")) out.foot_lock = value->boolean(true);
+        if (const Value* value = correction->find("pelvis_offset"))
+            out.pelvis_offset = value->number();
+        if (const Value* value = correction->find("preset")) out.preset = value->text();
+        if (const Value* value = correction->find("mode")) out.mode = value->text();
+        if (const Value* value = correction->find("auto_floor")) out.auto_floor = value->boolean();
+        if (const Value* value = correction->find("floor")) out.floor = value->number();
+        if (const Value* value = correction->find("hand_lock")) out.hand_lock = value->boolean();
+    }
+    scene_floor::Options settings;
+    bool shared = false;
+    if (!scene_floor::read_config(project.generic_string(), shared, settings, error)) return false;
+    if (!shared && fs::exists(project / "people_scene.json")) {
+        if (!scene_floor::ensure_config(project.generic_string(), settings, error)) return false;
+        shared = true;
+    }
+    if (shared) {
+        out.auto_floor = settings.auto_floor;
+        out.floor = settings.floor;
+        out.mode = settings.mode;
+    }
+    out.shared = shared;
+    return true;
+}
+
+bool known_preset(const std::string& name) {
+    return name == "weak" || name == "normal" || name == "strong";
+}
+
+bool known_mode(const std::string& name) { return name == "flat" || name == "multi_level"; }
+
+Value correction_json(const CorrectionSettings& settings) {
+    Value document = Value::object();
+    document.set("enabled", Value(settings.enabled));
+    document.set("preset", Value(settings.preset));
+    document.set("mode", Value(settings.mode));
+    document.set("foot_lock", Value(settings.foot_lock));
+    document.set("pelvis_offset", Value(settings.pelvis_offset));
+    document.set("auto_floor", Value(settings.auto_floor));
+    document.set("floor", Value(settings.floor));
+    document.set("hand_lock", Value(settings.hand_lock));
+    document.set("shared", Value(settings.shared));
+    Value presets = Value::array();
+    for (const char* name : {"weak", "normal", "strong"}) presets.push(Value(name));
+    document.set("presets", std::move(presets));
+    Value modes = Value::array();
+    for (const char* name : {"flat", "multi_level"}) modes.push(Value(name));
+    document.set("modes", std::move(modes));
+    return document;
+}
+
+// The correction stage's arguments: shared floor first, then the project options.
+std::vector<std::string> correction_arguments(const fs::path& root, const fs::path& project,
+                                              const std::string& prediction,
+                                              const std::string& out, std::string& error,
+                                              bool has_shared_floor = false,
+                                              double shared_floor = 0.0) {
+    CorrectionSettings settings;
+    if (!effective_correction(project, settings, error)) return {};
+    const std::string preset = settings.preset;
+    const std::string mode = settings.mode;
+    const bool auto_floor = settings.auto_floor;
+    const double floor = settings.floor;
+    const bool hand_lock = settings.hand_lock;
+    const std::string model =
+        (root / "models" / "body_models" / "smplh" / "neutral" / "model.npz").generic_string();
+    std::vector<std::string> arguments = {
+        "--model", model, "--prediction", prediction, "--out", out, "--preset", preset,
+        "--mode", mode,
+        // Beside the motion it describes: the active person's is the project root,
+        // every other actor keeps their own instead of overwriting that one.
+        "--report",
+        (fs::path(out).parent_path() / "corrected_initial_correction.json").generic_string(),
+        "--project", project.generic_string()};
+    // A manual height wins; otherwise the scene's single plane is passed down, so
+    // every actor is grounded on the same floor instead of its own estimate.
+    if (!auto_floor)
+        arguments.insert(arguments.end(), {"--floor", std::to_string(floor)});
+    else if (has_shared_floor)
+        arguments.insert(arguments.end(), {"--floor", std::to_string(shared_floor)});
+    if (!settings.foot_lock) arguments.insert(arguments.end(), {"--foot-lock", "0"});
+    if (hand_lock) arguments.insert(arguments.end(), {"--hand-lock", "1"});
+    if (settings.pelvis_offset != 0.0)
+        arguments.insert(arguments.end(), {"--pelvis-offset",
+                                           std::to_string(settings.pelvis_offset)});
+    return arguments;
+}
+
+// What the export stage should deliver: the skeleton flavour, whether a rest pose
+// leads the motion, and whether the binary FBX is written beside the BVH. The last
+// two only describe the portable Blender project: whether it carries the baked body
+// surface, and whether it puts the whole cast in one world instead of one take.
+struct ExportSettings {
+    std::string profile = "generic";
+    bool tpose = false;
+    bool origin = false;
+    bool symmetric = false;
+    bool fbx = true;
+    bool mesh = false;
+    bool scene = false;
+};
+
+bool read_export_settings(const fs::path& project, ExportSettings& out, std::string& error) {
+    error.clear();
+    out = ExportSettings{};
+    bool found = false;
+    Value manifest;
+    if (!project::read_json((project / "project.json").generic_string(), found, manifest, error))
+        return false;
+    if (!found) {
+        error = "no project.json";
+        return false;
+    }
+    if (const Value* record = manifest.find("export")) {
+        if (const Value* value = record->find("profile"))
+            if (value->is_string()) out.profile = value->text();
+        if (const Value* value = record->find("tpose"))
+            if (value->is_bool()) out.tpose = value->boolean();
+        if (const Value* value = record->find("origin"))
+            if (value->is_bool()) out.origin = value->boolean();
+        if (const Value* value = record->find("symmetric"))
+            if (value->is_bool()) out.symmetric = value->boolean();
+        if (const Value* value = record->find("fbx"))
+            if (value->is_bool()) out.fbx = value->boolean();
+        if (const Value* value = record->find("mesh"))
+            if (value->is_bool()) out.mesh = value->boolean();
+        if (const Value* value = record->find("scene"))
+            if (value->is_bool()) out.scene = value->boolean();
+    }
+    return true;
+}
+
+// The export stage's arguments.
+std::vector<std::string> export_arguments(const fs::path& root, const fs::path& project,
+                                          const std::string& prediction,
+                                          const std::string& out, std::string& error) {
+    ExportSettings settings;
+    if (!read_export_settings(project, settings, error)) return {};
+    const std::string model =
+        (root / "models" / "body_models" / "smplh" / "neutral" / "model.npz").generic_string();
+    std::vector<std::string> arguments = {"--model", model, "--prediction", prediction, "--out",
+                                          out, "--project", project.generic_string(),
+                                          "--profile", settings.profile};
+    if (settings.tpose) arguments.insert(arguments.end(), {"--tpose", "1"});
+    if (settings.origin) arguments.insert(arguments.end(), {"--origin", "1"});
+    if (settings.symmetric) arguments.insert(arguments.end(), {"--symmetric", "1"});
+    // The FBX is written from the same retargeted motion, so one stage pass
+    // delivers both formats.
+    if (settings.fbx)
+        arguments.insert(arguments.end(),
+                         {"--fbx", (project / "motion.fbx").generic_string()});
+    return arguments;
+}
+
+// The folder a person's tracking and results live in, as the stage tools name it.
+std::string person_folder_text(int slot) {
+    const std::string number = slot < 10 ? std::string("000") + std::to_string(slot)
+                                         : (slot < 100 ? std::string("00") + std::to_string(slot)
+                                                       : std::to_string(slot));
+    return "person_" + number;
+}
+
+// Everyone the operator ticked; an empty list means "just the active person".
+std::vector<int> checked_people(const fs::path& project) {
+    std::vector<int> slots;
+    bool found = false;
+    Value people;
+    std::string error;
+    if (!project::read_json((project / "people.json").generic_string(), found, people, error) ||
+        !found || !people.is_object())
+        return slots;
+    if (const Value* list = people.find("people")) {
+        for (const Value& person : list->items()) {
+            const Value* slot = person.find("id");
+            const Value* checked = person.find("checked");
+            if (slot != nullptr && slot->is_integer() && checked != nullptr && checked->is_bool() &&
+                checked->boolean())
+                slots.push_back(static_cast<int>(slot->integer64()));
+        }
+    }
+    std::sort(slots.begin(), slots.end());
+    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    return slots;
+}
+
+// The person the motion chain should follow: the manifest's active slot, or the
+// only checked one, defaulting to the first.
+int active_person(const fs::path& project) {
+    bool found = false;
+    Value people;
+    std::string error;
+    if (!project::read_json((project / "people.json").generic_string(), found, people, error) ||
+        !found || !people.is_object())
+        return 1;
+    if (const Value* active = people.find("active"))
+        if (active->is_integer() && active->integer64() >= 1) return static_cast<int>(active->integer64());
+    if (const Value* list = people.find("people")) {
+        for (const Value& person : list->items()) {
+            const Value* slot = person.find("id");
+            const Value* checked = person.find("checked");
+            if (slot != nullptr && slot->is_integer() && checked != nullptr && checked->boolean())
+                return static_cast<int>(slot->integer64());
+        }
+    }
+    return 1;
+}
+
+// Contact timing for one take: the automatic runs recorded by the last
+// correction, plus the manual edit `foot_records` keeps beside the project.
+struct ContactsContext {
+    int frames = 0;
+    double fps = 0.0;
+    foot_records::Context record;
+};
+
+// The time base a saved edit is compared against: the motion the correction ran
+// on, stamped exactly the way `correct_flow --project` stamps it.
+bool contact_context(const fs::path& project, ContactsContext& out, std::string& error) {
+    bool found = false;
+    Value state;
+    if (!project::read_json((project / "project.json").generic_string(), found, state, error))
+        return false;
+    if (!found) {
+        error = "no project.json";
+        return false;
+    }
+    if (const Value* frames = state.find("frames")) out.frames = frames->integer();
+    if (const Value* fps = state.find("fps")) out.fps = fps->number();
+    out.record.frames = out.frames;
+    out.record.fps = out.fps;
+    project::Stat receipt;
+    const fs::path prediction = project / "flow_prediction.npz";
+    if (project::file_stat(prediction.generic_string(), receipt)) {
+        Value sources = Value::object();
+        Value stamp = Value::array();
+        stamp.push(Value(receipt.size));
+        stamp.push(Value(receipt.modified));
+        sources.set(prediction.filename().string(), std::move(stamp));
+        out.record.sources = sources.dump();
+    }
+    return true;
+}
+
+Value runs_json(const std::vector<std::array<int, 2>>& runs) {
+    Value array = Value::array();
+    for (const std::array<int, 2>& run : runs) {
+        Value pair = Value::array();
+        pair.push(Value(run[0]));
+        pair.push(Value(run[1]));
+        array.push(std::move(pair));
+    }
+    return array;
+}
+
+// `[[a, b], ...]` in frames. Ordering and overlaps are left to the record
+// layer, which merges them exactly as the reference `foot_contacts` does.
+bool read_runs(const Value* value, int frames, std::vector<std::array<int, 2>>& out,
+               std::string& error) {
+    out.clear();
+    if (value == nullptr || value->is_null()) return true;
+    if (!value->is_array()) {
+        error = "ranges must be arrays of [start, end]";
+        return false;
+    }
+    for (const Value& item : value->items()) {
+        if (!item.is_array() || item.size() != 2 || !item.items()[0].is_number() ||
+            !item.items()[1].is_number()) {
+            error = "ranges must be arrays of [start, end]";
+            return false;
+        }
+        const int64_t begin = item.items()[0].integer64();
+        const int64_t end = item.items()[1].integer64();
+        if (begin < 0 || end <= begin || end > frames) {
+            error = "range " + std::to_string(begin) + "-" + std::to_string(end) +
+                    " is outside the clip";
+            return false;
+        }
+        out.push_back({static_cast<int>(begin), static_cast<int>(end)});
+    }
+    return true;
+}
+
+// The document both contact endpoints answer with.
+bool contacts_document(const fs::path& project, Value& out, std::string& error) {
+    ContactsContext context;
+    if (!contact_context(project, context, error)) return false;
+    out = Value::object();
+    out.set("frames", Value(context.frames));
+    out.set("fps", Value(context.fps));
+    Value automatic = Value::object();
+    automatic.set("left", Value::array());
+    automatic.set("right", Value::array());
+    bool found = false;
+    Value report;
+    if (project::read_json((project / "corrected_initial_correction.json").generic_string(), found,
+                           report, error) &&
+        found && report.is_object()) {
+        if (const Value* ranges = report.find("automatic_ranges"))
+            if (ranges->is_array() && ranges->size() == 2) {
+                automatic.set("left", ranges->items()[0]);
+                automatic.set("right", ranges->items()[1]);
+            }
+    }
+    out.set("automatic", std::move(automatic));
+    std::vector<std::vector<std::array<int, 2>>> saved;
+    std::string revision, warning;
+    if (!foot_records::read_edit(project.generic_string(), "initial", context.record, saved,
+                                 revision, warning, error))
+        return false;
+    if (saved.empty()) {
+        out.set("manual", Value());
+    } else {
+        const std::vector<std::array<int, 2>> none;
+        Value manual = Value::object();
+        manual.set("left", runs_json(saved[0]));
+        manual.set("right", runs_json(saved.size() > 1 ? saved[1] : none));
+        if (saved.size() > 2) {
+            Value hands = Value::object();
+            hands.set("left", runs_json(saved[2]));
+            hands.set("right", runs_json(saved.size() > 3 ? saved[3] : none));
+            manual.set("hands", std::move(hands));
+        }
+        out.set("manual", std::move(manual));
+    }
+    foot_records::State state;
+    if (!foot_records::contact_state(project.generic_string(), "initial", state, error))
+        return false;
+    Value info = Value::object();
+    info.set("manual", Value(state.manual));
+    info.set("revision", Value(state.revision));
+    info.set("saved", Value(state.exists));
+    out.set("state", std::move(info));
+    out.set("warning", Value(warning));
+    return true;
+}
+
+// The workspace's FlowHMR options. HaMeR refinement is on by default, as in the
+// original; a project that switched it off keeps that choice.
+struct FlowOptions {
+    bool hamer = true;
+    // -1 static camera, 0 automatic sampling, N every Nth frame (camera only).
+    int camera_interval = 0;
+    // The reference's Fast SAM switches. The native service is one fused, batched,
+    // GPU-crop implementation, so these are recorded and reported rather than
+    // changing the run; `hamer` pins the two it needs, exactly as upstream does.
+    bool fast_sam = true;
+    bool sam_batch4 = true;
+    bool sam_gpu_crop = true;
+    bool sam_hand_stride4 = true;
+    // Refine Camera Rotation (background-based camera display refinement).
+    bool background = false;
+};
+
+// Processing Resources: automatic runs the models on the GPU, low memory on the
+// CPU provider, which is this engine's form of CPU loading and offloading.
+struct RunOptions {
+    // "auto" or "low_memory"; both run on the GPU, the second one reserves less.
+    std::string compute_mode = "auto";
+};
+
+bool read_flow_options(const fs::path& project, FlowOptions& out, std::string& error) {
+    error.clear();
+    out = FlowOptions{};
+    bool found = false;
+    Value manifest;
+    if (!project::read_json((project / "project.json").generic_string(), found, manifest, error))
+        return false;
+    if (!found) {
+        error = "no project.json";
+        return false;
+    }
+    if (const Value* options = manifest.find("flow_options")) {
+        if (const Value* value = options->find("hamer"))
+            if (value->is_bool()) out.hamer = value->boolean();
+        if (const Value* value = options->find("camera_interval"))
+            if (value->is_number()) out.camera_interval = static_cast<int>(value->integer64());
+        const auto read_switch = [&options](const char* key, bool& out_value) {
+            if (const Value* value = options->find(key))
+                if (value->is_bool()) out_value = value->boolean();
+        };
+        read_switch("fast_sam", out.fast_sam);
+        read_switch("sam_batch4", out.sam_batch4);
+        read_switch("sam_gpu_crop", out.sam_gpu_crop);
+        read_switch("sam_hand_stride4", out.sam_hand_stride4);
+        read_switch("background", out.background);
+    }
+    // HaMeR refines hands every frame off Fast SAM, so it forces both on.
+    if (out.hamer) {
+        out.fast_sam = true;
+        out.sam_hand_stride4 = true;
+    }
+    return true;
+}
+
+RunOptions read_run_options(const fs::path& project) {
+    RunOptions out;
+    bool found = false;
+    Value manifest;
+    std::string error;
+    if (project::read_json((project / "project.json").generic_string(), found, manifest, error) &&
+        found) {
+        if (const Value* mode = manifest.find("compute_mode"))
+            if (mode->is_string()) out.compute_mode = mode->text();
+    }
+    return out;
+}
+
+// The motion the late stages consume: the HaMeR-refined prediction when the hand
+// pass ran, otherwise the plain FlowHMR one.
+std::string preferred_prediction(const fs::path& project, const std::string& project_text) {
+    std::error_code code;
+    FlowOptions options;
+    std::string ignored;
+    if (read_flow_options(project, options, ignored) && options.hamer &&
+        fs::is_regular_file(project / "flow_hamer_prediction.npz", code))
+        return project_text + "/flow_hamer_prediction.npz";
+    return project_text + "/flow_prediction.npz";
+}
+
+// Where a person's own results live: their own folder, or the project root when
+// they are the one whose motion the root holds. The root follows the active row, so
+// a person who was active earlier has their prediction there and nowhere else.
+fs::path person_results(const fs::path& project, int slot, const std::string& folder) {
+    std::error_code code;
+    const fs::path own = project / "people" / folder / "motion";
+    if (fs::is_regular_file(own / "flow_prediction.npz", code)) return own;
+    int root_owner = 0;
+    {
+        Value state;
+        bool found = false;
+        std::string ignored;
+        if (project::read_json((project / "project.json").generic_string(), found, state,
+                               ignored) &&
+            found) {
+            if (const Value* owner = state.find("root_person"))
+                if (owner->is_integer()) root_owner = static_cast<int>(owner->integer64());
+        }
+    }
+    if (root_owner > 0 && slot == root_owner) return project;
+    return own;
+}
+
+// One run: people first, then the motion chain, with every stage appending to the
+// same log so the UI can show one timeline. Returns whether all of them passed.
+bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
+               const std::string& project_text, const std::string& tools,
+               const std::string& start) {
+        const fs::path project(project_text);
+        std::string error;
+        // Resource Mode decides which provider the model services load on.
+        const RunOptions run_options = read_run_options(project);
+        // The models need CUDA either way; Low Memory only changes how much of the
+        // card the allocator holds, which is what the services read here.
+        const std::vector<std::string> gpu = {"--gpu"};
+        const auto with_gpu = [&gpu](std::vector<std::string> arguments) {
+            arguments.insert(arguments.end(), gpu.begin(), gpu.end());
+            return arguments;
+        };
+        platform::set_env("RGB_MOCAP_COMPUTE_MODE", run_options.compute_mode);
+        log_line(run_options.compute_mode == "low_memory"
+                     ? "resource mode: low memory (GPU arena hands out exactly what is asked)"
+                     : "resource mode: automatic (GPU)");
+        log_line("threads: " + std::to_string(compute_policy::logical_cpus()) + " logical, "
+                 "services " + std::to_string(compute_policy::worker_threads("flowhmr")) +
+                 ", refinement " + std::to_string(compute_policy::worker_threads("refine")));
+        const bool safety = resource_safety_enabled(fs::path(root_text));
+        std::string guard_error;
+        log_line(safety ? "resource safety: on" : "resource safety: off");
+        // The page console shows this file, so each run starts from empty.
+        { std::ofstream clear(job->log, std::ios::binary | std::ios::trunc); }
+        LogEcho echo(job->log);
+        // One stage: mark it running, wait for the tool, record how it ended.
+        const auto run_stage = [&](const std::string& stage, const std::string& executable,
+                                   const std::vector<std::string>& arguments, bool append) {
+            const auto started = std::chrono::steady_clock::now();
+            const std::string key = stage_fingerprint(project, stage);
+            project::record_stage((project / "project.json").generic_string(), stage, "running",
+                                  0.0, {}, key);
+            void* process = nullptr;
+            std::string spawn_error;
+            log_line("stage " + stage + " started");
+            // The arena cap travels with the environment the stage inherits.
+            const bool wants_gpu =
+                std::find(arguments.begin(), arguments.end(), "--gpu") != arguments.end();
+            apply_gpu_budget(project, safety, wants_gpu);
+            bool ok = spawn_logged(executable, arguments, job->log, append, process, spawn_error);
+            int code = 1;
+            // A stage owns the services it starts: stopping the stage has to take
+            // them with it, or a stopped run leaves models resident and the retry
+            // competes with them. Windows ties them together with a job object; on
+            // Linux the child leads its own process group, which terminate() signals.
+#ifdef _WIN32
+            HANDLE stage_job = CreateJobObjectW(nullptr, nullptr);
+            if (ok && stage_job != nullptr &&
+                AssignProcessToJobObject(stage_job, static_cast<HANDLE>(process)) == 0) {
+                CloseHandle(stage_job);
+                stage_job = nullptr;
+            }
+#else
+            void* stage_job = nullptr;  // the process group covers it
+#endif
+            const auto stop_stage = [&]() {
+#ifdef _WIN32
+                if (stage_job != nullptr) TerminateJobObject(stage_job, 1);
+                else platform::terminate(process, false);
+#else
+                platform::terminate(process, true);
+#endif
+                platform::wait(process, 5000);
+            };
+            if (ok) {
+                job->process.store(process);
+                // Poll rather than block, so the console shows the stage working.
+                int low_samples = 0;
+                for (;;) {
+                    const bool exited = platform::wait(process, 400);
+                    echo.poll();
+                    if (exited) break;
+                    if (job->cancel.load()) {
+                        stop_stage();
+                        break;
+                    }
+                    // Resource Safety: two low samples in a row stop the run before
+                    // the machine starts paging; a critical reading stops it at once.
+                    if (safety && guard_error.empty()) {
+                        const MemoryPressure pressure = memory_pressure(read_memory());
+                        if (pressure.low) ++low_samples;
+                        else low_samples = 0;
+                        if (pressure.low && (low_samples >= 2 || pressure.critical)) {
+                            const std::string holders = top_committers();
+                            guard_error = "Processing stopped because available system memory is low. " +
+                                          pressure.detail +
+                                          (holders.empty() ? std::string()
+                                                           : ". Largest memory holders: " + holders) +
+                                          ". Completed stages can be reused.";
+                            log_line("resource safety: " + guard_error);
+                            stop_stage();
+                            break;
+                        }
+                    }
+                }
+                echo.poll();
+                code = platform::exit_code(process);
+                platform::close_handle(process);
+                // Whatever the stage left behind (a service that outlived it) goes now.
+#ifdef _WIN32
+                if (stage_job != nullptr) {
+                    TerminateJobObject(stage_job, 1);
+                    CloseHandle(stage_job);
+                    stage_job = nullptr;
+                }
+#endif
+                job->process.store(nullptr);
+                ok = code == 0 && !job->cancel.load();
+            }
+            if (!ok && error.empty())
+                error = job->cancel.load() ? "cancelled"
+                                           : (!guard_error.empty() ? guard_error
+                                                                   : (spawn_error.empty()
+                                                                          ? stage + " stage failed"
+                                                                          : spawn_error));
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                 started)
+                                       .count();
+            const char* status =
+                ok ? "complete" : (job->cancel.load() ? "cancelled" : "failed");
+            log_line("stage " + stage + " " + status + " in " + std::to_string(
+                         static_cast<int>(elapsed + 0.5)) + "s"
+                     + (ok ? std::string() : " (" + error + ")"));
+            project::record_stage((project / "project.json").generic_string(), stage, status,
+                                  elapsed, ok ? std::string() : error, key);
+            // The page's console reads this file, so a failure reason belongs in it.
+            if (!ok) {
+                std::ofstream message(job->log, std::ios::app);
+                message << "error: " << error << "\n";
+            }
+            return ok;
+        };
+
+        // Who to reconstruct: every checked person, or the active one. Each person
+        // keeps their own results; the active person's are also the deliverable at
+        // the project root, which every existing route and the timeline read.
+        // Read before the people stage runs: that stage rewrites `people.json` and
+        // ticks only the first person, and a "Reconstruct 3D" click has to rebuild
+        // the cast the user ticked, not that default.
+        const int active = active_person(project);
+        std::vector<int> targets = checked_people(project);
+        if (targets.empty()) targets.push_back(active);
+        // A Blender bundle normally covers one person's take, unless the page asked
+        // for the whole cast in one project.
+        bool whole_scene = false;
+        if (start == "blend") {
+            ExportSettings asked;
+            std::string asked_error;
+            if (read_export_settings(project, asked, asked_error)) whole_scene = asked.scene;
+            if (!whole_scene) {
+                targets.assign(1, active);
+            } else {
+                // A scene needs a motion per person, so a checked row whose take was
+                // never reconstructed is left out instead of failing the export.
+                std::vector<int> ready;
+                for (const int slot : targets) {
+                    const fs::path source = person_results(project, slot, person_folder_text(slot));
+                    const std::string prediction =
+                        preferred_prediction(source, source.generic_string());
+                    std::error_code code;
+                    if (fs::is_regular_file(prediction, code)) ready.push_back(slot);
+                }
+                if (!ready.empty()) targets = std::move(ready);
+            }
+        }
+        // The active person writes the scene camera at the project root, and every
+        // other actor is placed against it, so that one goes first.
+        std::stable_partition(targets.begin(), targets.end(),
+                              [active](int slot) { return slot == active; });
+        bool ok = true;
+        // The people stage decides who is in the clip.
+        if (start == "people")
+            ok = run_stage("people", tools + platform::exe("people_stage"),
+                           with_gpu({"--project", project_text, "--root", root_text, "--write"}),
+                           false);
+        // "Find person" only detects and tracks. A long clip can then be trimmed
+        // into a take without paying for the whole motion chain first.
+        if (start == "detect") {
+            const bool found = run_stage("people", tools + platform::exe("people_stage"),
+                                         with_gpu({"--project", project_text, "--root", root_text,
+                                                   "--write"}),
+                                         false);
+            if (!found) {
+                std::ofstream log(job->log, std::ios::app);
+                log << (error.empty() ? "the people stage failed" : error) << "\n";
+            }
+            return found;
+        }
+        // The cast runs in two passes: every actor's motion is generated first, then
+        // the scene agrees on one ground plane, then the delivery stages run. The
+        // floor has to be known before the first correction, and it can only be
+        // estimated once every actor's motion exists.
+        struct Target {
+            int slot = 0;
+            bool primary = false;
+            std::string folder;
+            fs::path out;
+            std::string out_text;
+            std::string prediction;   // the motion the delivery stages read
+        };
+        std::vector<Target> cast;
+        const std::string model = root_text + "/models/body_models/smplh/neutral/model.npz";
+        CorrectionSettings correction_settings;
+        std::string settings_error;
+        const bool correction_on = !effective_correction(project, correction_settings,
+                                                        settings_error) ||
+                                   correction_settings.enabled;
+
+        // --- generate: reconstruction, finger pass, placement ------------------
+        for (const int slot : targets) {
+            if (!ok) break;
+            Target target;
+            target.slot = slot;
+            target.primary = slot == active;
+            target.folder = person_folder_text(slot);
+            target.out =
+                target.primary ? project : project / "people" / target.folder / "motion";
+            target.out_text = target.out.generic_string();
+            const std::string& out_text = target.out_text;
+            const bool primary = target.primary;
+            const fs::path& out = target.out;
+            // The root outputs are this person's. Naming them means switching the
+            // active row later cannot draw them twice.
+            if (primary) {
+                Value state;
+                bool found = false;
+                std::string read_error;
+                if (project::read_json((project / "project.json").generic_string(), found, state,
+                                       read_error) && found) {
+                    state.set("root_person", Value(int64_t{slot}));
+                    std::string write_error;
+                    if (!project::atomic_json((project / "project.json").generic_string(), state,
+                                              write_error))
+                        log_line("cannot record the root person: " + write_error);
+                }
+            }
+            // Their own results, wherever the last run left them: the folder, or the
+            // project root when they are the root owner.
+            const fs::path source = person_results(project, slot, target.folder);
+            std::string prediction = preferred_prediction(source, source.generic_string());
+            if (start == "people" || start == "flowhmr") {
+                std::vector<std::string> arguments = {
+                    "--project", project_text, "--root", root_text,
+                    "--person",  std::to_string(slot), "--out-dir", out_text};
+                // The scene solves its camera once, and every other actor is
+                // reconstructed against that one, so the cast shares a view instead
+                // of each take inventing its own.
+                const fs::path scene_camera = project / "flow_camera.npz";
+                std::error_code camera_probe;
+                if (!primary && fs::is_regular_file(scene_camera, camera_probe)) {
+                    arguments.push_back("--camera-from");
+                    arguments.push_back(scene_camera.generic_string());
+                }
+                ok = run_stage("flowhmr", tools + platform::exe("flowhmr_project"),
+                               with_gpu(std::move(arguments)), true);
+                if (ok) prediction = out_text + "/flow_prediction.npz";
+            }
+            // The optional finger pass runs on the prediction the SAM hand boxes
+            // belong to, so it follows the motion stage and precedes correction.
+            if (ok && (start == "people" || start == "flowhmr" || start == "hands")) {
+                FlowOptions options;
+                std::string option_error;
+                if (read_flow_options(project, options, option_error) && options.hamer) {
+                    ok = run_stage("hand_refine", tools + platform::exe("hand_refine"),
+                                   with_gpu({"--project", project_text, "--root", root_text,
+                                             "--out-dir", out_text}),
+                                   true);
+                    if (ok) prediction = preferred_prediction(out, out_text);
+                }
+            }
+            // Placement puts this take into the shared scene: the heading comes from
+            // the project's own camera and the offset from the take's own SAM pelvis
+            // anchors. It reads the raw prediction, so re-running never compounds the
+            // offset, and correction and export work on the placed motion from here.
+            // Every run re-places, the way Prepare Preview re-establishes the scene.
+            if (ok) {
+                std::vector<std::string> arguments = {
+                    "--project",    project_text,         "--root",   root_text,
+                    "--person",     std::to_string(slot), "--out-dir", out_text,
+                    "--source-dir", source.generic_string(),
+                    "--prediction", prediction,           "--model",  model};
+                const fs::path scene_camera = project / "flow_camera.npz";
+                std::error_code scene_probe;
+                if (primary || fs::is_regular_file(scene_camera, scene_probe)) {
+                    arguments.push_back("--scene-camera");
+                    arguments.push_back(scene_camera.generic_string());
+                }
+                ok = run_stage("place", tools + platform::exe("place_motion"), arguments, true);
+                if (ok) prediction = out_text + "/placed_prediction.npz";
+            }
+            if (!ok) break;
+            target.prediction = prediction;
+            cast.push_back(std::move(target));
+        }
+
+        // Publish the scene camera the way the reference keeps it on disk: the take
+        // record at the root and the scene record beside it. Nothing reads them back
+        // -- `/cameras.json` derives the same numbers -- but the layout matches.
+        if (ok) {
+            std::string camera_error;
+            write_scene_camera(fs::path(root_text), project, camera_error);
+            if (!camera_error.empty())
+                log_line("cannot record the scene camera: " + camera_error);
+        }
+
+        // --- one ground plane for the whole scene ------------------------------
+        // Each actor's automatic ground is estimated from the motion the correction
+        // will read, and the scene uses the equal-actor median, so nobody stands on
+        // a private plane. A manual floor still wins over this.
+        double scene_floor = 0.0;
+        bool has_scene_floor = false;
+        if (ok && correction_on && correction_settings.auto_floor && !cast.empty()) {
+            std::vector<Value> rows;
+            std::vector<double> estimates;
+            // The reference splits a fixed sampling budget over the actors, so a
+            // crowded scene reads fewer frames per actor instead of more work.
+            const int actors = static_cast<int>(cast.size());
+            const int budget = std::max(2, std::min(512, 8192 / std::max(1, actors)));
+            for (const Target& target : cast) {
+                const std::string out_file =
+                    (target.out / "floor_estimate.json").generic_string();
+                std::error_code code;
+                fs::remove(out_file, code);
+                // The reference samples the ground with its normal preset whatever
+                // the user picked for the correction itself, and at the clip's own
+                // frame rate, which the stage reads from the project manifest.
+                ok = run_stage("scene_floor", tools + platform::exe("correct_flow"),
+                               {"--model",     model,           "--prediction", target.prediction,
+                                "--preset",    "normal",        "--mode",       "flat",
+                                "--project",   project_text,    "--estimate-floor",
+                                "--sample-budget", std::to_string(budget), "--floor-out",
+                                out_file},
+                               true);
+                if (!ok) break;
+                Value record;
+                bool found = false;
+                std::string read_error;
+                if (!project::read_json(out_file, found, record, read_error) || !found) {
+                    error = "cannot read the floor estimate";
+                    ok = false;
+                    break;
+                }
+                const Value* value = record.find("floor");
+                // An actor with no detected contact brings no estimate; the scene
+                // builds its plane from the ones that did, as the reference does.
+                if (value == nullptr || !value->is_number()) continue;
+                estimates.push_back(value->number());
+                Value row = Value::object();
+                row.set("person", Value(int64_t{target.slot}));
+                row.set("floor", Value(value->number()));
+                rows.push_back(std::move(row));
+            }
+            if (ok) {
+                bool warned = false;
+                std::vector<double> sorted(estimates);
+                std::sort(sorted.begin(), sorted.end());
+                if (sorted.empty()) {
+                    scene_floor = 0.0;
+                    warned = true;
+                    log_line("scene floor: no reliable ground samples; using 0 m");
+                } else {
+                    const size_t middle = sorted.size() / 2;
+                    scene_floor = sorted.size() % 2 == 1
+                                      ? sorted[middle]
+                                      : (sorted[middle - 1] + sorted[middle]) * 0.5;
+                    log_line("scene floor: " + std::to_string(scene_floor) + " m from " +
+                             std::to_string(sorted.size()) + " actor(s)");
+                }
+                has_scene_floor = true;
+                Value record = Value::object();
+                record.set("version", Value(int64_t{1}));
+                record.set("floor", Value(scene_floor));
+                Value options = Value::object();
+                options.set("auto_floor", Value(true));
+                options.set("mode", Value(correction_settings.mode));
+                options.set("preset", Value(correction_settings.preset));
+                record.set("options", std::move(options));
+                Value estimates_value = Value::array();
+                for (Value& row : rows) estimates_value.push(std::move(row));
+                record.set("estimates", std::move(estimates_value));
+                if (warned)
+                    record.set("warning",
+                               Value("No reliable ground samples. The shared floor is 0 m; "
+                                     "set it by hand if that is wrong."));
+                record.set("method",
+                           Value("One common SMPL-H plane; equal-actor median of original "
+                                 "sole estimates"));
+                std::string write_error;
+                if (!project::atomic_json((project / "scene_floor_resolved.json")
+                                              .generic_string(),
+                                          record, write_error))
+                    log_line("cannot record the scene floor: " + write_error);
+            }
+        }
+
+        // --- deliver: correction, export, receipt, preview surface -------------
+        for (Target& target : cast) {
+            if (!ok) break;
+            const std::string& out_text = target.out_text;
+            const bool primary = target.primary;
+            const fs::path& out = target.out;
+            // Only the active person owns the project's stage summary.
+            const auto remember = [&](const char* stage, const char* status, double seconds,
+                                      const std::string& message) {
+                if (primary)
+                    project::record_stage((project / "project.json").generic_string(), stage,
+                                          status, seconds, message);
+            };
+            std::string prediction = target.prediction;
+            if (ok && correction_on) {
+                // Ground the motion before export: the shared floor decides whether
+                // the height is automatic, and the options pick the preset.
+                std::string argument_error;
+                const std::vector<std::string> arguments = correction_arguments(
+                    fs::path(root_text), project, prediction,
+                    out_text + "/corrected_initial.npz", argument_error, has_scene_floor,
+                    scene_floor);
+                if (arguments.empty()) {
+                    error = argument_error;
+                    remember("correct", "failed", 0.0, error);
+                    ok = false;
+                } else {
+                    ok = run_stage("correct", tools + platform::exe("correct_flow"), arguments, true);
+                    if (ok) prediction = out_text + "/corrected_initial.npz";
+                }
+            }
+            if (ok) {
+                // Retarget to the export skeleton and write the deliverable BVH.
+                std::string argument_error;
+                const std::vector<std::string> arguments = export_arguments(
+                    fs::path(root_text), project, prediction, out_text + "/motion.bvh",
+                    argument_error);
+                if (arguments.empty()) {
+                    error = argument_error;
+                    remember("flow_export", "failed", 0.0, error);
+                    ok = false;
+                } else {
+                    ok = run_stage("flow_export", tools + platform::exe("export_flow"), arguments, true);
+                }
+            }
+            if (ok && primary) {
+                // Receipt of the delivered motion, so the UI can tell a stale BVH
+                // from a current one without re-reading the file.
+                project::Stat source;
+                project::Stat output;
+                if (project::file_stat(prediction, source) &&
+                    project::file_stat(out_text + "/motion.bvh", output)) {
+                    Value receipt = Value::object();
+                    receipt.set("version", Value(int64_t{1}));
+                    Value sources = Value::array();
+                    sources.push(Value(source.size));
+                    sources.push(Value(source.modified));
+                    receipt.set("source_stat", std::move(sources));
+                    project::Stat model_receipt;
+                    if (project::file_stat(root_text + "/models/body_models/smplh/neutral/model.npz",
+                                           model_receipt)) {
+                        Value modelled = Value::array();
+                        modelled.push(Value(model_receipt.size));
+                        modelled.push(Value(model_receipt.modified));
+                        receipt.set("model_stat", std::move(modelled));
+                    }
+                    Value outputs = Value::object();
+                    Value delivered = Value::array();
+                    delivered.push(Value(output.size));
+                    delivered.push(Value(output.modified));
+                    outputs.set("motion.bvh", std::move(delivered));
+                    project::Stat fbx;
+                    if (project::file_stat(out_text + "/motion.fbx", fbx)) {
+                        Value binary = Value::array();
+                        binary.push(Value(fbx.size));
+                        binary.push(Value(fbx.modified));
+                        outputs.set("motion.fbx", std::move(binary));
+                    }
+                    receipt.set("outputs", std::move(outputs));
+                    std::string receipt_error;
+                    project::atomic_json((project / "motion_artifacts.json").generic_string(),
+                                         receipt, receipt_error);
+                }
+            }
+            if (ok) {
+                // The preview surface is derived from the same motion the viewer plays.
+                run_stage("motion_mesh", tools + platform::exe("export_mesh"),
+                          {"--model", model, "--prediction", prediction, "--out", out_text}, true);
+                // Whatever this person ends up with is what a scene export carries.
+                target.prediction = prediction;
+            }
+        }
+        // The portable Blender project is the deliverable when one is asked for: the
+        // active person's corrected motion, the source clip and the scene camera,
+        // with Blender saving the `.blend` itself. With the whole-cast option the
+        // same bundle carries every checked person in the shared scene instead.
+        if (ok && start == "blend") {
+            ExportSettings settings;
+            std::string settings_error;
+            if (!read_export_settings(project, settings, settings_error)) {
+                error = settings_error;
+                ok = false;
+            }
+            if (ok) {
+                const bool scene_mode = settings.scene && cast.size() > 1;
+                // The download carries the person's name, so the project inside does;
+                // a scene is the whole clip rather than one take, so it is named after
+                // the project.
+                std::string stem = download_filename(project, 0, "motion.blend");
+                const std::string suffix = ".blend";
+                if (stem.size() > suffix.size() &&
+                    stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0)
+                    stem.resize(stem.size() - suffix.size());
+                if (scene_mode) {
+                    Value state;
+                    bool found = false;
+                    std::string ignored;
+                    std::string name;
+                    if (project::read_json((project / "project.json").generic_string(), found,
+                                           state, ignored) &&
+                        found)
+                        if (const Value* project_name = state.find("name"))
+                            if (project_name->is_string()) name = project_name->text();
+                    if (!name.empty()) {
+                        name = fs::path(name).stem().string();
+                        stem = sanitized_stem(name);
+                    }
+                    stem += " scene";
+                }
+                std::vector<std::string> arguments = {
+                    "--project", project_text,
+                    "--out",     (project / "blend").generic_string(),
+                    "--model",   model,
+                    "--engine",  tools,
+                    "--stem",    stem,
+                    "--profile", settings.profile};
+                if (settings.tpose) arguments.push_back("--prepend-tpose");
+                if (settings.mesh) arguments.push_back("--mesh");
+                // The actors stand in the shared scene world, so the project uses the
+                // shared camera the placement was solved against rather than one
+                // take's raw per-frame track.
+                {
+                    std::error_code camera_code;
+                    for (const char* name : {"people_scene.json", "scene_camera.json"}) {
+                        const fs::path candidate = project / name;
+                        if (!fs::is_regular_file(candidate, camera_code)) continue;
+                        arguments.insert(arguments.end(),
+                                         {"--scene-camera", candidate.generic_string()});
+                        break;
+                    }
+                }
+                const fs::path cast_file = project / ".blend-cast.json";
+                if (scene_mode) {
+                    // One entry per checked person: who they are, what colour the page
+                    // gives them, and the corrected motion that goes in the project.
+                    Value actors = Value::array();
+                    for (const Target& target : cast) {
+                        Value entry = Value::object();
+                        Value person;
+                        bool listed = false;
+                        std::string ignored;
+                        if (project::read_json((project / "people.json").generic_string(), listed,
+                                               person, ignored) &&
+                            listed) {
+                            if (const Value* list = person.find("people"))
+                                for (const Value& row : list->items()) {
+                                    const Value* id = row.find("id");
+                                    if (id == nullptr || !id->is_integer() ||
+                                        id->integer() != target.slot)
+                                        continue;
+                                    if (const Value* name = row.find("name"))
+                                        if (name->is_string()) entry.set("name", *name);
+                                    if (const Value* color = row.find("color"))
+                                        if (color->is_string()) entry.set("color", *color);
+                                }
+                        }
+                        if (entry.find("name") == nullptr)
+                            entry.set("name",
+                                      Value("Person " + std::to_string(target.slot)));
+                        entry.set("prediction", Value(target.prediction));
+                        actors.push(std::move(entry));
+                    }
+                    Value document = Value::object();
+                    document.set("actors", std::move(actors));
+                    if (!project::atomic_json(cast_file.generic_string(), document, error)) {
+                        ok = false;
+                    } else {
+                        arguments.insert(arguments.end(), {"--cast", cast_file.generic_string()});
+                    }
+                } else {
+                    std::string prediction;
+                    for (const Target& target : cast)
+                        if (target.primary) prediction = target.prediction;
+                    if (prediction.empty()) {
+                        error = "no motion to put in the Blender project";
+                        ok = false;
+                    } else {
+                        arguments.insert(arguments.end(), {"--prediction", prediction});
+                    }
+                }
+                if (ok) ok = run_stage("blend", tools + platform::exe("blend_bundle"), arguments, true);
+                std::error_code cast_code;
+                fs::remove(cast_file, cast_code);
+            }
+        }
+        if (!ok) {
+            std::ofstream log(job->log, std::ios::app);
+            log << (error.empty() ? "the pipeline exited with an error" : error) << "\n";
+        }
+    return ok;
+}
+
+// The single worker: whatever was queued runs in order, one chain at a time.
+void job_worker() {
+    for (;;) {
+        std::shared_ptr<Job> job;
+        {
+            std::unique_lock<std::mutex> lock(g_queue_mutex);
+            g_queue_signal.wait(lock, [] { return !g_queue.empty(); });
+            job = g_queue.front();
+            g_queue.pop_front();
+        }
+        if (job->cancel.load()) {
+            job->state = 3;
+            continue;
+        }
+        job->state = 0;
+        const auto started = std::chrono::steady_clock::now();
+        log_line("job " + job->id + " started: " + job->project + " from " + job->start);
+        const bool ok = run_chain(job, job->root, job->folder, job->tools, job->start);
+        job->state = job->cancel.load() ? 3 : (ok ? 1 : 2);
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        log_line("job " + job->id + " "
+                 + (job->state == 1 ? "finished" : job->state == 3 ? "cancelled" : "failed")
+                 + " in " + std::to_string(static_cast<int>(elapsed + 0.5)) + "s");
+    }
+}
+
+std::shared_ptr<Job> start_job(const fs::path& root, const fs::path& project,
+                               const std::string& start) {
+    auto job = std::make_shared<Job>();
+    job->project = project.filename().generic_string();
+    job->log = project / ".job.log";
+    job->root = root.generic_string();
+    job->folder = project.generic_string();
+    job->tools = g_tools;
+    job->start = start;
+    {
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        job->id = "job-" + std::to_string(++g_job_counter);
+        g_jobs[job->id] = job;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_queue_mutex);
+        g_queue.push_back(job);
+    }
+    g_queue_signal.notify_one();
+    return job;
+}
+
+Value job_json(const std::shared_ptr<Job>& job, bool with_log) {
+    Value value = Value::object();
+    value.set("id", job->id);
+    value.set("project", job->project);
+    const int state = job->state.load();
+    value.set("state", state == 0   ? std::string("running")
+                        : state == 1 ? std::string("finished")
+                        : state == 3 ? std::string("cancelled")
+                        : state == 4 ? std::string("queued")
+                                     : std::string("failed"));
+    if (with_log) {
+        const std::string log = tail_of(job->log, 6000);
+        value.set("log", Value(log));
+        // The stages print `progress <done> <total> <label>`; the last complete
+        // line is what the bar shows. Anything else in the log is free text.
+        long long current = -1, total = -1;
+        std::string label;
+        size_t at = 0;
+        while ((at = log.find("progress ", at)) != std::string::npos) {
+            const bool line_start =
+                at == 0 || log[at - 1] == '\n' || log[at - 1] == '\r';
+            size_t cursor = at + 9;
+            char* end = nullptr;
+            const long long done = std::strtoll(log.c_str() + cursor, &end, 10);
+            if (line_start && end != log.c_str() + cursor) {
+                cursor = static_cast<size_t>(end - log.c_str());
+                while (cursor < log.size() && log[cursor] == ' ') ++cursor;
+                const long long size = std::strtoll(log.c_str() + cursor, &end, 10);
+                if (end != log.c_str() + cursor && size > 0) {
+                    const size_t digits = static_cast<size_t>(end - log.c_str());
+                    const size_t stop = log.find_first_of("\r\n", digits);
+                    current = done;
+                    total = size;
+                    label = log.substr(digits, stop == std::string::npos
+                                                  ? std::string::npos
+                                                  : stop - digits);
+                    while (!label.empty() && label.front() == ' ') label.erase(label.begin());
+                }
+            }
+            at += 9;
+        }
+        if (current >= 0 && total > 0) {
+            Value progress = Value::object();
+            progress.set("current", Value(current));
+            progress.set("total", Value(total));
+            progress.set("label", Value(label));
+            value.set("progress", std::move(progress));
+        }
+    }
+
+    return value;
+}
+
+Response route(const fs::path& root, const std::string& method,
+                  const std::string& target, const std::string& body,
+                  const std::string& range) {
+    // POST starts jobs or switches state; DELETE removes a project; the rest is
+    // read-only.
+    if (method != "GET" && method != "HEAD" && method != "POST" && method != "DELETE")
+        return error_response(405, "method not allowed");
+    std::string path = target;
+    const size_t query = path.find('?');
+    if (query != std::string::npos) path = path.substr(0, query);
+    path = url_decode(path);
+    // `GET /api/projects/<id>/log?lines=N` returns the tail of the run log, so the
+    // page can show what a stage actually printed.
+    const std::string log_suffix = "/log";
+    if (path.rfind("/api/projects/", 0) == 0 && path.size() > log_suffix.size() &&
+        path.compare(path.size() - log_suffix.size(), log_suffix.size(), log_suffix) == 0) {
+        const std::string id = path.substr(14, path.size() - 14 - log_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        const fs::path file = folder / ".job.log";
+        std::error_code code;
+        if (!fs::is_regular_file(file, code)) return error_response(404, "no log yet");
+        int wanted = 50;
+        const size_t at = target.find("lines=");
+        if (at != std::string::npos) {
+            try {
+                wanted = std::stoi(target.substr(at + 6));
+            } catch (...) {
+                wanted = 50;
+            }
+        }
+        wanted = std::max(1, std::min(wanted, 500));
+        // Only the tail is read: a long run can outgrow the request budget.
+        const auto size = static_cast<long long>(fs::file_size(file, code));
+        const long long window = std::min<long long>(size, 256 * 1024);
+        std::ifstream input(file, std::ios::binary);
+        if (!input) return error_response(500, "cannot read the log");
+        input.seekg(size - window);
+        std::string text(static_cast<size_t>(window), '\0');
+        input.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<size_t>(input.gcount()));
+        std::vector<std::string> lines;
+        std::istringstream stream(text);
+        std::string line;
+        while (std::getline(stream, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(line);
+        }
+        // A clipped first line is a fragment of a longer one, so it is dropped.
+        if (window < size && !lines.empty()) lines.erase(lines.begin());
+        if (static_cast<int>(lines.size()) > wanted)
+            lines.erase(lines.begin(), lines.end() - wanted);
+        Value body = Value::object();
+        body.set("id", Value(id));
+        body.set("size", Value(size));
+        Value entries = Value::array();
+        for (const std::string& entry : lines) entries.push(Value(entry));
+        body.set("lines", std::move(entries));
+        return json_response(std::move(body));
+    }
+    if (path == "/api/health") {
+        Value body = Value::object();
+        body.set("status", "ok");
+        body.set("version", kVersion);
+        body.set("root", root.generic_string());
+        // The page warns before a run when the card is already busy.
+        const gpu::Info hardware = gpu::query();
+        if (hardware.available && !hardware.devices.empty()) {
+            const gpu::Device& device = hardware.devices.front();
+            Value card = Value::object();
+            card.set("name", Value(device.name));
+            card.set("driver", Value(hardware.driver));
+            card.set("total_mb", Value(static_cast<int64_t>(device.total_bytes >> 20)));
+            card.set("free_mb", Value(static_cast<int64_t>(device.free_bytes >> 20)));
+            body.set("gpu", std::move(card));
+        } else {
+            body.set("gpu", Value());
+        }
+        Value stages = Value::array();
+        for (const char* stage : {"people", "flow_camera", "flow_features", "flowhmr", "place",
+                                  "scene_floor", "correct", "flow_export"})
+            stages.push(Value(stage));
+        body.set("stages", std::move(stages));
+        // External tools the deployment provides; nothing here is a page setting, it
+        // only tells the operator (and the export dialog) what this image can do.
+        Value tools = Value::object();
+        {
+            Value entry = Value::object();
+            const std::string found = blender::locate(root.generic_string());
+            entry.set("ready", Value(!found.empty()));
+            entry.set("path", Value(found));
+            tools.set("blender", std::move(entry));
+        }
+        body.set("tools", std::move(tools));
+        return json_response(std::move(body));
+    }
+    if (path == "/api/jobs" && method == "POST") {
+        Value request;
+        std::string parse_error;
+        if (!Value::parse(body, request, parse_error)) return error_response(400, "invalid json");
+        const Value* project = request.find("project");
+        if (project == nullptr || !project->is_string()) return error_response(400, "project is required");
+        const fs::path folder = project_folder(root, project->text());
+        std::error_code code;
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        // An edited contact timing or BVH profile only changes the late stages, so
+        // the browser can start there instead of paying for camera and SAM again.
+        std::string start = "people";
+        if (const Value* from = request.find("from")) {
+            if (!from->is_string()) return error_response(400, "invalid from");
+            start = from->text();
+            if (start != "people" && start != "detect" && start != "flowhmr" &&
+                start != "hands" && start != "correct" && start != "export" &&
+                start != "blend")
+                return error_response(
+                    400, "from must be people, detect, flowhmr, hands, correct, export or "
+                         "blend");
+        }
+        if (start == "detect" && !fs::is_regular_file(folder / "input.mp4", code))
+            return error_response(409, "that project has no clip");
+        if (start == "flowhmr" && !fs::is_regular_file(folder / "people.json", code))
+            return error_response(409, "run the people stage first");
+        if (start == "correct" && !fs::is_regular_file(folder / "flow_prediction.npz", code))
+            return error_response(409, "run the motion chain first");
+        if (start == "hands" && !fs::is_regular_file(folder / "flow_prediction.npz", code))
+            return error_response(409, "run the motion chain first");
+        if (start == "export" &&
+            !fs::is_regular_file(folder / "flow_prediction.npz", code) &&
+            !fs::is_regular_file(folder / "corrected_initial.npz", code))
+            return error_response(409, "run the motion chain first");
+        // FlowHMR's temporal context is bounded; refusing here costs nothing and
+        // beats failing after the models have loaded.
+        if (start == "people" || start == "flowhmr" || start == "hands") {
+            bool found = false;
+            Value manifest;
+            std::string ignored;
+            if (project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                   ignored) &&
+                found) {
+                const int64_t total = manifest.find("frames")
+                                          ? manifest.find("frames")->integer64() : 0;
+                int64_t begin = 0;
+                int64_t end = total;
+                if (const Value* window = manifest.find("person_frames"))
+                    if (window->is_array() && window->items().size() == 2) {
+                        begin = window->items()[0].integer64();
+                        end = window->items()[1].integer64();
+                    }
+                const int64_t length = std::max<int64_t>(0, end - begin);
+                if (length > kMaxMotionFrames) {
+                    char message[192];
+                    std::snprintf(message, sizeof(message),
+                                  "FlowHMR supports up to %lld frames (%.1f s at 30 fps); "
+                                  "trim the timeline clip",
+                                  static_cast<long long>(kMaxMotionFrames),
+                                  static_cast<double>(kMaxMotionFrames) / 30.0);
+                    return error_response(422, message);
+                }
+            }
+        }
+        const std::shared_ptr<Job> job = start_job(root, folder, start);
+        return json_response(job_json(job, false), 202);
+    }
+    if (path == "/api/jobs") {
+        Value jobs = Value::array();
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        for (const auto& entry : g_jobs) jobs.push(job_json(entry.second, false));
+        return json_response(jobs);
+    }
+    if (path.rfind("/api/jobs/", 0) == 0 && path.find('/', 10) == std::string::npos) {
+        const std::string id = path.substr(10);
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        const auto found = g_jobs.find(id);
+        if (found == g_jobs.end()) return error_response(404, "no such job");
+        return json_response(job_json(found->second, true));
+    }
+    // `POST /api/jobs/<id>/cancel` ends the run: the flag stops the chain and the
+    // running child is terminated through a duplicated handle.
+    const std::string cancel_suffix = "/cancel";
+    if (method == "POST" && path.rfind("/api/jobs/", 0) == 0 &&
+        path.size() > cancel_suffix.size() &&
+        path.compare(path.size() - cancel_suffix.size(), cancel_suffix.size(), cancel_suffix) ==
+            0) {
+        const std::string id = path.substr(10, path.size() - 10 - cancel_suffix.size());
+        std::shared_ptr<Job> job;
+        {
+            std::lock_guard<std::mutex> lock(g_jobs_mutex);
+            const auto found = g_jobs.find(id);
+            if (found == g_jobs.end()) return error_response(404, "no such job");
+            job = found->second;
+        }
+        job->cancel.store(1);
+        // A queued job never reaches a process, so cancelling it is immediate.
+        int expected = 4;
+        job->state.compare_exchange_strong(expected, 3);
+        // The worker still owns the handle, so the stop goes through the
+        // platform's thread-safe terminate rather than closing it here.
+        void* const running = job->process.load();
+        if (running != nullptr) platform::terminate(running, false);
+        return json_response(job_json(job, true));
+    }
+    // `DELETE /api/projects/<id>` retires a project; it is moved into `.trash`
+    // rather than destroyed, and a running job blocks it.
+    if (method == "DELETE" && path.rfind("/api/projects/", 0) == 0) {
+        const std::string id = path.substr(14);
+        if (id.empty() || id.find("..") != std::string::npos || id.find('/') != std::string::npos ||
+            id.find('\\') != std::string::npos)
+            return error_response(403, "forbidden path");
+        {
+            std::lock_guard<std::mutex> lock(g_jobs_mutex);
+            for (const auto& entry : g_jobs) {
+                const int state = entry.second->state.load();
+                if ((state == 0 || state == 4) && entry.second->project == id)
+                    return error_response(409, "a job is running on that project");
+            }
+        }
+        std::error_code code;
+        const fs::path folder = root / "projects" / id;
+        if (!fs::is_directory(folder, code)) return error_response(404, "no such project");
+        const fs::path trash = root / "projects" / ".trash";
+        fs::create_directories(trash, code);
+        const std::string stamp = std::to_string(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        fs::rename(folder, trash / (id + "-" + stamp), code);
+        if (code) return error_response(500, "cannot retire the project");
+        Value body = Value::object();
+        body.set("removed", Value(id));
+        body.set("trash", Value((trash / (id + "-" + stamp)).generic_string()));
+        return json_response(std::move(body));
+    }
+    // `POST /api/projects/<id>/person` switches which actor the chain follows.
+    const std::string take_suffix_probe = "/take";
+    const bool take_route =
+        method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+        path.size() > take_suffix_probe.size() &&
+        path.compare(path.size() - take_suffix_probe.size(), take_suffix_probe.size(),
+                     take_suffix_probe) == 0;
+    const std::string person_suffix = "/person";
+    const bool person_route =
+        method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+        path.size() > person_suffix.size() &&
+        path.compare(path.size() - person_suffix.size(), person_suffix.size(), person_suffix) == 0;
+    // Contact timing reads and writes the same resource, so the route matches
+    // both verbs and the method picks the handler below.
+    const std::string contacts_suffix = "/contacts";
+    const bool contacts_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > contacts_suffix.size() &&
+        path.compare(path.size() - contacts_suffix.size(), contacts_suffix.size(),
+                     contacts_suffix) == 0;
+    // Correction options are read and written the same way.
+    const std::string correction_suffix = "/correction";
+    const bool correction_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > correction_suffix.size() &&
+        path.compare(path.size() - correction_suffix.size(), correction_suffix.size(),
+                     correction_suffix) == 0;
+    const std::string export_suffix = "/export";
+    const bool export_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > export_suffix.size() &&
+        path.compare(path.size() - export_suffix.size(), export_suffix.size(), export_suffix) ==
+            0;
+    const std::string hands_suffix = "/hands";
+    const bool hands_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > hands_suffix.size() &&
+        path.compare(path.size() - hands_suffix.size(), hands_suffix.size(), hands_suffix) == 0;
+    const std::string options_suffix = "/options";
+    const bool options_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > options_suffix.size() &&
+        path.compare(path.size() - options_suffix.size(), options_suffix.size(),
+                     options_suffix) == 0;
+    // The preview's geometry travels in the query string, which `route` has
+    // already stripped from `path`; the handler reads the numbers from `target`.
+    const std::string preview_suffix = "/preview";
+    const bool preview_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > preview_suffix.size() &&
+        path.compare(path.size() - preview_suffix.size(), preview_suffix.size(), preview_suffix) ==
+            0;
+    const auto ends_with = [&path](const std::string& suffix) {
+        return path.size() > suffix.size() &&
+               path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    const bool copy_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/copy");
+    const bool open_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/open");
+    const bool trim_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/trim");
+    const bool workspace_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/workspace");
+    if (method == "POST" && path != "/api/jobs" && path != "/api/models" &&
+        path != "/api/settings" && path != "/api/shutdown" && !person_route && !take_route && !contacts_route &&
+        !correction_route && !export_route && !copy_route && !open_route && !hands_route &&
+        !preview_route && !trim_route && !options_route && !workspace_route)
+        return error_response(405, "method not allowed");
+    // `GET /api/projects/<id>/blend.zip` packs the portable Blender bundle: the
+    // project it was built for, the clip beside it and the camera report.
+    {
+        const std::string suffix = "/blend.zip";
+        if (path.rfind("/api/projects/", 0) == 0 && path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            const fs::path bundle = folder / "blend";
+            std::error_code code;
+            if (!fs::is_directory(bundle, code))
+                return error_response(404, "no Blender project; export it first");
+            std::vector<artifacts::ZipFileMember> members;
+            // The bundle can hold folders (the baked surface caches), so the walk is
+            // recursive and members keep their path inside it.
+            for (const auto& entry : fs::recursive_directory_iterator(bundle, code)) {
+                if (code || !entry.is_regular_file()) continue;
+                std::error_code relative_code;
+                const std::string name =
+                    fs::relative(entry.path(), bundle, relative_code).generic_string();
+                if (relative_code || name.empty()) continue;
+                artifacts::ZipFileMember member;
+                member.name = name;
+                member.path = entry.path().generic_string();
+                members.push_back(std::move(member));
+            }
+            std::sort(members.begin(), members.end(),
+                      [](const artifacts::ZipFileMember& first,
+                         const artifacts::ZipFileMember& second) {
+                          return first.name < second.name;
+                      });
+            if (members.empty()) return error_response(404, "the Blender project is empty");
+            const fs::path archive = folder / "blend.zip";
+            std::string archive_error;
+            if (!artifacts::save_zip_files(archive.generic_string(), members, archive_error))
+                return error_response(500, archive_error.empty() ? "cannot pack the project"
+                                                                 : archive_error);
+            Response response = file_response(archive, "application/zip", "");
+            // The archive is only the transport: keeping it would double the
+            // project's disk use, and the surface caches are the large part.
+            std::error_code cleanup_code;
+            fs::remove(archive, cleanup_code);
+            response.headers.emplace_back(
+                "Content-Disposition",
+                "attachment; filename=\"" + download_filename(folder, 0, "motion.zip") + "\"");
+            return response;
+        }
+    }
+    // The exported motion and its preview surface are served straight from the
+    // project; nothing else in a project directory is reachable.
+    struct Served {
+        const char* name;
+        const char* type;
+        bool download;
+    };
+    static const Served kServed[] = {
+        {"motion.bvh", "application/octet-stream", true},
+        {"motion.fbx", "application/octet-stream", true},
+        {"motion_mesh.json", "application/json; charset=utf-8", false},
+        {"motion_vertices.f32", "application/octet-stream", false},
+        {"motion_faces.u32", "application/octet-stream", false},
+        // The source clip, so the viewer can show the motion over the video.
+        {"input.mp4", "video/mp4", false},
+        // The composed clip + viewport preview written by the encoder.
+        {"preview.mp4", "video/mp4", true},
+    };
+    // A checked person other than the active one keeps their motion in their own
+    // folder; the viewport loads each of them through this route.
+    {
+        const std::string marker = "/people/";
+        const size_t people_at = path.find(marker, 14);
+        if (path.rfind("/api/projects/", 0) == 0 && people_at != std::string::npos) {
+            const std::string id = path.substr(14, people_at - 14);
+            const std::string rest = path.substr(people_at + marker.size());
+            const size_t slash = rest.find('/');
+            if (slash != std::string::npos) {
+                const std::string number = rest.substr(0, slash);
+                const std::string name = rest.substr(slash + 1);
+                const bool digits = !number.empty() &&
+                                    std::all_of(number.begin(), number.end(),
+                                                [](unsigned char c) { return std::isdigit(c); });
+                const Served* served = nullptr;
+                for (const Served& entry : kServed)
+                    if (name == entry.name) served = &entry;
+                if (digits && served != nullptr) {
+                    const fs::path folder = project_folder(root, id);
+                    if (folder.empty()) return error_response(403, "forbidden path");
+                    char person[16] = {0};
+                    std::snprintf(person, sizeof(person), "person_%04d", std::stoi(number));
+                    const fs::path file =
+                        person_motion_path(folder, std::stoi(number), served->name);
+                    if (file.empty()) return error_response(404, "no motion for that person");
+                    Response response = file_response(file, served->type, range);
+                    if (served->download)
+                        response.headers.emplace_back(
+                            "Content-Disposition",
+                            "attachment; filename=\"" +
+                                download_filename(folder, std::stoi(number), served->name) + "\"");
+                    return response;
+                }
+            }
+        }
+    }
+    for (const Served& served : kServed) {
+        const std::string suffix = std::string("/") + served.name;
+        if (path.rfind("/api/projects/", 0) != 0 || path.size() <= suffix.size() ||
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0)
+            continue;
+        const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        const fs::path file = folder / served.name;
+        std::error_code code;
+        if (!fs::is_regular_file(file, code)) return error_response(404, "no exported motion");
+        Response response = file_response(file, served.type, range);
+        if (served.download) {
+            // The motion carries the person's name; the composed preview keeps the
+            // project's, so the two downloads never look like the same file.
+            const bool motion = std::string(served.name).rfind("motion.", 0) == 0;
+            const std::string label =
+                motion ? download_filename(folder, 0, served.name)
+                       : id + "-" + served.name;
+            response.headers.emplace_back("Content-Disposition",
+                                          "attachment; filename=\"" + label + "\"");
+        }
+        return response;
+    }
+    // `GET` reports the delivered BVH flavour; `POST` changes it.
+    if (export_route) {
+        const std::string id = path.substr(14, path.size() - 14 - export_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        std::string error;
+        if (method == "POST") {
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            const Value* profile = request.find("profile");
+            const Value* tpose = request.find("tpose");
+            const Value* origin = request.find("origin");
+            const Value* symmetric = request.find("symmetric");
+            const Value* fbx = request.find("fbx");
+            const Value* mesh = request.find("mesh");
+            const Value* scene = request.find("scene");
+            if (profile == nullptr && tpose == nullptr && origin == nullptr &&
+                symmetric == nullptr && fbx == nullptr && mesh == nullptr &&
+                scene == nullptr)
+                return error_response(400, "send profile, tpose, origin, symmetric and/or fbx");
+            if (profile != nullptr && (!profile->is_string() ||
+                                       (profile->text() != "generic" &&
+                                        profile->text() != "biped")))
+                return error_response(400, "profile must be generic or biped");
+            if (tpose != nullptr && !tpose->is_bool())
+                return error_response(400, "tpose must be true or false");
+            if (origin != nullptr && !origin->is_bool())
+                return error_response(400, "origin must be true or false");
+            if (symmetric != nullptr && !symmetric->is_bool())
+                return error_response(400, "symmetric must be true or false");
+            if (fbx != nullptr && !fbx->is_bool())
+                return error_response(400, "fbx must be true or false");
+            if (mesh != nullptr && !mesh->is_bool())
+                return error_response(400, "mesh must be true or false");
+            if (scene != nullptr && !scene->is_bool())
+                return error_response(400, "scene must be true or false");
+            bool found = false;
+            Value manifest;
+            if (!project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                    error))
+                return error_response(500, error);
+            Value record = Value::object();
+            if (const Value* existing = manifest.find("export"))
+                if (existing->is_object()) record = *existing;
+            if (profile != nullptr) record.set("profile", *profile);
+            if (tpose != nullptr) record.set("tpose", *tpose);
+            if (origin != nullptr) record.set("origin", *origin);
+            if (symmetric != nullptr) record.set("symmetric", *symmetric);
+            if (fbx != nullptr) record.set("fbx", *fbx);
+            if (mesh != nullptr) record.set("mesh", *mesh);
+            if (scene != nullptr) record.set("scene", *scene);
+            manifest.set("export", std::move(record));
+            if (!project::atomic_json((folder / "project.json").generic_string(), manifest, error))
+                return error_response(500, error);
+        }
+        ExportSettings settings;
+        if (!read_export_settings(folder, settings, error)) return error_response(500, error);
+        Value document = Value::object();
+        document.set("profile", Value(settings.profile));
+        document.set("tpose", Value(settings.tpose));
+        document.set("origin", Value(settings.origin));
+        document.set("symmetric", Value(settings.symmetric));
+        document.set("fbx", Value(settings.fbx));
+        document.set("mesh", Value(settings.mesh));
+        document.set("scene", Value(settings.scene));
+        Value profiles = Value::array();
+        for (const char* name : {"generic", "biped"}) profiles.push(Value(name));
+        document.set("profiles", std::move(profiles));
+        return json_response(std::move(document));
+    }
+    // The HaMeR finger pass: one switch, stored with the project's FlowHMR
+    // options, so a rerun of the motion chain picks it up.
+    if (hands_route) {
+        const std::string id = path.substr(14, path.size() - 14 - hands_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::string error;
+        std::error_code code;
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        if (method == "POST") {
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            const Value* hamer = request.find("hamer");
+            if (hamer == nullptr) return error_response(400, "send hamer");
+            if (!hamer->is_bool()) return error_response(400, "hamer must be true or false");
+            bool found = false;
+            Value manifest;
+            if (!project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                    error))
+                return error_response(500, error);
+            Value options = Value::object();
+            if (const Value* existing = manifest.find("flow_options"))
+                if (existing->is_object()) options = *existing;
+            options.set("hamer", *hamer);
+            manifest.set("flow_options", std::move(options));
+            if (!project::atomic_json((folder / "project.json").generic_string(), manifest, error))
+                return error_response(500, error);
+        }
+        FlowOptions options;
+        if (!read_flow_options(folder, options, error)) return error_response(500, error);
+        Value document = Value::object();
+        document.set("hamer", Value(options.hamer));
+        document.set("has_hands",
+                     Value(fs::is_regular_file(folder / "flow_hamer_hands.npz", code)));
+        return json_response(std::move(document));
+    }
+    // `GET/POST /api/projects/<id>/options` is the run settings panel: the hand
+    // pass, the camera sampling and the processing resources.
+    if (options_route) {
+        const std::string id = path.substr(14, path.size() - 14 - options_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        std::string error;
+        if (method == "POST") {
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            bool found = false;
+            Value manifest;
+            if (!project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                    error) ||
+                !found)
+                return error_response(500, error.empty() ? "no project.json" : error);
+            Value flow = Value::object();
+            if (const Value* existing = manifest.find("flow_options"))
+                if (existing->is_object()) flow = *existing;
+            if (const Value* hamer = request.find("hamer")) {
+                if (!hamer->is_bool()) return error_response(400, "hamer must be true or false");
+                flow.set("hamer", *hamer);
+            }
+            const char* switches[] = {"fast_sam", "sam_batch4", "sam_gpu_crop",
+                                      "sam_hand_stride4", "background"};
+            for (const char* key : switches) {
+                const Value* value = request.find(key);
+                if (value == nullptr) continue;
+                if (!value->is_bool()) return error_response(400, std::string(key) +
+                                                                     " must be true or false");
+                flow.set(key, *value);
+            }
+            if (const Value* interval = request.find("camera_interval")) {
+                if (!interval->is_number())
+                    return error_response(400, "camera_interval must be a number");
+                const int64_t value = interval->integer64();
+                static const int64_t allowed[] = {-1, 0, 1, 2, 5, 10, 30};
+                if (std::find(std::begin(allowed), std::end(allowed), value) ==
+                    std::end(allowed))
+                    return error_response(400, "unsupported camera interval");
+                flow.set("camera_interval", Value(value));
+            }
+            manifest.set("flow_options", std::move(flow));
+            if (const Value* mode = request.find("compute_mode")) {
+                if (!mode->is_string()) return error_response(400, "compute_mode must be a string");
+                const std::string value = mode->text();
+                if (value != "auto" && value != "low_memory")
+                    return error_response(400, "compute_mode must be auto or low_memory");
+                manifest.set("compute_mode", Value(value));
+            }
+            if (!project::atomic_json((folder / "project.json").generic_string(), manifest, error))
+                return error_response(500, error);
+        }
+        FlowOptions options;
+        if (!read_flow_options(folder, options, error)) return error_response(500, error);
+        const RunOptions run = read_run_options(folder);
+        Value document = Value::object();
+        document.set("hamer", Value(options.hamer));
+        document.set("camera_interval", Value(static_cast<int64_t>(options.camera_interval)));
+        document.set("compute_mode", Value(run.compute_mode));
+        document.set("fast_sam", Value(options.fast_sam));
+        document.set("sam_batch4", Value(options.sam_batch4));
+        document.set("sam_gpu_crop", Value(options.sam_gpu_crop));
+        document.set("sam_hand_stride4", Value(options.sam_hand_stride4));
+        document.set("background", Value(options.background));
+        return json_response(std::move(document));
+    }
+    // The preview video is posted one composed frame at a time: the page draws the
+    // clip and the viewport, and a whole clip would never fit in one request.
+    if (preview_route) {
+        const std::string id =
+            path.substr(14, path.size() - 14 - preview_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        if (method != "POST") return error_response(405, "method not allowed");
+        const long long width = query_number(target, "width", 0);
+        const long long height = query_number(target, "height", 0);
+        const long long index = query_number(target, "frame", -1);
+        const long long total = query_number(target, "total", 0);
+        const long long fps_thousandths = query_number(target, "fps_milli", 30000);
+        if (width < 2 || height < 2 || (width % 2) != 0 || (height % 2) != 0)
+            return error_response(400, "width and height must be even");
+        if (index < 0 || total < 1 || index >= total) return error_response(400, "invalid frame");
+        if (total > 20000) return error_response(413, "the preview is too long");
+        const size_t stride = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+        if (body.size() != stride) return error_response(400, "the frame size does not match");
+        const fs::path staged = folder / ".preview.rgb";
+        if (index == 0) {
+            std::ofstream clear(staged, std::ios::binary | std::ios::trunc);
+            clear.close();
+        }
+        {
+            std::fstream stream(staged, std::ios::binary | std::ios::in | std::ios::out);
+            if (!stream) return error_response(500, "cannot stage the preview frames");
+            stream.seekp(static_cast<std::streamoff>(stride * static_cast<size_t>(index)));
+            stream.write(body.data(), static_cast<std::streamsize>(body.size()));
+            if (!stream) return error_response(500, "cannot write the preview frame");
+        }
+        if (index + 1 < total) {
+            Value progress = Value::object();
+            progress.set("received", Value(index + 1));
+            progress.set("total", Value(total));
+            return json_response(std::move(progress));
+        }
+        // The last frame completes the sequence: encode it and drop the staging file.
+        const std::string target = (folder / "preview.mp4").generic_string();
+        std::vector<std::string> arguments{
+            "--raw", staged.generic_string(), "--width", std::to_string(width), "--height",
+            std::to_string(height), "--fps",
+            std::to_string(static_cast<double>(fps_thousandths) / 1000.0), "--out", target};
+        void* process = nullptr;
+        std::string spawn_error;
+        if (!spawn_logged(g_tools + platform::exe("preview_encode"), arguments,
+                          folder / ".preview.log", false, process, spawn_error)) {
+            fs::remove(staged, code);
+            return error_response(500, spawn_error.empty() ? "cannot start the encoder"
+                                                           : spawn_error);
+        }
+        platform::wait(process, 600000);
+        const int exit_code = platform::exit_code(process);
+        platform::close_handle(process);
+        fs::remove(staged, code);
+        if (exit_code != 0) {
+            std::string tail;
+            std::ifstream log(folder / ".preview.log", std::ios::binary);
+            if (log) {
+                std::string text((std::istreambuf_iterator<char>(log)),
+                                 std::istreambuf_iterator<char>());
+                tail = text.size() > 400 ? text.substr(text.size() - 400) : text;
+            }
+            return error_response(500, "the encoder failed" + (tail.empty() ? "" : ": " + tail));
+        }
+        Value document = Value::object();
+        document.set("file", Value("preview.mp4"));
+        document.set("frames", Value(total));
+        document.set("width", Value(width));
+        document.set("height", Value(height));
+        return json_response(std::move(document));
+    }
+    // `GET` reports the correction options that would run; `POST` changes them.
+    // In a people group the floor belongs to the scene, so it is written there.
+    if (correction_route) {
+        const std::string id = path.substr(14, path.size() - 14 - correction_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        std::string error;
+        if (method == "POST") {
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            CorrectionSettings current;
+            if (!effective_correction(folder, current, error)) return error_response(500, error);
+            bool found = false;
+            Value manifest;
+            if (!project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                    error))
+                return error_response(500, error);
+            Value correction = Value::object();
+            if (const Value* existing = manifest.find("correction"))
+                if (existing->is_object()) correction = *existing;
+            bool touches_scene = false;
+            bool auto_floor = current.auto_floor;
+            double floor = current.floor;
+            std::string mode = current.mode;
+            if (const Value* value = request.find("auto_floor")) {
+                if (!value->is_bool())
+                    return error_response(400, "auto_floor must be true or false");
+                auto_floor = value->boolean();
+                touches_scene = true;
+            }
+            if (const Value* value = request.find("floor")) {
+                if (!value->is_number()) return error_response(400, "floor must be a number");
+                floor = value->number();
+                touches_scene = true;
+            }
+            if (const Value* value = request.find("mode")) {
+                if (!value->is_string() || !known_mode(value->text()))
+                    return error_response(400, "unknown mode");
+                mode = value->text();
+                touches_scene = true;
+            }
+            if (!std::isfinite(floor)) return error_response(400, "floor must be finite");
+            const Value* enabled = request.find("enabled");
+            if (enabled != nullptr && !enabled->is_bool())
+                return error_response(400, "enabled must be true or false");
+            const Value* foot = request.find("foot_lock");
+            if (foot != nullptr && !foot->is_bool())
+                return error_response(400, "foot_lock must be true or false");
+            const Value* pelvis = request.find("pelvis_offset");
+            if (pelvis != nullptr &&
+                (!pelvis->is_number() || !std::isfinite(pelvis->number()) ||
+                 std::fabs(pelvis->number()) > 0.25))
+                return error_response(400, "pelvis_offset must be within -0.25..0.25");
+            const Value* preset = request.find("preset");
+            if (preset != nullptr && (!preset->is_string() || !known_preset(preset->text())))
+                return error_response(400, "unknown preset");
+            const Value* hand_lock = request.find("hand_lock");
+            if (hand_lock != nullptr && !hand_lock->is_bool())
+                return error_response(400, "hand_lock must be true or false");
+            if (preset != nullptr) correction.set("preset", *preset);
+            if (hand_lock != nullptr) correction.set("hand_lock", *hand_lock);
+            if (enabled != nullptr) correction.set("enabled", *enabled);
+            if (foot != nullptr) correction.set("foot_lock", *foot);
+            if (pelvis != nullptr) correction.set("pelvis_offset", *pelvis);
+            if (current.shared) {
+                if (touches_scene) {
+                    scene_floor::Options options;
+                    if (!scene_floor::floor_options(auto_floor, floor, mode, options, error))
+                        return error_response(400, error);
+                    if (!scene_floor::save_config(folder.generic_string(), options, error))
+                        return error_response(500, error);
+                }
+            } else {
+                if (request.find("auto_floor") != nullptr)
+                    correction.set("auto_floor", Value(auto_floor));
+                if (request.find("floor") != nullptr) correction.set("floor", Value(floor));
+                if (request.find("mode") != nullptr) correction.set("mode", Value(mode));
+            }
+            manifest.set("correction", std::move(correction));
+            if (!project::atomic_json((folder / "project.json").generic_string(), manifest, error))
+                return error_response(500, error);
+        }
+        CorrectionSettings settings;
+        if (!effective_correction(folder, settings, error)) return error_response(500, error);
+        Value document = correction_json(settings);
+        // The applied floor comes from the last correction run: the page draws the
+        // reference plane and the HUD readout from it, not from the request.
+        bool reported = false;
+        Value report;
+        if (project::read_json((folder / "corrected_initial_correction.json").generic_string(),
+                               reported, report, error) &&
+            reported) {
+            if (const Value* value = report.find("floor"))
+                if (value->is_number()) document.set("applied_floor", *value);
+            if (const Value* value = report.find("auto_floor"))
+                if (value->is_bool()) document.set("applied_auto_floor", *value);
+        }
+        return json_response(std::move(document));
+    }
+    // `GET` reports the automatic contact runs and the saved manual timing;
+    // `POST` replaces that timing (or clears it) for the correction stage.
+    if (contacts_route) {
+        const std::string id = path.substr(14, path.size() - 14 - contacts_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        if (method == "POST") {
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            ContactsContext context;
+            std::string error;
+            if (!contact_context(folder, context, error)) return error_response(500, error);
+            const Value* manual = request.find("manual");
+            const Value* feet = request.find("feet");
+            const Value* hands = request.find("hands");
+            const bool clear = manual != nullptr && manual->is_bool() && !manual->boolean();
+            std::vector<std::vector<std::array<int, 2>>> ranges;
+            if (!clear) {
+                const Value* left = feet != nullptr ? feet->find("left") : nullptr;
+                const Value* right = feet != nullptr ? feet->find("right") : nullptr;
+                if (left == nullptr && right == nullptr)
+                    return error_response(400, "send feet.left / feet.right, or manual:false");
+                std::vector<std::array<int, 2>> sides[2];
+                std::string range_error;
+                if (!read_runs(left, context.frames, sides[0], range_error) ||
+                    !read_runs(right, context.frames, sides[1], range_error))
+                    return error_response(400, range_error);
+                ranges.push_back(sides[0]);
+                ranges.push_back(sides[1]);
+                if (hands != nullptr) {
+                    std::vector<std::array<int, 2>> hand_sides[2];
+                    if (!read_runs(hands->find("left"), context.frames, hand_sides[0], range_error) ||
+                        !read_runs(hands->find("right"), context.frames, hand_sides[1],
+                                   range_error))
+                        return error_response(400, range_error);
+                    ranges.push_back(hand_sides[0]);
+                    ranges.push_back(hand_sides[1]);
+                } else {
+                    // A foot-only edit keeps the saved hand locks: the page sends
+                    // `hands` only after a hand track was edited, and dropping them
+                    // here would wipe the automatic palm contacts.
+                    std::vector<std::vector<std::array<int, 2>>> previous;
+                    std::string revision, warning, read_error;
+                    if (foot_records::read_edit(folder.generic_string(), "initial",
+                                                context.record, previous, revision, warning,
+                                                read_error) &&
+                        previous.size() > 2) {
+                        ranges.push_back(previous[2]);
+                        ranges.push_back(previous.size() > 3
+                                             ? previous[3]
+                                             : std::vector<std::array<int, 2>>{});
+                    }
+                }
+            }
+            foot_records::State saved;
+            if (!foot_records::save_edit(folder.generic_string(), "initial",
+                                         clear ? nullptr : &ranges, context.record, saved, error))
+                return error_response(400, error);
+            Value document;
+            if (!contacts_document(folder, document, error)) return error_response(500, error);
+            return json_response(std::move(document));
+        }
+        Value document;
+        std::string error;
+        if (!contacts_document(folder, document, error)) return error_response(500, error);
+        return json_response(std::move(document));
+    }
+    if (person_route) {
+        const std::string id = path.substr(14, path.size() - 14 - person_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        Value request;
+        std::string error;
+        if (!Value::parse(body, request, error) || !request.is_object())
+            return error_response(400, "expected a person slot");
+        const Value* wanted = request.find("person");
+        if (wanted == nullptr || !wanted->is_integer())
+            return error_response(400, "expected a person slot");
+        bool found = false;
+        Value people;
+        if (!project::read_json((folder / "people.json").generic_string(), found, people, error) ||
+            !found)
+            return error_response(404, "no people in that project");
+        bool known = false;
+        const Value* list = people.find("people");
+        if (list != nullptr)
+            for (const Value& person : list->items())
+                if (const Value* slot = person.find("id"))
+                    known = known || (slot->is_integer() &&
+                                      slot->integer64() == wanted->integer64());
+        if (!known) return error_response(400, "unknown person");
+        // A rename has to be a short single line: it is a label, not data.
+        const Value* name = request.find("name");
+        if (name != nullptr) {
+            if (!name->is_string()) return error_response(400, "name must be text");
+            const std::string label = name->text();
+            if (label.empty() || label.size() > 64)
+                return error_response(400, "name must be 1-64 characters");
+            for (unsigned char character : label)
+                if (character < 0x20) return error_response(400, "name has control characters");
+        }
+        // A colour is one #rrggbb triplet: it drives the mesh, the timeline row and
+        // the path, exactly like the original's per-person picker.
+        const Value* colour = request.find("color");
+        if (colour != nullptr) {
+            if (!colour->is_string() || colour->text().size() != 7 || colour->text()[0] != '#')
+                return error_response(400, "color must be #rrggbb");
+            for (size_t index = 1; index < 7; ++index)
+                if (!std::isxdigit(static_cast<unsigned char>(colour->text()[index])))
+                    return error_response(400, "color must be #rrggbb");
+        }
+        if (list != nullptr) {
+            Value entries = Value::array();
+            for (const Value& person : list->items()) {
+                Value entry = person;
+                const Value* slot = person.find("id");
+                if (slot != nullptr && slot->is_integer() &&
+                    slot->integer64() == wanted->integer64()) {
+                    if (name != nullptr) entry.set("name", *name);
+                    if (colour != nullptr) entry.set("color", *colour);
+                    if (const Value* checked = request.find("checked"))
+                        if (checked->is_bool()) entry.set("checked", *checked);
+                }
+                entries.push(std::move(entry));
+            }
+            people.set("people", std::move(entries));
+        }
+        // Ticking a person decides whether they are reconstructed; clicking the row
+        // makes them the one the timeline and the viewport edit. A request that
+        // only renames or recolours keeps the old "make them active" behaviour.
+        bool activate = true;
+        if (const Value* flag = request.find("activate")) {
+            if (!flag->is_bool()) return error_response(400, "activate must be true or false");
+            activate = flag->boolean();
+        } else if (request.find("checked") != nullptr) {
+            activate = false;
+        }
+        if (activate) people.set("active", *wanted);
+        if (!project::atomic_json((folder / "people.json").generic_string(), people, error))
+            return error_response(500, "cannot record the choice");
+        return json_response(describe_project(root, folder));
+    }
+    // `POST /api/projects/<id>/take {start, end}` splits the clip into takes.
+    const std::string take_suffix = "/take";
+    if (method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+        path.size() > take_suffix.size() &&
+        path.compare(path.size() - take_suffix.size(), take_suffix.size(), take_suffix) == 0) {
+        const std::string id = path.substr(14, path.size() - 14 - take_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (!fs::is_directory(folder)) return error_response(404, "no such project");
+        // A take trims the tracking and the observations, so it needs the people
+        // stage; say that here instead of letting the tool fail with the path.
+        std::error_code probe;
+        if (!fs::is_regular_file(folder / "people" / "observations.npz", probe))
+            return error_response(409, "run Find person first");
+        Value request;
+        std::string error;
+        if (!Value::parse(body, request, error) || !request.is_object())
+            return error_response(400, "expected a frame range");
+        std::vector<std::string> arguments = {"--project", folder.generic_string()};
+        for (const char* key : {"start", "end"}) {
+            const Value* value = request.find(key);
+            if (value == nullptr) continue;
+            if (!value->is_number()) return error_response(400, "expected a frame range");
+            arguments.push_back(std::string("--") + key);
+            arguments.push_back(std::to_string(value->integer64()));
+        }
+        void* process = nullptr;
+        std::string spawn_error;
+        if (!spawn_logged(g_tools + platform::exe("make_take"), arguments, folder / ".take.log", true,
+                          process, spawn_error))
+            return error_response(500, spawn_error);
+        platform::wait(process, 120 * 1000);
+        const int take_status = platform::exit_code(process);
+        platform::close_handle(process);
+        if (take_status != 0) return error_response(422, tail_of(folder / ".take.log", 400));
+        return json_response(describe_project(root, folder));
+    }
+    // `POST /api/projects/<id>/workspace {view, settings}` is the viewport state:
+    // camera orbit and the overlay switches, saved with the project.
+    {
+        const std::string suffix = "/workspace";
+        if (method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+            path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            std::error_code code;
+            if (!fs::is_regular_file(folder / "project.json", code))
+                return error_response(404, "no such project");
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            bool found = false;
+            Value manifest;
+            if (!project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                    parse_error) ||
+                !found)
+                return error_response(500, "cannot read the project");
+            Value workspace = Value::object();
+            if (const Value* existing = manifest.find("workspace"))
+                if (existing->is_object()) workspace = *existing;
+            if (const Value* view = request.find("view")) {
+                if (!view->is_object()) return error_response(400, "view must be an object");
+                for (const char* key : {"yaw", "pitch", "distance"}) {
+                    const Value* value = view->find(key);
+                    if (value != nullptr && (!value->is_number() || !std::isfinite(value->number())))
+                        return error_response(400, "invalid view");
+                }
+                if (const Value* pan = view->find("pan")) {
+                    if (!pan->is_array() || pan->items().size() != 3)
+                        return error_response(400, "invalid view");
+                    for (const Value& axis : pan->items())
+                        if (!axis.is_number() || !std::isfinite(axis.number()))
+                            return error_response(400, "invalid view");
+                }
+                workspace.set("view", *view);
+            }
+            if (const Value* settings = request.find("settings")) {
+                if (!settings->is_object())
+                    return error_response(400, "settings must be an object");
+                for (const auto& member : settings->members())
+                    if (!member.second.is_bool())
+                        return error_response(400, "settings must be booleans");
+                workspace.set("settings", *settings);
+            }
+            manifest.set("workspace", std::move(workspace));
+            if (!project::atomic_json((folder / "project.json").generic_string(), manifest,
+                                      parse_error))
+                return error_response(500, "cannot write the project");
+            return json_response(describe_project(root, folder));
+        }
+    }
+    // `POST /api/projects/<id>/trim {start,end}` is the timeline's working range:
+    // the stages run over it and every reload keeps it. It lives on the project
+    // itself rather than in a copy, because that is what the original window did.
+    {
+        const std::string suffix = "/trim";
+        if (method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+            path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            std::error_code code;
+            if (!fs::is_regular_file(folder / "project.json", code))
+                return error_response(404, "no such project");
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "expected a frame range");
+            Value state;
+            bool found = false;
+            if (!project::read_json((folder / "project.json").generic_string(), found, state,
+                                    parse_error) || !found)
+                return error_response(500, "cannot read the project");
+            const int64_t frames = state.find("frames") ? state.find("frames")->integer64() : 0;
+            int64_t begin = 0, end = frames;
+            for (const char* key : {"start", "end"}) {
+                const Value* value = request.find(key);
+                if (value == nullptr) continue;
+                if (!value->is_number()) return error_response(400, "expected a frame range");
+                (key[0] == 's' ? begin : end) = value->integer64();
+            }
+            // Reconstruction needs four frames at 30 fps, so the window has to
+            // be at least that long; the timeline enforces the same floor.
+            const double fps = state.find("fps") ? state.find("fps")->number() : 30.0;
+            const int64_t minimum =
+                std::max<int64_t>(1, static_cast<int64_t>(std::ceil(fps * 4.0 / 30.0)));
+            if (frames < 1 || begin < 0 || end <= begin || end > frames)
+                return error_response(400, "the range must fit the clip");
+            if (end - begin < minimum)
+                return error_response(400, "the range is too short to reconstruct");
+            Value window = Value::array();
+            window.push(Value(begin));
+            window.push(Value(end));
+            state.set("person_frames", std::move(window));
+            if (!project::atomic_json((folder / "project.json").generic_string(), state,
+                                      parse_error))
+                return error_response(500, "cannot write the project");
+            log_line("trim " + id + " = [" + std::to_string(begin) + "," +
+                     std::to_string(end) + ")");
+            return json_response(describe_project(root, folder));
+        }
+    }
+    // `GET /api/projects/<id>/people/<n>/thumbnail.png` is the person's preview.
+    {
+        const std::string suffix = "/thumbnail.png";
+        if (path.rfind("/api/projects/", 0) == 0 && path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string rest = path.substr(14, path.size() - 14 - suffix.size());
+            const size_t slash = rest.rfind("/people/");
+            if (slash == std::string::npos) return error_response(404, "no such person");
+            const std::string id = rest.substr(0, slash);
+            const std::string slot_text = rest.substr(slash + 8);
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            int slot = 0;
+            try {
+                slot = std::stoi(slot_text);
+            } catch (...) {
+                return error_response(404, "no such person");
+            }
+            bool found = false;
+            Value people;
+            std::string error;
+            std::string preview;
+            if (!project::read_json((folder / "people.json").generic_string(), found, people,
+                                    error) ||
+                !found) {
+                // A legacy project keeps the person's files in their own folder.
+                preview = legacy_person_folder(folder, slot);
+                if (preview.empty()) return error_response(404, "no such person");
+            } else if (const Value* list = people.find("people")) {
+                for (const Value& person : list->items()) {
+                    const Value* number = person.find("id");
+                    if (number == nullptr || number->integer() != slot) continue;
+                    if (const Value* guard = person.find("preview")) preview = guard->text();
+                }
+            }
+            std::string manifest;
+            if (preview.empty() || !project::safe_child(folder.generic_string(), preview, manifest))
+                return error_response(404, "no thumbnail");
+            const fs::path file = fs::path(manifest) / "thumbnail.png";
+            std::error_code code;
+            if (!fs::is_regular_file(file, code)) return error_response(404, "no thumbnail");
+            return file_response(file, "image/png", range);
+        }
+    }
+    // `GET /api/projects/<id>/tracking.json` feeds the clip overlay: one box per
+    // frame for the active person, `null` where it is not visible.
+    {
+        const std::string suffix = "/tracking.json";
+        if (path.rfind("/api/projects/", 0) == 0 && path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            const TrackingDocument document = read_tracking(folder);
+            if (!document.ok) return error_response(404, document.error);
+            return json_response(document.value);
+        }
+    }
+    // `GET /api/projects/<id>/cameras.json` is the viewport's camera overlay: the
+    // sampled cameras the motion was estimated against, in the scene's Y-up frame.
+    {
+        const std::string suffix = "/cameras.json";
+        if (path.rfind("/api/projects/", 0) == 0 && path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            artifacts::Archive archive;
+            std::string error;
+            if (!artifacts::load_any((folder / "flow_camera.npz").generic_string(), archive,
+                                     error))
+                return error_response(404, "no camera track");
+            // `camera_RT_yup` is the same scene the motion lives in; the raw
+            // OpenCV matrices are the fallback for projects written before it.
+            const artifacts::Array* track = archive.find("camera_RT_yup");
+            if (track == nullptr) track = archive.find("camera_RT");
+            const artifacts::Array* intrinsic = archive.find("K");
+            if (track == nullptr || track->shape.size() < 3 ||
+                track->dtype != artifacts::Dtype::F32 || track->count() < 16) {
+                error = "no camera track";
+                return error_response(404, error);
+            }
+            const size_t count = track->shape[0];
+            // A placed scene publishes one static view for every actor: the anchor
+            // camera standing at the shared camera height, which is the camera they
+            // were all placed against. A take keeps its own camera track.
+            double static_view[16] = {0};
+            std::error_code scene_code;
+            const bool placed = fs::is_regular_file(folder / "people.json", scene_code) &&
+                                scene_view(folder, static_view);
+            const size_t served = placed ? 1 : count;
+            Value list = Value::array();
+            for (size_t index = 0; index < served; ++index) {
+                Value matrix = Value::array();
+                for (size_t cell = 0; cell < 16; ++cell)
+                    matrix.push(Value(placed ? static_view[cell]
+                                             : static_cast<double>(
+                                                   track->f32()[index * 16 + cell])));
+                list.push(std::move(matrix));
+            }
+            Value document = Value::object();
+            document.set("frames", Value(static_cast<int64_t>(served)));
+            document.set("track", std::move(list));
+            if (intrinsic != nullptr && intrinsic->count() >= 9 &&
+                intrinsic->dtype == artifacts::Dtype::F32) {
+                Value k = Value::array();
+                for (size_t cell = 0; cell < 9; ++cell)
+                    k.push(Value(static_cast<double>(intrinsic->f32()[cell])));
+                document.set("intrinsic", std::move(k));
+                // A track samples several frames, so it carries one K per view.
+                const size_t views = intrinsic->count() / 9;
+                if (views > 1 && views >= count) {
+                    Value each = Value::array();
+                    for (size_t view = 0; view < count; ++view) {
+                        Value entry = Value::array();
+                        for (size_t cell = 0; cell < 9; ++cell)
+                            entry.push(Value(static_cast<double>(
+                                intrinsic->f32()[view * 9 + cell])));
+                        each.push(std::move(entry));
+                    }
+                    document.set("intrinsics", std::move(each));
+                }
+            }
+            if (const artifacts::Array* indices = archive.find("camera_sample_indices")) {
+                if (indices->dtype == artifacts::Dtype::I64) {
+                    Value samples = Value::array();
+                    for (size_t index = 0; index < indices->count(); ++index)
+                        samples.push(Value(indices->i64()[index]));
+                    document.set("samples", std::move(samples));
+                }
+            }
+            return json_response(std::move(document));
+        }
+    }
+    // `POST /api/projects/<id>/copy {name}` is Save Project As: a new folder with
+    // the same clip and results.
+    {
+        const std::string suffix = "/copy";
+        if (method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+            path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            std::error_code code;
+            if (!fs::is_directory(folder, code)) return error_response(404, "no such project");
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            const Value* wanted = request.find("name");
+            if (wanted == nullptr || !wanted->is_string())
+                return error_response(400, "name is required");
+            const std::string slug = wanted->text();
+            const fs::path target = project_folder(root, slug);
+            if (target.empty()) return error_response(403, "invalid name");
+            if (fs::exists(target, code)) return error_response(409, "that folder exists");
+            fs::create_directories(target, code);
+            fs::copy(folder, target, fs::copy_options::recursive |
+                                        fs::copy_options::overwrite_existing, code);
+            if (code) return error_response(500, "cannot copy the project");
+            // The copy forgets which stages produced it, so nothing looks current.
+            bool found = false;
+            Value manifest;
+            std::string error;
+            if (project::read_json((target / "project.json").generic_string(), found, manifest,
+                                   error) &&
+                found && manifest.is_object()) {
+                manifest.set("stages", Value::object());
+                manifest.set("name", Value(slug));
+                project::atomic_json((target / "project.json").generic_string(), manifest, error);
+            }
+            return json_response(describe_project(root, target), 201);
+        }
+    }
+    // `POST /api/projects/<id>/open` shows the folder in Explorer.
+    {
+        const std::string suffix = "/open";
+        if (method == "POST" && path.rfind("/api/projects/", 0) == 0 &&
+            path.size() > suffix.size() &&
+            path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+            const fs::path folder = project_folder(root, id);
+            std::error_code code;
+            if (folder.empty() || !fs::is_directory(folder, code))
+                return error_response(404, "no such project");
+            if (!platform::open_external(folder.generic_string()))
+                return error_response(500, "cannot open the project folder");
+            Value result = Value::object();
+            result.set("opened", Value(folder.generic_string()));
+            return json_response(std::move(result));
+        }
+    }
+    // `GET /api/projects/<ref>` is the detail view and the last project route, so
+    // the more specific ones above win; `<ref>` may be `<id>/takes/<window>`.
+    if (path.rfind("/api/projects/", 0) == 0) {
+        const std::string id = path.substr(14);
+        const fs::path folder = project_folder(root, id);
+        std::error_code code;
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (!fs::is_regular_file(folder / "project.json", code))
+            return error_response(404, "no such project");
+        return json_response(describe_project(root, folder));
+    }
+    if (path == "/api/projects") return json_response(list_projects(root));
+    if (path == "/api/assets") return json_response(describe_assets(root));
+    // The degraded model manager: where the files belong, what is there, and a
+    // button that opens the folder. `POST {"open": false}` only prepares it.
+    // `GET/POST /api/settings` is the local execution preference: it belongs to
+    // this installation, not to a project, so it lives beside the model store.
+    if (path == "/api/settings") {
+        if (method == "POST") {
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            const Value* value = request.find("resource_safety");
+            if (value == nullptr || !value->is_bool())
+                return error_response(400, "resource_safety must be true or false");
+            std::string error;
+            if (!save_resource_safety(root, value->boolean(), error))
+                return error_response(500, error.empty() ? "cannot save the settings" : error);
+            log_line(std::string("resource safety: ") + (value->boolean() ? "on" : "off"));
+        }
+        const bool safety = resource_safety_enabled(root);
+        Value document = Value::object();
+        document.set("resource_safety", Value(safety));
+        // Cameras the page can offer: the stage samples the clip to fit this.
+        document.set("camera_views",
+                     Value(static_cast<int64_t>(camera_view_budget(usable_vram(safety)))));
+        // The CPU budget each service pool gets, so Check System can show it.
+        Value threads = Value::object();
+        threads.set("logical", Value(static_cast<int64_t>(compute_policy::logical_cpus())));
+        for (const char* stage : {"detect", "flowhmr", "refine", "correct"}) {
+            threads.set(stage,
+                        Value(static_cast<int64_t>(compute_policy::worker_threads(stage))));
+        }
+        document.set("threads", std::move(threads));
+        return json_response(std::move(document));
+    }
+    // `POST /api/shutdown` is File > Exit: the page asks the local server to stop,
+    // which is what ends the launcher's console session.
+    if (path == "/api/shutdown" && method == "POST") {
+        log_line("shutdown requested from the page");
+        g_shutdown.store(true);
+        // Wake the blocking accept: its own loop breaks on the flag.
+        const int port = g_listen_port.load();
+        SOCKET wake = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (wake != INVALID_SOCKET) {
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(static_cast<unsigned short>(port));
+            address.sin_addr.s_addr = g_listen_address.load();
+            ::connect(wake, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+            ::closesocket(wake);
+        }
+        Value body = Value::object();
+        body.set("status", Value("stopping"));
+        return json_response(std::move(body));
+    }
+    if (path == "/api/models") {
+        const fs::path models = root / "models";
+        std::error_code code;
+        if (method == "POST") {
+            bool open = true;
+            std::string action;
+            if (!body.empty()) {
+                Value request;
+                std::string parse_error;
+                if (!Value::parse(body, request, parse_error) || !request.is_object())
+                    return error_response(400, "invalid json");
+                if (const Value* wanted = request.find("open")) open = wanted->boolean(true);
+                if (const Value* kind = request.find("action")) {
+                    if (!kind->is_string()) return error_response(400, "action must be text");
+                    action = kind->text();
+                }
+                if (action == "import") {
+                    // The reference imported a file the operator picked on this
+                    // machine; the path has to stay a local one.
+                    const Value* role = request.find("role");
+                    const Value* from = request.find("path");
+                    if (role == nullptr || !role->is_string() || from == nullptr ||
+                        !from->is_string())
+                        return error_response(400, "role and path are required");
+                    const std::vector<ModelAsset> catalog = model_assets(root);
+                    const ModelAsset* asset = nullptr;
+                    for (const ModelAsset& candidate : catalog)
+                        if (std::string(candidate.role) == role->text()) asset = &candidate;
+                    if (asset == nullptr) return error_response(400, "unknown asset");
+                    const fs::path source(from->text());
+                    std::error_code probe;
+                    if (!fs::is_regular_file(source, probe))
+                        return error_response(400, "that file does not exist");
+                    fs::create_directories(asset->path.parent_path(), probe);
+                    fs::copy_file(source, asset->path, fs::copy_options::overwrite_existing,
+                                  probe);
+                    if (probe)
+                        return error_response(500, "cannot copy the file: " + probe.message());
+                    log_line("model imported: " + std::string(asset->role) + " from " +
+                             source.generic_string());
+                    open = false;
+                } else if (action == "download") {
+                    const Value* role = request.find("role");
+                    const Value* url = request.find("url");
+                    const Value* digest = request.find("sha256");
+                    if (role == nullptr || !role->is_string() || url == nullptr ||
+                        !url->is_string() || digest == nullptr || !digest->is_string())
+                        return error_response(400, "role, url and sha256 are required");
+                    const std::string text = digest->text();
+                    bool hex = text.size() == 64;
+                    for (const unsigned char character : text)
+                        if (!std::isxdigit(character)) hex = false;
+                    if (!hex) return error_response(400, "sha256 must be 64 hex characters");
+                    const std::string link = url->text();
+                    if (link.rfind("https://", 0) != 0 && link.rfind("http://", 0) != 0)
+                        return error_response(400, "url must be http or https");
+                    {
+                        std::lock_guard<std::mutex> lock(g_model_download.mutex);
+                        if (g_model_download.status == "running")
+                            return error_response(409, "a download is already running");
+                    }
+                    const std::vector<ModelAsset> catalog = model_assets(root);
+                    const ModelAsset* asset = nullptr;
+                    for (const ModelAsset& candidate : catalog)
+                        if (std::string(candidate.role) == role->text()) asset = &candidate;
+                    if (asset == nullptr) return error_response(400, "unknown asset");
+                    start_model_download(asset->path, asset->role, link, text);
+                    open = false;
+                } else if (action == "verify") {
+                    open = false;
+                } else if (!action.empty()) {
+                    return error_response(400, "unknown action");
+                }
+            }
+            if (action == "verify" || action == "import") {
+                // A digest per file, remembered in its receipt so a replaced or
+                // truncated model shows up as unverified instead of trusted.
+                for (const ModelAsset& asset : model_assets(root)) {
+                    project::Stat stamp;
+                    if (!project::file_stat(asset.path.generic_string(), stamp)) continue;
+                    std::string digest_error;
+                    const std::string digest =
+                        project::sha256(asset.path.generic_string(), digest_error);
+                    if (digest.empty())
+                        return error_response(500, "cannot read " +
+                                                       std::string(asset.role));
+                    std::string write_error;
+                    if (!write_receipt(asset.path, digest, stamp, write_error))
+                        return error_response(500, write_error);
+                }
+                log_line("models verified");
+            }
+            fs::create_directories(models, code);
+            if (code) return error_response(500, "cannot create the models folder");
+            if (open) {
+                if (!platform::open_external(models.generic_string()))
+                    return error_response(500, "cannot open the models folder");
+            }
+        }
+        Value document = Value::object();
+        document.set("folder", models.generic_string());
+        document.set("assets", describe_assets(root));
+        document.set("download", model_download_document());
+        return json_response(std::move(document));
+    }
+    if (path.rfind("/api/", 0) == 0) return error_response(404, "unknown endpoint");
+    return serve_static(root, path);
+}
+
+std::string percent_encode(const std::string& text) {
+    std::string out;
+    char buffer[4];
+    for (const unsigned char character : text) {
+        if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') || character == '/' || character == '-' ||
+            character == '_' || character == '.' || character == '~' || character == ':') {
+            out.push_back(static_cast<char>(character));
+        } else {
+            std::snprintf(buffer, sizeof(buffer), "%%%02X", character);
+            out += buffer;
+        }
+    }
+    return out;
+}
+
+// One uploaded clip becomes one project: `projects/<slug>/input.mp4` plus the
+// manifest the stages read.
+bool project_slug(const std::string& raw, std::string& out) {
+    if (raw.empty() || raw.size() > 64) return false;
+    for (const char character : raw) {
+        const bool allowed = (character >= 'a' && character <= 'z') ||
+                             (character >= '0' && character <= '9') || character == '_' ||
+                             character == '-';
+        if (!allowed) return false;
+    }
+    out = raw;
+    return true;
+}
+
+// Why a clip could not be imported: the English text every client can show, and
+// the i18n key plus placeholders the page prefers over it.
+struct ImportFailure {
+    std::string message;
+    std::string code;
+    Value params = Value::object();
+};
+
+// A clip whose pixel format the Windows decoder cannot take is converted once,
+// here, so every stage and the page's own preview stream the same file. The
+// upload itself is kept beside it, because 10-bit to 8-bit is lossy and the
+// original is the only copy of what the user handed over.
+bool convert_clip(const fs::path& clip, const std::string& profile, ImportFailure& failure) {
+    failure.code = "import.unsupportedClip";
+    failure.params.set("profile", Value(profile));
+    std::string ffmpeg;
+    if (!transcode::locate(ffmpeg)) {
+        failure.message +=
+            "; re-encode it to 8-bit 4:2:0 H.264 and upload that, or install ffmpeg "
+            "(or set MOCAP_FFMPEG) so the import can convert it";
+        return false;
+    }
+    failure.code = "import.convertFailed";
+    std::error_code code;
+    const fs::path source = clip.parent_path() / "input-source.mp4";
+    fs::rename(clip, source, code);
+    if (code) {
+        failure.message += "; cannot move the upload aside: " + code.message();
+        failure.params.set("reason", Value("cannot move the upload aside: " + code.message()));
+        return false;
+    }
+    std::string reason;
+    if (!transcode::to_8bit_h264(ffmpeg, source.generic_string(), clip.generic_string(), reason)) {
+        fs::remove(clip, code);
+        fs::rename(source, clip, code);
+        failure.message += "; " + reason;
+        failure.params.set("reason", Value(reason));
+        return false;
+    }
+    log_line("clip converted to 8-bit H.264 with " + ffmpeg + "; the upload is kept as " +
+             source.filename().generic_string());
+    return true;
+}
+
+Value create_project(const fs::path& root, const std::string& slug, const fs::path& clip,
+                     const std::string& original, ImportFailure& failure) {
+    (void)root;
+    video::Reader reader;
+    if (!reader.open(clip.generic_string(), failure.message)) {
+        if (!reader.needs_reencode() ||
+            !convert_clip(clip, reader.unplayable_profile(), failure))
+            return Value();
+        if (!reader.open(clip.generic_string(), failure.message)) return Value();
+    }
+    Value state = Value::object();
+    state.set("version", Value(int64_t{1}));
+    state.set("name", Value(original.empty() ? slug : original));
+    state.set("frames", Value(reader.frames()));
+    state.set("fps", Value(reader.fps()));
+    state.set("width", Value(reader.width()));
+    state.set("height", Value(reader.height()));
+    Value pipeline = Value::object();
+    pipeline.set("model", Value("flowhmr"));
+    state.set("pipeline", std::move(pipeline));
+    state.set("correction", Value::object());
+    if (!project::atomic_json((clip.parent_path() / "project.json").generic_string(), state,
+                              failure.message))
+        return Value();
+    return state;
+}
+
+// Streams the request body into `projects/<slug>/input.mp4` and answers with the
+// new project. `head` is whatever of the body already arrived with the headers.
+Response upload_clip(const fs::path& root, const std::string& target, SOCKET client,
+                     const std::string& head, size_t content_length) {
+    // A client that sent a body and is refused must still be able to read the
+    // answer: closing with unread bytes on the socket turns the response into a
+    // connection reset, so every early exit drains what is left first.
+    const auto refuse = [&](int status, const char* message) {
+        size_t left = content_length > head.size() ? content_length - head.size() : 0;
+        char discard[64 * 1024];
+        while (left > 0) {
+            const int received = ::recv(client, discard,
+                                        static_cast<int>((std::min)(left, sizeof(discard))), 0);
+            if (received <= 0) break;
+            left -= static_cast<size_t>(received);
+        }
+        return error_response(status, message);
+    };
+    if (content_length == 0) return refuse(400, "empty upload");
+    if (content_length > kMaxUploadBytes) return refuse(413, "clip is too large");
+    const size_t query = target.find("?name=");
+    std::string slug;
+    if (query == std::string::npos ||
+        !project_slug(target.substr(query + 6, target.find('&', query) - query - 6), slug))
+        return refuse(400, "name must be lowercase letters, digits, - or _");
+    const size_t source_at = target.find("&source=");
+    std::string original;
+    if (source_at != std::string::npos) {
+        original = target.substr(source_at + 8);
+        if (const size_t ampersand = original.find('&'); ampersand != std::string::npos)
+            original.resize(ampersand);
+        // The browser percent-encodes the file name in the URL; the project keeps
+        // the readable name.
+        original = url_decode(original);
+    }
+    const fs::path folder = root / "projects" / slug;
+    std::error_code code;
+    if (fs::exists(folder, code)) return refuse(409, "that project already exists");
+    fs::create_directories(folder, code);
+    if (code) return refuse(500, "cannot create the project directory");
+    const fs::path temporary = folder / "input.mp4.partial";
+    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+    if (!stream) return refuse(500, "cannot write the clip");
+    size_t written = 0;
+    if (!head.empty()) {
+        const size_t take = (std::min)(head.size(), content_length);
+        stream.write(head.data(), static_cast<std::streamsize>(take));
+        written = take;
+    }
+    char buffer[256 * 1024];
+    while (written < content_length && stream) {
+        const int received = ::recv(client, buffer, sizeof(buffer), 0);
+        if (received <= 0) break;
+        const size_t take =
+            (std::min)(static_cast<size_t>(received), content_length - written);
+        stream.write(buffer, static_cast<std::streamsize>(take));
+        written += take;
+    }
+    stream.close();
+    if (written != content_length) {
+        fs::remove(temporary, code);
+        return error_response(400, "the upload was interrupted");
+    }
+    fs::rename(temporary, folder / "input.mp4", code);
+    if (code) {
+        fs::remove(temporary, code);
+        return error_response(500, "cannot store the clip");
+    }
+    ImportFailure failure;
+    if (create_project(root, slug, folder / "input.mp4", original, failure).is_null()) {
+        // Nothing was written for this project, so the folder that was made for
+        // it would only show up as an entry that cannot play or be reconstructed.
+        fs::remove_all(folder, code);
+        const std::string message =
+            failure.message.empty() ? "the clip could not be read" : failure.message;
+        if (failure.code.empty()) return error_response(422, message);
+        return error_response(422, message, failure.code, failure.params);
+    }
+    return json_response(describe_project(root, folder), 201);
+}
+
+void handle_client(SOCKET client, const fs::path& root) {
+    std::string request;
+    char buffer[8192];
+    while (request.size() < kMaxRequestBytes) {
+        const int received = ::recv(client, buffer, sizeof(buffer), 0);
+        if (received <= 0) break;
+        request.append(buffer, static_cast<size_t>(received));
+        if (request.find("\r\n\r\n") != std::string::npos) break;
+    }
+    std::string method = "GET";
+    std::string target = "/";
+    {
+        std::istringstream line(request);
+        std::string version;
+        line >> method >> target >> version;
+    }
+    std::string body;
+    Response response;
+    {
+        const size_t split = request.find("\r\n\r\n");
+        const size_t content_length = [&request, split]() -> size_t {
+            std::string lower = request.substr(0, split == std::string::npos ? request.size() : split);
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+            const size_t at = lower.find("content-length:");
+            if (at == std::string::npos) return 0;
+            return static_cast<size_t>(std::atoll(lower.c_str() + at + 15));
+        }();
+        if (method == "POST" && (target == "/api/projects" ||
+                                 target.rfind("/api/projects?", 0) == 0)) {
+            // A clip is streamed straight to disk, never buffered in memory.
+            const std::string head =
+                split == std::string::npos ? std::string() : request.substr(split + 4);
+            response = upload_clip(root, target, client, head, content_length);
+        } else {
+            if (split != std::string::npos) {
+                body = request.substr(split + 4);
+                while (body.size() < content_length && request.size() < kMaxRequestBytes) {
+                    const int received = ::recv(client, buffer, sizeof(buffer), 0);
+                    if (received <= 0) break;
+                    body.append(buffer, static_cast<size_t>(received));
+                }
+                if (body.size() > content_length) body.resize(content_length);
+            }
+            // Media playback seeks, so the clip route has to honour byte ranges.
+            const std::string range = [&request, split]() -> std::string {
+                const std::string head =
+                    request.substr(0, split == std::string::npos ? request.size() : split);
+                std::string lower = head;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char character) {
+                                   return static_cast<char>(std::tolower(character));
+                               });
+                const size_t at = lower.find("\r\nrange:");
+                if (at == std::string::npos) return {};
+                const size_t start = at + 8;
+                const size_t stop = lower.find("\r\n", start);
+                const std::string value =
+                    head.substr(start, (stop == std::string::npos ? head.size() : stop) - start);
+                const size_t first = value.find_first_not_of(" \t");
+                if (first == std::string::npos) return {};
+                const size_t last = value.find_last_not_of(" \t");
+                return value.substr(first, last - first + 1);
+            }();
+            response = route(root, method, target, body, range);
+        }
+    }
+    std::ostringstream head;
+    head << "HTTP/1.1 " << response.status << " " << status_text(response.status) << "\r\n"
+         << "Content-Type: " << response.content_type << "\r\n"
+         << "Content-Length: " << response.body.size() << "\r\n"
+         << "Connection: close\r\n";
+    for (const auto& header : response.headers)
+        head << header.first << ": " << header.second << "\r\n";
+    head << "\r\n";
+    const std::string head_text = head.str();
+    if (method != "HEAD") {
+        if (write_all(client, head_text.data(), head_text.size()))
+            write_all(client, response.body.data(), response.body.size());
+    } else {
+        write_all(client, head_text.data(), head_text.size());
+    }
+    ::shutdown(client, SD_SEND);
+    ::closesocket(client);
+}
+
+Options parse_options(int argc, char** argv) {
+    Options options;
+    for (int index = 1; index < argc; ++index) {
+        const std::string argument = argv[index];
+        if (argument == "--port" && index + 1 < argc) {
+            options.port = std::stoi(argv[++index]);
+            options.port_given = true;
+        }
+        else if (argument == "--root" && index + 1 < argc)
+            options.root = argv[++index];
+        else if (argument == "--open") {
+            options.open_browser = true;
+            options.open_given = true;
+        }
+        else if (argument == "--correction-args" && index + 1 < argc)
+            ++index;  // developer switch, handled in main
+        else if (argument == "--export-args" && index + 1 < argc)
+            ++index;  // developer switch, handled in main
+        else if (argument == "--flowhmr-args" && index + 1 < argc)
+            ++index;  // developer switch, handled in main
+        else if (argument == "--tools" && index + 1 < argc)
+            options.tools = argv[++index];
+        else if (argument == "--help") {
+            std::printf("usage: mocap_server [--port %d] [--open] [--root <app root>]\n",
+                        kDefaultPort);
+            std::exit(0);
+        } else {
+            std::fprintf(stderr, "unknown option %s\n", argument.c_str());
+            std::exit(2);
+        }
+    }
+    return options;
+}
+
+}  // namespace
+
+// A closed console or a hard kill otherwise leaves the inference services
+// running; they hold several GB of VRAM, and the next start then fails to load
+// its models. Joining a kill-on-close job makes every descendant die with this
+// process, however it goes away. The handle is deliberately never closed:
+// closing it is itself the signal that kills the job.
+void inherit_lifetime() {
+#ifdef _WIN32
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) return;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                                 sizeof(limits)) ||
+        !AssignProcessToJobObject(job, GetCurrentProcess())) {
+        CloseHandle(job);
+        return;
+    }
+    static HANDLE held = job;
+    (void)held;
+#endif
+    // On Linux every child leads its own process group and dies with its parent
+    // (PR_SET_PDEATHSIG), so there is nothing to join here.
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+    // Before anything can write to a socket: a client that hangs up mid-response
+    // must fail that one request, not end the process.
+    platform::ignore_broken_pipe();
+    inherit_lifetime();
+    const Options options = parse_options(argc, argv);
+    const fs::path root = discover_root(options.root);
+    // The installation's own settings come from one file; keys the outside world
+    // already set keep their value, so a service manager can override any of them.
+    std::string env_error;
+    const std::string env_path = dotenv::load(root.generic_string(), env_error);
+    g_tools = options.tools.empty() ? services::engine_dir(root.generic_string()) + "/"
+                                    : options.tools;
+    // Developer switch: print what the correction stage would be given.
+    for (int index = 1; index + 1 < argc; ++index)
+        if (std::strcmp(argv[index], "--correction-args") == 0) {
+            const fs::path project(argv[index + 1]);
+            std::string error;
+            const std::vector<std::string> arguments = correction_arguments(
+                root, project, (project / "flow_prediction.npz").generic_string(),
+                (project / "corrected_initial.npz").generic_string(), error);
+            if (arguments.empty()) {
+                std::printf("error=%s\n", error.c_str());
+                return 1;
+            }
+            for (size_t position = 0; position < arguments.size(); ++position)
+                std::printf("%s%s", position ? " " : "", arguments[position].c_str());
+            std::printf("\n");
+            return 0;
+        }
+    for (int index = 1; index + 1 < argc; ++index)
+        if (std::strcmp(argv[index], "--export-args") == 0) {
+            const fs::path project(argv[index + 1]);
+            std::string error;
+            const std::vector<std::string> arguments = export_arguments(
+                root, project, (project / "corrected_initial.npz").generic_string(),
+                (project / "motion.bvh").generic_string(), error);
+            if (arguments.empty()) {
+                std::printf("error=%s\n", error.c_str());
+                return 1;
+            }
+            for (size_t position = 0; position < arguments.size(); ++position)
+                std::printf("%s%s", position ? " " : "", arguments[position].c_str());
+            std::printf("\n");
+            return 0;
+        }
+    for (int index = 1; index + 1 < argc; ++index)
+        if (std::strcmp(argv[index], "--flowhmr-args") == 0) {
+            const fs::path project(argv[index + 1]);
+            std::printf("--project %s --root %s --gpu --person %d\n",
+                        project.generic_string().c_str(), root.generic_string().c_str(),
+                        active_person(project));
+            return 0;
+        }
+
+#ifdef _WIN32
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+        std::fprintf(stderr, "error: cannot start Winsock\n");
+        return 1;
+    }
+#endif
+    // Everything the process does goes to the console and to this run's own file.
+    const std::string log_path = log_open(root);
+    log_line(std::string("RGB MoCap ") + kVersion);
+    log_line("root=" + root.generic_string());
+    log_line("tools=" + g_tools);
+    log_line(log_path.empty() ? "log: the log folder is not writable"
+                              : "log=" + log_path);
+    if (!env_error.empty())
+        log_line("env: " + env_error);
+    else if (!env_path.empty())
+        log_line("env=" + env_path);
+    // The API has no authentication, so where it listens is a deployment decision and
+    // anything outside loopback has to be allowed explicitly.
+    std::string listen_address = dotenv::text("MOCAP_LISTEN", "127.0.0.1");
+    if (listen_address == "localhost") listen_address = "127.0.0.1";
+    if (listen_address == "*") listen_address = "0.0.0.0";
+    in_addr bound{};
+    if (::inet_pton(AF_INET, listen_address.c_str(), &bound) != 1) {
+        const std::string message = "MOCAP_LISTEN must be an IPv4 address, got \"" +
+                                    listen_address + "\"";
+        std::fprintf(stderr, "error: %s\n", message.c_str());
+        log_line("error: " + message);
+        return 1;
+    }
+    // The address is the operator's decision and it is enough on its own; the API
+    // has no authentication, so leaving loopback is worth saying out loud once.
+    const bool loopback = dotenv::is_loopback(listen_address);
+    if (!loopback)
+        log_line("warning: listening on " + listen_address +
+                 " without authentication; keep it on a network you trust, or put a "
+                 "proxy in front of it");
+    const int port = options.port_given
+                         ? options.port
+                         : static_cast<int>(dotenv::number("MOCAP_PORT", options.port));
+    const bool open_browser =
+        options.open_given ? options.open_browser : dotenv::flag("MOCAP_OPEN_BROWSER", false);
+    const SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) {
+        std::fprintf(stderr, "error: cannot create socket\n");
+        return 1;
+    }
+#ifdef _WIN32
+    BOOL exclusive = TRUE;
+    ::setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+#else
+    // On Linux SO_REUSEADDR only lets a restart take a socket still in TIME_WAIT;
+    // it does not let two live listeners share the port.
+    int reuse = 1;
+    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    address.sin_addr = bound;
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        std::fprintf(stderr, "error: cannot listen on %s:%d\n", listen_address.c_str(), port);
+        ::closesocket(listener);
+        return 1;
+    }
+    if (::listen(listener, 16) != 0) {
+        std::fprintf(stderr, "error: cannot listen\n");
+        ::closesocket(listener);
+        return 1;
+    }
+    // Port 0 asks the OS for a free one, which is what running two windows at once
+    // needs; the socket is the only place the chosen number exists.
+    int bound_port = port;
+    {
+        sockaddr_in actual{};
+        socket_length length = sizeof(actual);
+        if (::getsockname(listener, reinterpret_cast<sockaddr*>(&actual), &length) == 0)
+            bound_port = ntohs(actual.sin_port);
+    }
+    // A wildcard bind has no address of its own, so print the one a browser can use.
+    const std::string shown = listen_address == "0.0.0.0" ? "127.0.0.1" : listen_address;
+    const std::string url = "http://" + shown + ":" + std::to_string(bound_port) + "/";
+    g_listen_port.store(bound_port);
+    g_listen_address.store(bound.s_addr);
+    std::printf("MOCAP_SERVER_URL=%s\n", url.c_str());
+    std::fflush(stdout);
+    log_line("listen=" + listen_address + ":" + std::to_string(bound_port) +
+             (loopback ? " (loopback)" : " (network)"));
+    if (listen_address == "0.0.0.0") {
+        std::string reachable;
+        for (const std::string& address : local_addresses())
+            reachable += (reachable.empty() ? "" : ", ") + address + ":" +
+                         std::to_string(bound_port);
+        if (!reachable.empty()) log_line("reachable at " + reachable);
+    }
+    log_line("MOCAP_SERVER_URL=" + url);
+    log_line("ready; close this window or press Ctrl+C to stop");
+    if (open_browser) platform::open_external(url);
+    // The job queue has one consumer for the whole session.
+    std::thread(job_worker).detach();
+
+    while (true) {
+        sockaddr_in client_address{};
+        socket_length length = sizeof(client_address);
+        const SOCKET client = ::accept(listener, reinterpret_cast<sockaddr*>(&client_address),
+                                       &length);
+        if (g_shutdown.load()) {
+            if (client != INVALID_SOCKET) ::closesocket(client);
+            break;
+        }
+        if (client == INVALID_SOCKET) continue;
+        // One bad request answers with an error or nothing at all; it never takes
+        // the server down with it.
+        std::thread([client, root]() {
+            try {
+                handle_client(client, root);
+            } catch (const std::exception& failure) {
+                log_line(std::string("request failed: ") + failure.what());
+            } catch (...) {
+                log_line("request failed");
+            }
+        }).detach();
+    }
+    log_line("stopped");
+    // The answer to the request that asked for this is still on its way out.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    ::closesocket(listener);
+    return 0;
+}

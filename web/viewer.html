@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RGB MoCap · 动作预览</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="viewer">
+  <header class="viewer-head">
+    <div class="brand">动作预览 <span class="tag">motion.bvh</span></div>
+    <div class="row">
+      <span id="viewer-status" class="status">读取中…</span>
+      <a class="button" href="index.html">返回工程</a>
+    </div>
+  </header>
+
+  <main class="viewer-body">
+    <video id="clip" muted playsinline preload="metadata" hidden></video>
+    <canvas id="stage"></canvas>
+  </main>
+
+  <footer class="transport">
+    <button id="play" class="button">播放</button>
+    <button id="surface" class="button" disabled>表面</button>
+    <div class="frame-column">
+      <div id="contacts" class="contact-strip" hidden></div>
+      <input id="frame" type="range" min="0" max="0" value="0">
+    </div>
+    <span id="frame-label" class="frame-label">0 / 0</span>
+  </footer>
+
+  <script src="bvh.js"></script>
+  <script src="renderer.js"></script>
+  <script src="motion.js"></script>
+  <script src="viewer.js"></script>
+</body>
+</html>
