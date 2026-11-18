@@ -122,6 +122,16 @@ def main() -> int:
 
         status, body = call("GET", "/api/projects/demo")
         described = json.loads(body)
+        # What each stage put on the card, in the job document and in the page's log:
+        # these are the numbers the residency plan is built from.
+        peaks = (detail.get("vram") or {}).get("stages") or {}
+        flow_peak = (peaks.get("flowhmr") or {}).get("peak_mb") or 0
+        logged = "vram: flowhmr peak" in (detail.get("log") or "")
+        vram_ok = flow_peak > 0 and logged
+        ok.append(vram_ok)
+        print("  vram peaks: "
+              + ", ".join(f"{name}={entry.get('peak_mb')}" for name, entry in peaks.items())
+              + f" logged={logged} -> {'OK' if vram_ok else 'FAIL'}")
         stages = described.get("stages", {})
         missing = [name for name in STAGES if (stages.get(name) or {}).get("status") != "complete"]
         ok.append(not missing)

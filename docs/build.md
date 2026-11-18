@@ -191,6 +191,12 @@ The build also accepts `-DMOCAP_INSTALL_DEV_TOOLS=OFF` to leave the probes out o
    that tree and the bundled interpreter. They are validation only — nothing in
    `dist/` runs Python.
 
+   `check.cmd` points `TEMP`, `TMP` and `TMPDIR` at `<tree>\.tmp` before running
+   them: the checks copy clips, build projects and let the server write its child
+   logs, which does not belong on the system drive. The folder is scratch and can
+   be deleted; some of its contents are junctions to `models\` and `data\`, so
+   remove it with Explorer or `rd` rather than a tool that follows links.
+
 ## Rebuilding one target
 
 `--target` passes straight through to CMake, and only that target relinks:

@@ -111,7 +111,10 @@ public:
     static constexpr int kTokenDim = 3072;
     static constexpr int kResultDim = kTokenDim + 3 + 6 + 8;
 
-    bool start(const std::string& root, bool gpu, std::string& error);
+    // `layout` is "fused", "split" or empty for the service's own choice: a stage
+    // picks the smaller graph set when the card cannot hold both services at once.
+    bool start(const std::string& root, bool gpu, std::string& error,
+               const std::string& layout = {});
     void stop() { child_.stop(); }
     // `hands` false skips the hand refinement for this frame; the caller interpolates
     // the hand feature block from the frames that ran.

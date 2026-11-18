@@ -17,6 +17,7 @@
 #include <io.h>
 #include <process.h>
 #else
+#include <cerrno>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -82,9 +83,14 @@ std::wstring command_line(const std::string& executable,
                           const std::vector<std::string>& arguments) {
     const auto quoted = [](const std::string& text) {
         std::wstring out = L"\"";
+        // Windows tools take either separator for a path, so paths are handed over
+        // in the form the rest of the tree uses. A URL is not a path: rewriting its
+        // slashes makes `curl` reject it with "found a backslash where a forward
+        // slash was expected".
+        const bool url = text.find("://") != std::string::npos;
         int backslashes = 0;
         for (const wchar_t character : widen(text)) {
-            const wchar_t value = character == L'/' ? L'\\' : character;
+            const wchar_t value = (character == L'/' && !url) ? L'\\' : character;
             if (value == L'\\') {
                 ++backslashes;
                 out += value;
@@ -830,5 +836,81 @@ void close_handle(Handle child) {
     }
 #endif
 }
+
+#ifdef _WIN32
+bool SequentialFile::open(const std::string& path, unsigned long long offset,
+                          std::string& error) {
+    close();
+    // Share everything: the page may ask for the same export the encoder is
+    // finishing, and a reader that locks the file would turn that into an error.
+    HANDLE handle = CreateFileW(widen(path).c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = "cannot open " + path + " (code " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    LARGE_INTEGER at{};
+    at.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(handle, at, nullptr, FILE_BEGIN)) {
+        error = "cannot seek " + path + " (code " + std::to_string(GetLastError()) + ")";
+        CloseHandle(handle);
+        return false;
+    }
+    handle_ = handle;
+    open_ = true;
+    return true;
+}
+
+long long SequentialFile::read(void* data, size_t size) {
+    if (!open_) return -1;
+    DWORD got = 0;
+    if (!ReadFile(static_cast<HANDLE>(handle_), data, static_cast<DWORD>(size), &got, nullptr))
+        return -1;
+    return static_cast<long long>(got);
+}
+
+void SequentialFile::close() {
+    if (handle_ != nullptr) CloseHandle(static_cast<HANDLE>(handle_));
+    handle_ = nullptr;
+    open_ = false;
+}
+#else
+bool SequentialFile::open(const std::string& path, unsigned long long offset,
+                          std::string& error) {
+    close();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        error = "cannot open " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    // A hint, not a requirement: an old kernel or a filesystem without the call
+    // returns an error and the read still works.
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    if (offset != 0 && ::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+        error = "cannot seek " + path + ": " + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+    fd_ = fd;
+    open_ = true;
+    return true;
+}
+
+long long SequentialFile::read(void* data, size_t size) {
+    if (!open_) return -1;
+    for (;;) {
+        const ssize_t got = ::read(fd_, data, size);
+        if (got < 0 && errno == EINTR) continue;
+        return static_cast<long long>(got);
+    }
+}
+
+void SequentialFile::close() {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+    open_ = false;
+}
+#endif
 
 }  // namespace platform

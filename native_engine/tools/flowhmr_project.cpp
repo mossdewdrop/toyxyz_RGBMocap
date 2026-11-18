@@ -22,13 +22,13 @@
 #include "../src/progress.h"
 #include "../src/artifacts.h"
 #include "../src/gpu.h"
-#include "../src/gpu_limit.h"
 #include "../src/placement.h"
 #include "../src/project.h"
 #include "../src/services.h"
 #include "../src/flow_decode.h"
 #include "../src/json.h"
 #include "../src/services.h"
+#include "../src/vram.h"
 #include "../src/vggt.h"
 #include "../src/frame_queue.h"
 #include "../src/video.h"
@@ -67,22 +67,14 @@ std::string person_folder(const fs::path& project, int slot) {
 
 namespace {
 
-// The VRAM this run may use: the arena cap when one is set, else the whole card.
-unsigned long long usable_vram() {
-    if (gpu_limit::from_environment() != std::numeric_limits<size_t>::max())
-        return gpu_limit::from_environment();
+// What the card looks like once a service has been stopped. The point of the
+// sequential plan is that the next service starts from a free card, and this is
+// what shows it did.
+void report_free(const char* service) {
     const gpu::Info info = gpu::query();
-    if (!info.available || info.devices.empty()) return 0;
-    return info.devices[0].total_bytes;
-}
-
-// Sampled views this budget can hold at once: the model has a fixed footprint and
-// every view adds an activation set. Past this the driver pages to system RAM and
-// the run crawls, or the arena refuses the allocation outright.
-int view_budget(unsigned long long bytes) {
-    if (bytes == 0) return 127;
-    const double gib = static_cast<double>(bytes) / (1024.0 * 1024 * 1024);
-    return std::max(8, std::min(127, static_cast<int>((gib - 5.6) / 0.15)));
+    if (!info.available || info.devices.empty()) return;
+    std::printf("vram: %s released, %llu MiB free\n", service,
+                static_cast<unsigned long long>(info.devices[0].free_bytes / (1024ull * 1024)));
 }
 
 }  // namespace
@@ -91,7 +83,8 @@ int main(int argc, char** argv) {
     const std::string project_text = option(argc, argv, "--project");
     if (project_text.empty()) {
         std::fprintf(stderr, "usage: flowhmr_project --project <dir> [--root <dir>] [--gpu] "
-                             "[--person 1] [--interval 1] [--resolution 512] [--steps 20]\n");
+                             "[--person 1] [--interval 1] [--resolution 512] [--steps 20] "
+                             "[--camera-only] [--plan-only] [--out-dir <dir>]\n");
         return 2;
     }
     const fs::path project(project_text);
@@ -161,6 +154,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Where the models go is decided from the card, not fixed in the code: on a
+    // machine that can hold SAM and VGGT together they overlap as they always did,
+    // otherwise they load one after the other, with the smaller SAM graph set if
+    // that is what makes them fit. A stage that cannot fit at all is refused here,
+    // before a single model is loaded, so the message quotes numbers.
+    const vram::Plan plan =
+        vram::flowhmr_plan((fs::path(services::graph_dir(root)) / "sam").generic_string());
+    std::puts(plan.text.c_str());
+    if (!plan.fits) return 1;
+    if (flag(argc, argv, "--plan-only")) return 0;
+    const vram::Budget limit = vram::budget();
+    if (limit.source == "MOCAP_VRAM_BUDGET")
+        platform::set_env("RGB_MOCAP_GPU_MEM_LIMIT", std::to_string(limit.bytes));
+
     const fs::path output =
         out_dir_text.empty() ? project : fs::path(out_dir_text);
     {
@@ -200,7 +207,7 @@ int main(int argc, char** argv) {
     // A scene solves its camera once and every actor is reconstructed against it;
     // `--camera-from` is that shared track, and the VGGT stage is skipped for it.
     const std::string camera_from = option(argc, argv, "--camera-from");
-    const int budget = view_budget(usable_vram());
+    const int budget = vram::view_budget(limit.bytes);
     const auto sample_count = [frames](int step) {
         const int size = std::max(1, step);
         int count = (frames + size - 1) / size;
@@ -284,12 +291,17 @@ int main(int argc, char** argv) {
             k[8] = 1.0f;
         }
     }
-    // Loading the SAM graphs takes about ten seconds of the run, so the service
-    // is started before the camera solve and loads while VGGT runs.
+    // Loading the SAM graphs takes about ten seconds of the run, so the service is
+    // started before the camera solve and loads while VGGT runs — but only when the
+    // card can hold both. Otherwise it starts below, after VGGT is gone.
     services::Sam sam;
-    if (!sam.start(root, gpu, error)) {
-        std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
+    bool sam_started = false;
+    if (plan.overlap_sam_with_camera) {
+        if (!sam.start(root, gpu, error, vram::layout_name(plan.sam_layout))) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+        sam_started = true;
     }
     std::vector<uint8_t> frame_buffer;
     int samples = 0;
@@ -350,6 +362,7 @@ int main(int argc, char** argv) {
             const bool solved = camera.pose_encoding(images.data(), samples, shape.height, shape.width,
                                                      pose_encoding, dimension, error);
             camera.stop();
+            report_free("vggt");
             if (!solved || dimension != 9) {
                 std::fprintf(stderr, "error: camera: %s\n", error.c_str());
                 return 1;
@@ -406,6 +419,13 @@ int main(int argc, char** argv) {
 
     // -- tokens ------------------------------------------------------------
     started = clock();
+    if (!sam_started) {
+        if (!sam.start(root, gpu, error, vram::layout_name(plan.sam_layout))) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+        sam_started = true;
+    }
     const float focal = std::hypot(static_cast<float>(width), static_cast<float>(height));
     const float intrinsic_values[9] = {focal, 0.0f, width / 2.0f, 0.0f, focal, height / 2.0f,
                                        0.0f, 0.0f, 1.0f};
@@ -487,6 +507,7 @@ int main(int argc, char** argv) {
             store(frames - 1, result);
         }
         sam.stop();
+        report_free("sam");
 
         // Fill the hand feature block (and the hand boxes HaMeR reads) between the
         // frames that were refined, exactly as the reference's interpolate_hands does.
@@ -607,6 +628,7 @@ int main(int argc, char** argv) {
         const bool ok = denoiser.sample(latent.data(), tokens.data(), relative.data(), frames,
                                         sampled, error);
         denoiser.stop();
+        report_free("denoise");
         if (!ok) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return 1;

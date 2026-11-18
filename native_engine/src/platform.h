@@ -93,4 +93,29 @@ int exit_code(Handle child);
 void terminate(Handle child, bool group);
 void close_handle(Handle child);
 
+// A file read front to back without loading it: the cache manager is told so
+// (FILE_FLAG_SEQUENTIAL_SCAN on Windows, posix_fadvise elsewhere), which is what
+// lets a response stream to a socket while staying inside the page cache instead
+// of a private buffer.
+class SequentialFile {
+public:
+    SequentialFile() = default;
+    ~SequentialFile() { close(); }
+    SequentialFile(const SequentialFile&) = delete;
+    SequentialFile& operator=(const SequentialFile&) = delete;
+
+    bool open(const std::string& path, unsigned long long offset, std::string& error);
+    // Bytes read, 0 at the end of the file, -1 when the read itself failed.
+    long long read(void* data, size_t size);
+    void close();
+
+private:
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+    bool open_ = false;
+};
+
 }  // namespace platform

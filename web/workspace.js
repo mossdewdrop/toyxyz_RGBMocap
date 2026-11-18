@@ -1090,6 +1090,14 @@
   }
 
   function downloadFile(id, file, name) {
+    // A headless browser never finishes a pending download, so a self-test
+    // records what it would have saved instead of starting one: the page stays
+    // loaded and the report survives.
+    if (state.selftest) {
+      state.lastDownload = `${file} as ${name || file}`;
+      shell.setStatus("message.exported", "ok", {name: name || file});
+      return;
+    }
     const link = document.createElement("a");
     link.href = `${api.projectPath(id)}/${file}`;
     link.download = name || file;
@@ -1713,7 +1721,7 @@
         const label = primary.textContent;
         primary.click();
         await new Promise((resolve) => setTimeout(resolve, 600));
-        report(`export ok button=${label}`);
+        report(`export ok button=${label} download=${state.lastDownload || "none"}`);
         return;
       }
       if (step === "preview") {

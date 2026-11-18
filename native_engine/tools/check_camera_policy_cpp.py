@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -108,10 +109,13 @@ def main() -> int:
     folder = prepare("budget")
     code, text = run(folder, None, gpu, vram_limit=6 * 1024 ** 3)
     fits = code == 0 and "fit this card" in text
-    views = int(text.split("(")[1].split(" views")[0]) if fits and "(" in text else 99
+    # The stage prints its residency plan first, which has parentheses of its own.
+    match = re.search(r"sampling \((\d+) views", text)
+    views = int(match.group(1)) if fits and match else 99
     budget_ok = fits and views <= 8
     ok.append(budget_ok)
-    print(f"  tight VRAM budget: {text.strip().splitlines()[0] if text.strip() else 'no output'}"
+    print(f"  tight VRAM budget: "
+          f"{[line for line in text.splitlines() if 'fit this card' in line][:1] or ['no output']}"
           f" -> {'OK' if budget_ok else 'FAIL'}")
 
     # The project's saved choice is what a run without a flag uses.

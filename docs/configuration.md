@@ -31,6 +31,7 @@ setting without editing the installation, and how a CI job runs two servers at o
 | `HF_ENDPOINT` | `https://hf-mirror.com` | Where the Model Manager downloads from Hugging Face. |
 | `RGB_MOCAP_RESOURCE_SAFETY` | `on` | Stop a job before the card or the Windows commit charge runs out. Only an explicit opt-out turns it off. |
 | `RGB_MOCAP_RAM_RESERVE_MIB` | `2048` | System memory kept free for the desktop while a job runs. |
+| `MOCAP_VRAM_BUDGET` | *(empty)* | Plan for a card of this many bytes instead of the one NVML reports. The FlowHMR stage decides from it whether SAM and VGGT may be resident together, and the model services cap their arenas with the same number. Also the way to exercise the small-card path on a large card. |
 
 Anything not listed here is not configuration: per-project settings (compute mode,
 camera sampling, correction options) live in the project's `project.json` and are

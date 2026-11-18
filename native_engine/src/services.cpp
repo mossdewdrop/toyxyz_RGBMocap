@@ -451,7 +451,8 @@ constexpr uint32_t kHamerResponseMagic = 0x32524D48;  // 'HMR2'
 
 }  // namespace
 
-bool Sam::start(const std::string& root, bool gpu, std::string& error) {
+bool Sam::start(const std::string& root, bool gpu, std::string& error,
+                const std::string& layout) {
     const fs::path executable = fs::path(engine_dir(root)) / platform::exe("sam_service");
     const fs::path models = fs::path(graph_dir(root)) / "sam";
     const fs::path constants = fs::path(data_dir(root)) / "sam" / "constants.bin";
@@ -465,6 +466,10 @@ bool Sam::start(const std::string& root, bool gpu, std::string& error) {
     std::vector<std::string> arguments{"--models", models.generic_string(), "--constants",
                                        constants.generic_string()};
     if (gpu) arguments.push_back("--gpu");
+    if (!layout.empty() && layout != "auto") {
+        arguments.push_back("--layout");
+        arguments.push_back(layout);
+    }
     return child_.start(executable.generic_string(),
                          with_trace(with_threads(arguments, "flowhmr")), log, error);
 }

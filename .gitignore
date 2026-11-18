@@ -14,6 +14,9 @@ native_engine/build*/
 # Per-project working data (sources, caches, generated stages)
 /projects/
 
+# Scratch space the checks and the server use instead of the system temp drive
+/.tmp/
+
 # The SMPL-H body model is licensed separately and is installed, not committed
 third_party/FlowHMR/assets/body_models/
 

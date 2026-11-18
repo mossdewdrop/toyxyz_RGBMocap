@@ -139,7 +139,8 @@ add_executable(vggt_camera tools/vggt_camera.cpp src/artifacts.cpp src/services.
                src/vggt.cpp src/image.cpp)
 # The whole FlowHMR chain for one person, streamed from the project.
 add_executable(flowhmr_project tools/flowhmr_project.cpp src/artifacts.cpp src/services.cpp
-               src/vggt.cpp src/image.cpp src/flow_decode.cpp src/gpu.cpp src/project.cpp)
+               src/vggt.cpp src/image.cpp src/flow_decode.cpp src/gpu.cpp src/project.cpp
+               src/vram.cpp)
 target_link_libraries(flowhmr_project PRIVATE video_reader)
 # The people stage: detect, track, encode appearance, reconnect ids.
 add_executable(people_stage tools/people_stage.cpp src/artifacts.cpp src/services.cpp
@@ -260,7 +261,7 @@ add_executable(image_probe tools/image_probe.cpp src/artifacts.cpp src/image.cpp
 # --- Front end --------------------------------------------------------------
 # Browser front end: static site + JSON API, loopback only.
 add_executable(mocap_server src/server.cpp src/scene_floor.cpp src/project.cpp
-               src/foot_records.cpp src/foot_contacts.cpp src/gpu.cpp
+               src/foot_records.cpp src/foot_contacts.cpp src/gpu.cpp src/vram.cpp
                src/artifacts.cpp src/services.cpp src/transcode.cpp src/placement.cpp
                src/blender.cpp src/dotenv.cpp)
 target_link_libraries(mocap_server PRIVATE video_reader)

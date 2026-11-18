@@ -21,6 +21,16 @@ if not exist "%HERE%\_legacy_python\third_party" (
 )
 set "PYTHON=%HERE%\_legacy_python\runtime\python.exe"
 if not exist "%PYTHON%" set "PYTHON=python"
+rem The checks build projects, clip copies and preview frames in scratch space, and
+rem the server writes its child logs there too. The system temp directory is
+rem usually the small system drive, so point all of it at this tree instead; the
+rem folder is disposable and its leftovers can be deleted at any time. Some of
+rem them are junctions to models\ and data\, so delete the folder with explorer
+rem or `rd` rather than a tool that follows links.
+if not exist "%HERE%\.tmp" mkdir "%HERE%\.tmp"
+set "TEMP=%HERE%\.tmp"
+set "TMP=%HERE%\.tmp"
+set "TMPDIR=%HERE%\.tmp"
 rem The parity checks read one recorded project. It is copied in once so the
 rem stage outputs land in this tree instead of in the reference tree.
 if not exist "%HERE%\projects" mkdir "%HERE%\projects"

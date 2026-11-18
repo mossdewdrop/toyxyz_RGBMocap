@@ -56,6 +56,7 @@ inline int closesocket(SOCKET socket) { return ::close(socket); }
 #include "dotenv.h"
 #include "foot_records.h"
 #include "gpu.h"
+#include "vram.h"
 #include "compute_policy.h"
 #include "json.h"
 #include "placement.h"
@@ -125,6 +126,15 @@ void log_line(const std::string& text) {
         std::fwrite(line.data(), 1, line.size(), g_log_file);
         std::fflush(g_log_file);
     }
+}
+
+// Appends one line to a stage log. The page shows that file through
+// `GET /api/jobs/<id>`, so a fact the run should explain itself with belongs here
+// rather than only in the server's own log.
+void append_job_line(const fs::path& file, const std::string& text) {
+    std::ofstream out(file, std::ios::binary | std::ios::app);
+    if (!out) return;
+    out << text << '\n';
 }
 
 std::string log_open(const fs::path& root) {
@@ -335,7 +345,14 @@ bool save_resource_safety(const fs::path& root, bool enabled, std::string& error
 }
 
 // The VRAM this run may use: the arena cap when one is set, else the whole card.
+// `MOCAP_VRAM_BUDGET` wins over both, which is how a small card is simulated on a
+// large one.
 unsigned long long usable_vram(bool safety) {
+    const char* hand = std::getenv("MOCAP_VRAM_BUDGET");
+    if (hand != nullptr && *hand != '\0') {
+        const unsigned long long asked = std::strtoull(hand, nullptr, 10);
+        if (asked != 0) return asked;
+    }
     const gpu::Info info = gpu::query();
     if (!info.available || info.devices.empty()) return 0;
     const unsigned long long total = info.devices[0].total_bytes;
@@ -346,16 +363,27 @@ unsigned long long usable_vram(bool safety) {
 
 // Sampled camera views that budget holds: the VGGT model has a fixed footprint and
 // every view adds an activation set. The stage samples to fit this number.
-int camera_view_budget(unsigned long long bytes) {
-    if (bytes == 0) return 127;
-    const double gib = static_cast<double>(bytes) / kGiB;
-    return std::max(8, std::min(127, static_cast<int>((gib - 5.6) / 0.15)));
-}
+int camera_view_budget(unsigned long long bytes) { return vram::view_budget(bytes); }
 
 // Hands the model services the arena budget this run may use; no variable means
 // "no cap", which is what an unguarded run or a CPU run wants.
 void apply_gpu_budget(const fs::path& root, bool safety, bool on_gpu) {
-    if (!safety || !on_gpu) {
+    if (!on_gpu) {
+        platform::unset_env("RGB_MOCAP_GPU_MEM_LIMIT");
+        return;
+    }
+    // An operator override is the budget: the services inherit it as their arena
+    // cap, so a run on a small card is planned and capped with the same number.
+    const char* hand = std::getenv("MOCAP_VRAM_BUDGET");
+    if (hand != nullptr && *hand != '\0' && std::strtoull(hand, nullptr, 10) != 0) {
+        platform::set_env("RGB_MOCAP_GPU_MEM_LIMIT", hand);
+        char line[192] = {0};
+        std::snprintf(line, sizeof(line), "resource safety: VRAM budget %.2f GiB (MOCAP_VRAM_BUDGET)",
+                      static_cast<double>(std::strtoull(hand, nullptr, 10)) / kGiB);
+        log_line(line);
+        return;
+    }
+    if (!safety) {
         platform::unset_env("RGB_MOCAP_GPU_MEM_LIMIT");
         return;
     }
@@ -485,11 +513,39 @@ std::string mime_type(const std::string& extension) {
     return item == types.end() ? "application/octet-stream" : item->second;
 }
 
+// A response body that comes from a file rather than from memory. The range is
+// already resolved when it is built; the writer reads it in chunks, so a 2 GB
+// export costs the same RAM as a 2 KB one and the first byte leaves at once.
+struct Stream {
+    fs::path path;
+    long long offset = 0;
+    long long length = 0;
+    // The file is temporary (a freshly built archive): remove it once it has been
+    // sent, including when the client goes away in the middle.
+    bool remove_after = false;
+    // Opened before the head is written, so a file that vanished between the size
+    // check and now still becomes a 404 instead of a truncated 200.
+    std::unique_ptr<platform::SequentialFile> file;
+};
+
 struct Response {
     int status = 200;
     std::string content_type = "application/json; charset=utf-8";
     std::string body;
+    std::unique_ptr<Stream> stream;
     std::vector<std::pair<std::string, std::string>> headers;
+
+    long long content_length() const {
+        return stream != nullptr ? stream->length : static_cast<long long>(body.size());
+    }
+};
+
+// The request headers a file response answers to: what part is wanted and which
+// version the client already holds.
+struct Conditionals {
+    std::string range;
+    std::string if_none_match;
+    std::string if_range;
 };
 
 Response json_response(Value value, int status = 200) {
@@ -1584,12 +1640,51 @@ Response serve_static(const fs::path& root, std::string path) {
     return response;
 }
 // A clip is played by the browser, which asks for byte ranges while it seeks;
-// project files are otherwise small enough to send whole.
+// project files are otherwise small enough to send whole. Nothing is read here:
+// the range is resolved, the file is opened, and the writer streams it.
 Response file_response(const fs::path& file, const std::string& type,
-                       const std::string& range) {
+                       const Conditionals& asked) {
     std::error_code code;
     const auto total = static_cast<long long>(fs::file_size(file, code));
     if (code) return error_response(404, "no such file");
+    // What tells a cache this is the same version: a local export only changes
+    // size or write time when it changes at all.
+    const long long stamp = static_cast<long long>(
+        fs::last_write_time(file, code).time_since_epoch().count());
+    if (code) return error_response(404, "no such file");
+    char tag[64] = {0};
+    std::snprintf(tag, sizeof(tag), "\"%llx-%llx\"", static_cast<unsigned long long>(total),
+                  static_cast<unsigned long long>(stamp));
+    const std::string etag = tag;
+    // A validator list, or `*`; a weak tag means the same version here.
+    const auto matches = [&etag](const std::string& test) {
+        if (test.empty()) return false;
+        if (test == "*") return true;
+        size_t at = 0;
+        while (at <= test.size()) {
+            const size_t comma = test.find(',', at);
+            std::string token = test.substr(
+                at, comma == std::string::npos ? std::string::npos : comma - at);
+            while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                token.erase(token.begin());
+            while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) token.pop_back();
+            if (token.rfind("W/", 0) == 0) token = token.substr(2);
+            if (token == etag) return true;
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+        return false;
+    };
+    if (matches(asked.if_none_match)) {
+        Response response;
+        response.status = 304;
+        response.headers.emplace_back("ETag", etag);
+        return response;
+    }
+    // A range belongs to the version the client already has: If-Range naming a
+    // different one means "send the whole new file" instead.
+    std::string range = asked.range;
+    if (!range.empty() && !asked.if_range.empty() && !matches(asked.if_range)) range.clear();
     long long begin = 0;
     long long end = total - 1;
     bool partial = false;
@@ -1614,23 +1709,26 @@ Response file_response(const fs::path& file, const std::string& type,
         end = std::min(end, total - 1);
         partial = true;
     }
-    std::ifstream input(file, std::ios::binary);
-    if (!input) return error_response(404, "no such file");
-    input.seekg(begin);
+    auto stream = std::make_unique<Stream>();
+    stream->path = file;
+    stream->offset = begin;
+    stream->length = end - begin + 1;
+    stream->file = std::make_unique<platform::SequentialFile>();
+    std::string open_error;
+    if (!stream->file->open(file.generic_string(), static_cast<unsigned long long>(begin),
+                            open_error))
+        return error_response(404, "no such file");
     Response response;
     response.status = partial ? 206 : 200;
     response.content_type = type;
-    response.body.assign(static_cast<size_t>(end - begin + 1), '\0');
-    input.read(response.body.data(), static_cast<std::streamsize>(response.body.size()));
-    response.body.resize(static_cast<size_t>(input.gcount()));
     response.headers.emplace_back("Accept-Ranges", "bytes");
-    if (partial) {
-        const long long last =
-            begin + static_cast<long long>(response.body.size()) - (response.body.empty() ? 0 : 1);
-        response.headers.emplace_back("Content-Range", "bytes " + std::to_string(begin) + "-" +
-                                                          std::to_string(last) + "/" +
-                                                          std::to_string(total));
-    }
+    response.headers.emplace_back("ETag", etag);
+    if (partial)
+        response.headers.emplace_back("Content-Range",
+                                      "bytes " + std::to_string(begin) + "-" +
+                                          std::to_string(begin + stream->length - 1) + "/" +
+                                          std::to_string(total));
+    response.stream = std::move(stream);
     return response;
 }
 
@@ -1653,6 +1751,25 @@ struct Job {
     std::atomic<int> state{4};    // 0 running, 1 finished, 2 failed, 3 cancelled, 4 queued
     std::atomic<int> cancel{0};   // set by the API; the chain and the worker honour it
     std::atomic<void*> process{nullptr};  // the child currently running
+    // What each stage put on the card, sampled while it ran. `idle` is the reading
+    // taken before the stage started, so the difference is what the stage itself
+    // costs. Written by the job worker and read by the request threads.
+    struct StageVram {
+        unsigned long long peak = 0;
+        unsigned long long idle = 0;
+    };
+    std::mutex vram_mutex;
+    std::map<std::string, StageVram> stage_vram;
+    unsigned long long vram_total = 0;
+
+    void record_peak(const std::string& stage, unsigned long long used,
+                     unsigned long long idle, unsigned long long total) {
+        std::lock_guard<std::mutex> guard(vram_mutex);
+        vram_total = total;
+        StageVram& entry = stage_vram[stage];
+        entry.idle = idle;
+        if (used > entry.peak) entry.peak = used;
+    }
 };
 
 // File > Exit stops the application, which for this front end means stopping the
@@ -2257,11 +2374,34 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             };
             if (ok) {
                 job->process.store(process);
+                // What the stage puts on the card, sampled while it runs. This is
+                // the figure the residency plan is calibrated from, and the one a
+                // failed run needs to explain itself.
+                unsigned long long peak = 0;
+                unsigned long long total = 0;
+                unsigned long long idle = 0;
+                const auto sample_vram = [&]() {
+                    const gpu::Info info = gpu::query();
+                    if (!info.available || info.devices.empty()) return;
+                    const gpu::Device& device = info.devices[0];
+                    total = device.total_bytes;
+                    peak = std::max(peak, device.total_bytes - device.free_bytes);
+                    job->record_peak(stage, peak, idle, total);
+                };
+                {
+                    // The rest of the desktop is already on the card; what the stage
+                    // costs is the difference from here.
+                    const gpu::Info info = gpu::query();
+                    if (info.available && !info.devices.empty())
+                        idle = info.devices[0].total_bytes - info.devices[0].free_bytes;
+                }
+                sample_vram();
                 // Poll rather than block, so the console shows the stage working.
                 int low_samples = 0;
                 for (;;) {
                     const bool exited = platform::wait(process, 400);
                     echo.poll();
+                    sample_vram();
                     if (exited) break;
                     if (job->cancel.load()) {
                         stop_stage();
@@ -2288,6 +2428,13 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 }
                 echo.poll();
                 code = platform::exit_code(process);
+                if (peak > 0) {
+                    char line[192] = {0};
+                    std::snprintf(line, sizeof(line),
+                                  "vram: %s peak %llu MiB of %llu MiB (idle %llu MiB)",
+                                  stage.c_str(), peak / kMiB, total / kMiB, idle / kMiB);
+                    append_job_line(job->log, line);
+                }
                 platform::close_handle(process);
                 // Whatever the stage left behind (a service that outlived it) goes now.
 #ifdef _WIN32
@@ -2896,13 +3043,31 @@ Value job_json(const std::shared_ptr<Job>& job, bool with_log) {
             value.set("progress", std::move(progress));
         }
     }
+    // What each stage put on the card, so a slow run or a refusal can be explained
+    // after the fact instead of only from the stage log.
+    {
+        std::lock_guard<std::mutex> guard(job->vram_mutex);
+        if (!job->stage_vram.empty()) {
+            Value vram = Value::object();
+            vram.set("total_mb", Value(static_cast<long long>(job->vram_total / kMiB)));
+            Value stages = Value::object();
+            for (const auto& item : job->stage_vram) {
+                Value entry = Value::object();
+                entry.set("peak_mb", Value(static_cast<long long>(item.second.peak / kMiB)));
+                entry.set("idle_mb", Value(static_cast<long long>(item.second.idle / kMiB)));
+                stages.set(item.first, std::move(entry));
+            }
+            vram.set("stages", std::move(stages));
+            value.set("vram", std::move(vram));
+        }
+    }
 
     return value;
 }
 
 Response route(const fs::path& root, const std::string& method,
                   const std::string& target, const std::string& body,
-                  const std::string& range) {
+                  const Conditionals& asked) {
     // POST starts jobs or switches state; DELETE removes a project; the rest is
     // read-only.
     if (method != "GET" && method != "HEAD" && method != "POST" && method != "DELETE")
@@ -3232,11 +3397,11 @@ Response route(const fs::path& root, const std::string& method,
             if (!artifacts::save_zip_files(archive.generic_string(), members, archive_error))
                 return error_response(500, archive_error.empty() ? "cannot pack the project"
                                                                  : archive_error);
-            Response response = file_response(archive, "application/zip", "");
+            Response response = file_response(archive, "application/zip", Conditionals{});
             // The archive is only the transport: keeping it would double the
-            // project's disk use, and the surface caches are the large part.
-            std::error_code cleanup_code;
-            fs::remove(archive, cleanup_code);
+            // project's disk use, and the surface caches are the large part. It
+            // cannot go before the body does, so the writer removes it afterwards.
+            if (response.stream != nullptr) response.stream->remove_after = true;
             response.headers.emplace_back(
                 "Content-Disposition",
                 "attachment; filename=\"" + download_filename(folder, 0, "motion.zip") + "\"");
@@ -3287,7 +3452,7 @@ Response route(const fs::path& root, const std::string& method,
                     const fs::path file =
                         person_motion_path(folder, std::stoi(number), served->name);
                     if (file.empty()) return error_response(404, "no motion for that person");
-                    Response response = file_response(file, served->type, range);
+                    Response response = file_response(file, served->type, asked);
                     if (served->download)
                         response.headers.emplace_back(
                             "Content-Disposition",
@@ -3308,8 +3473,14 @@ Response route(const fs::path& root, const std::string& method,
         if (folder.empty()) return error_response(403, "forbidden path");
         const fs::path file = folder / served.name;
         std::error_code code;
+        // A preview under construction has not published its name yet; saying so
+        // beats handing the page the previous file, or none.
+        if (std::string(served.name) == "preview.mp4" &&
+            (fs::is_regular_file(folder / "preview.partial.mp4", code) ||
+             fs::is_regular_file(folder / ".preview.rgb", code)))
+            return error_response(409, "the preview is being written");
         if (!fs::is_regular_file(file, code)) return error_response(404, "no exported motion");
-        Response response = file_response(file, served.type, range);
+        Response response = file_response(file, served.type, asked);
         if (served.download) {
             // The motion carries the person's name; the composed preview keeps the
             // project's, so the two downloads never look like the same file.
@@ -3549,11 +3720,16 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(progress));
         }
         // The last frame completes the sequence: encode it and drop the staging file.
-        const std::string target = (folder / "preview.mp4").generic_string();
+        // The encoder writes beside the target and only the finished file takes the
+        // name, so preview.mp4 is never served half written. The temporary keeps the
+        // `.mp4` suffix: the media writer picks its container from the extension.
+        const fs::path published = folder / "preview.mp4";
+        const fs::path partial = folder / "preview.partial.mp4";
         std::vector<std::string> arguments{
             "--raw", staged.generic_string(), "--width", std::to_string(width), "--height",
             std::to_string(height), "--fps",
-            std::to_string(static_cast<double>(fps_thousandths) / 1000.0), "--out", target};
+            std::to_string(static_cast<double>(fps_thousandths) / 1000.0), "--out",
+            partial.generic_string()};
         void* process = nullptr;
         std::string spawn_error;
         if (!spawn_logged(g_tools + platform::exe("preview_encode"), arguments,
@@ -3567,6 +3743,7 @@ Response route(const fs::path& root, const std::string& method,
         platform::close_handle(process);
         fs::remove(staged, code);
         if (exit_code != 0) {
+            fs::remove(partial, code);
             std::string tail;
             std::ifstream log(folder / ".preview.log", std::ios::binary);
             if (log) {
@@ -3575,6 +3752,14 @@ Response route(const fs::path& root, const std::string& method,
                 tail = text.size() > 400 ? text.substr(text.size() - 400) : text;
             }
             return error_response(500, "the encoder failed" + (tail.empty() ? "" : ": " + tail));
+        }
+        // Windows will not rename onto an existing file, so the old preview goes first.
+        fs::remove(published, code);
+        std::error_code renamed;
+        fs::rename(partial, published, renamed);
+        if (renamed) {
+            fs::remove(partial, code);
+            return error_response(500, "cannot publish the preview");
         }
         Value document = Value::object();
         document.set("file", Value("preview.mp4"));
@@ -4021,7 +4206,7 @@ Response route(const fs::path& root, const std::string& method,
             const fs::path file = fs::path(manifest) / "thumbnail.png";
             std::error_code code;
             if (!fs::is_regular_file(file, code)) return error_response(404, "no thumbnail");
-            return file_response(file, "image/png", range);
+            return file_response(file, "image/png", asked);
         }
     }
     // `GET /api/projects/<id>/tracking.json` feeds the clip overlay: one box per
@@ -4531,6 +4716,24 @@ Response upload_clip(const fs::path& root, const std::string& target, SOCKET cli
     return json_response(describe_project(root, folder), 201);
 }
 
+// Hands a file body to the socket in bounded chunks with one reused buffer, so
+// neither the memory nor the read-ahead grows with the file. A write that fails
+// means the client is gone, and the reads stop at that chunk instead of walking
+// the rest of a 2 GB export.
+void stream_body(SOCKET client, const Stream& stream) {
+    constexpr size_t kChunk = 256 * 1024;
+    std::vector<char> chunk(kChunk);
+    long long left = stream.length;
+    while (left > 0) {
+        const size_t want = static_cast<size_t>(
+            std::min<long long>(left, static_cast<long long>(kChunk)));
+        const long long got = stream.file->read(chunk.data(), want);
+        if (got <= 0) break;
+        if (!write_all(client, chunk.data(), static_cast<size_t>(got))) break;
+        left -= got;
+    }
+}
+
 void handle_client(SOCKET client, const fs::path& root) {
     std::string request;
     char buffer[8192];
@@ -4575,8 +4778,9 @@ void handle_client(SOCKET client, const fs::path& root) {
                 }
                 if (body.size() > content_length) body.resize(content_length);
             }
-            // Media playback seeks, so the clip route has to honour byte ranges.
-            const std::string range = [&request, split]() -> std::string {
+            // Media playback seeks, so the clip route has to honour byte ranges;
+            // the validators let a second visit skip a file it already holds.
+            const Conditionals asked = [&request, split]() {
                 const std::string head =
                     request.substr(0, split == std::string::npos ? request.size() : split);
                 std::string lower = head;
@@ -4584,34 +4788,42 @@ void handle_client(SOCKET client, const fs::path& root) {
                                [](unsigned char character) {
                                    return static_cast<char>(std::tolower(character));
                                });
-                const size_t at = lower.find("\r\nrange:");
-                if (at == std::string::npos) return {};
-                const size_t start = at + 8;
-                const size_t stop = lower.find("\r\n", start);
-                const std::string value =
-                    head.substr(start, (stop == std::string::npos ? head.size() : stop) - start);
-                const size_t first = value.find_first_not_of(" \t");
-                if (first == std::string::npos) return {};
-                const size_t last = value.find_last_not_of(" \t");
-                return value.substr(first, last - first + 1);
+                const auto value = [&head, &lower](const std::string& name) -> std::string {
+                    const size_t at = lower.find("\r\n" + name + ":");
+                    if (at == std::string::npos) return {};
+                    const size_t start = at + 2 + name.size() + 1;
+                    const size_t stop = lower.find("\r\n", start);
+                    const std::string text =
+                        head.substr(start, (stop == std::string::npos ? head.size() : stop) - start);
+                    const size_t first = text.find_first_not_of(" \t");
+                    if (first == std::string::npos) return {};
+                    const size_t last = text.find_last_not_of(" \t");
+                    return text.substr(first, last - first + 1);
+                };
+                return Conditionals{value("range"), value("if-none-match"), value("if-range")};
             }();
-            response = route(root, method, target, body, range);
+            response = route(root, method, target, body, asked);
         }
     }
     std::ostringstream head;
     head << "HTTP/1.1 " << response.status << " " << status_text(response.status) << "\r\n"
          << "Content-Type: " << response.content_type << "\r\n"
-         << "Content-Length: " << response.body.size() << "\r\n"
+         << "Content-Length: " << response.content_length() << "\r\n"
          << "Connection: close\r\n";
     for (const auto& header : response.headers)
         head << header.first << ": " << header.second << "\r\n";
     head << "\r\n";
     const std::string head_text = head.str();
-    if (method != "HEAD") {
-        if (write_all(client, head_text.data(), head_text.size()))
+    if (write_all(client, head_text.data(), head_text.size()) && method != "HEAD") {
+        if (response.stream != nullptr) stream_body(client, *response.stream);
+        else if (!response.body.empty())
             write_all(client, response.body.data(), response.body.size());
-    } else {
-        write_all(client, head_text.data(), head_text.size());
+    }
+    // A body that was only a transport for a temporary file goes now, after the
+    // send, whether it finished or the client left in the middle.
+    if (response.stream != nullptr && response.stream->remove_after) {
+        std::error_code ignored;
+        fs::remove(response.stream->path, ignored);
     }
     ::shutdown(client, SD_SEND);
     ::closesocket(client);

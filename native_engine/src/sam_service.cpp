@@ -66,6 +66,9 @@ struct Options {
     bool probe = false;
     bool trace = false;
     int threads = 8;
+    // "auto" takes whatever fused loops are on disk; "fused" and "split" force a
+    // set, which is how the stage trades footprint for run time on a small card.
+    std::string layout = "auto";
 };
 
 bool g_trace = false;
@@ -611,10 +614,23 @@ public:
         // `body_loop.onnx` is the six body-refinement iterations unrolled into one
         // graph (tools/merge_sam_graphs.py). It replaces eleven split graphs and
         // the 41 `Run` calls a frame costs; without it the split path runs.
-        const bool fused_body = std::filesystem::is_regular_file(
-            std::filesystem::path(options.models) / "body_loop.onnx");
-        const bool fused_hand = std::filesystem::is_regular_file(
-            std::filesystem::path(options.models) / "hand_loop.onnx");
+        const std::filesystem::path models_dir(options.models);
+        const bool body_present =
+            std::filesystem::is_regular_file(models_dir / "body_loop.onnx");
+        const bool hand_present =
+            std::filesystem::is_regular_file(models_dir / "hand_loop.onnx");
+        // The stage asks for a set when the card cannot hold the faster one; a
+        // set that is not on disk is an error here, not a silent fallback, because
+        // a run that quietly loads more than planned is the failure this avoids.
+        if (options.layout == "fused" && !(body_present && hand_present))
+            throw std::runtime_error(
+                "--layout fused needs body_loop.onnx and hand_loop.onnx in " + options.models);
+        if (options.layout == "split" &&
+            !std::filesystem::is_regular_file(models_dir / "decoder_layer0.onnx"))
+            throw std::runtime_error("--layout split needs the decoder_layer*.onnx graphs in " +
+                                     options.models);
+        const bool fused_body = body_present && options.layout != "split";
+        const bool fused_hand = hand_present && options.layout != "split";
         std::vector<const char*> body = {"backbone.onnx", "token_init.onnx",
                                          "hand_box_head.onnx", "hand_token_pieces.onnx",
                                          "hand_image_cond.onnx"};
@@ -1226,10 +1242,13 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--probe") options.probe = true;
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--threads") options.threads = std::stoi(next());
+        else if (arg == "--layout") options.layout = next();
         else throw std::runtime_error("unknown option " + arg);
     }
     if (options.models.empty()) throw std::runtime_error("--models is required");
     if (options.constants.empty()) throw std::runtime_error("--constants is required");
+    if (options.layout != "auto" && options.layout != "fused" && options.layout != "split")
+        throw std::runtime_error("--layout must be auto, fused or split");
     return options;
 }
 
@@ -1245,8 +1264,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "probe ok ep=%s dim=%d\n", options.gpu ? "cuda" : "cpu", kOutputDim);
             return 0;
         }
-        std::fprintf(stderr, "ready models=%s ep=%s dim=%d\n", options.models.c_str(),
-                     options.gpu ? "cuda" : "cpu", kOutputDim);
+        std::fprintf(stderr, "ready models=%s ep=%s dim=%d layout=%s\n", options.models.c_str(),
+                     options.gpu ? "cuda" : "cpu", kOutputDim, options.layout.c_str());
         std::fflush(stderr);
 
         // Reading a frame and warping it onto the network input is CPU work, and

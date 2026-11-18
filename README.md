@@ -169,9 +169,18 @@ VPN before exposing it.
 
 A job names the project and the stage to start from (`people`, `detect`,
 `flowhmr`, `hands`, `correct`, `export`, `blend`); the server runs the chain in
-order and reports progress per stage, so a caller polls one resource instead of
-orchestrating stages. Jobs are queued one at a time — two chains would need two
-sets of GPU services at once.
+order, reports progress per stage and reports the peak VRAM each stage put on the
+card (`vram.stages`), so a caller polls one resource instead of orchestrating
+stages. Jobs are queued one at a time — two chains would need two sets of GPU
+services at once.
+
+Media is streamed, not buffered: a project file is sent from disk in 256 KiB
+chunks with `Accept-Ranges` and an `ETag`, so a 2 GB export costs the server the
+same memory as a 2 KB one, `If-None-Match` answers 304, `If-Range` naming another
+version sends the whole file, and a client that leaves halfway stops the reads with
+it. `preview.mp4` is written as `preview.partial.mp4` and only takes its name when
+the encoder finishes, so a request that arrives mid-encode gets 409 rather than a
+truncated file.
 
 ## What the app does
 
@@ -257,6 +266,14 @@ need two sets of GPU services at once.
 - **ONNX Runtime** package built with the CUDA execution provider, matching the
   host's CUDA major version (`include/`, `lib/`, `bin/`). Unpack it as
   `sdk/onnxruntime/` or point `ORT_DIR` at it.
+- **VRAM.** Every run reads the card through NVML and decides what to load: when
+  SAM and VGGT do not both fit it loads them one after the other instead of
+  overlapping, and it uses the lighter SAM graph set when that is what makes the
+  stage fit. When even one service is too large the stage stops before loading a
+  model and says how many GiB it needs and how many there are. An 8 GiB card
+  completes the chain with the per-iteration SAM graphs; `MOCAP_VRAM_BUDGET`
+  (decimal bytes) plans for a different size, which is how the small-card path is
+  exercised on a large one.
 - **Linux also needs ffmpeg** (`MOCAP_FFMPEG` or on `PATH`) and the libavcodec,
   libavformat, libavutil and libswscale development packages: they replace the
   Media Foundation decoder and the MP4 encoder the Windows build uses.
@@ -409,10 +426,32 @@ A development store that also keeps fp32 graph backups, the alternate VGGT
 graph and the TensorRT caches reaches about 47 GB; none of that is needed on the
 serving machine beyond the graphs the engine loads.
 
+### VRAM
+
+A stage keeps its service resident for as long as it runs and stops it afterwards,
+so the card is given back between stages. Measured on an 8 GiB laptop card as the
+peak the device reported during each stage minus what the desktop was already
+using (`vram: <stage> peak N MiB of T MiB (idle I MiB)` in the job log, and
+`vram.stages` in `GET /api/jobs`):
+
+| Service | Resident |
+|---|---:|
+| `sam_service`, per-iteration graphs | 5.3 GiB |
+| `vggt_service`, 12 sampled views | 5.7 GiB |
+| `hamer_service` | 3.1 GiB |
+| `detector_service` + `reid_service` | 0.9 GiB |
+| `flow_dit_service` | under 5.3 GiB — never the peak of its stage |
+
+SAM and VGGT cannot both be resident on 8 GiB, so the FlowHMR stage loads them one
+after the other there and overlaps them on a card with room for both. The numbers
+above are what that decision is made from; they are constants in
+`native_engine/src/vram.cpp` and are only used to choose an order.
+
 ## Source map
 
 ```
-docs/                 design notes: build, model conversion, Blender export, configuration
+docs/                 design notes: build, model conversion, Blender export,
+                      configuration, roadmap
 build.cmd | build.sh  configure, build and install into dist/
 check.cmd             run the Python-parity checks (development, Windows)
 native_engine/src/    the engine: server, services, pipeline stages, maths
@@ -461,7 +500,7 @@ the names the server spawns, which is what a clean install breaks on first.
 page does and asserts every stage, the BVH, the FBX, the preview surface and the
 export receipt.
 
-A full run is 64 checks, and they fall into four kinds:
+A full run is 81 checks, and they fall into five kinds:
 
 - **numerical parity** with the reference implementation — video decode, detector,
   ReID, tracker, SAM tokens, the FlowHMR denoiser and decoder, the VGGT camera, the
@@ -472,7 +511,10 @@ A full run is 64 checks, and they fall into four kinds:
 - **route and job behaviour** through the server — upload, contacts, correction,
   export, hands, preview, log, takes, project admin, the job queue;
 - **the workspace in a headless browser** — layout, the eight languages, timeline
-  editing, the viewport renderer, upload by drag and drop.
+  editing, the viewport renderer, upload by drag and drop;
+- **the engine's own costs** — the card-aware residency plan and its early refusal
+  (`check_vram_cpp.py`), and media responses that stream in bounded chunks with an
+  `ETag` and an aborted download (`check_stream_cpp.py`).
 `check_workspace_cpp.py` drives the page in a headless browser (layout, languages,
 timeline editing), `check_i18n_cpp.py` compares the eight dictionaries with the
 English one, and `check_project_admin_cpp.py` covers the project routes the
@@ -494,6 +536,19 @@ serve in place, disabled, with a translated note:
   it is designed but not built (see [Blender integration](#blender-integration)).
 - Runs are queued one at a time, because two chains would need two sets of GPU
   services at once.
+
+## Roadmap
+
+Two follow-ups landed on 2026-11-18. **Task-scoped VRAM residency**: the FlowHMR
+stage reads the card's budget, picks the SAM graph set and decides whether SAM
+loads beside the camera solve or after it, refuses before loading anything when
+even one service does not fit, and reports each stage's peak in the job log and in
+`GET /api/jobs`. **Streaming media responses**: clips, previews and exports are
+served from disk in bounded chunks with an `ETag`, so a request costs the same
+memory whatever the file size, and a preview is only published once it is written.
+What remains — per-layer SAM paging for cards under 5.3 GiB, a worker pool for
+stalled downloads, and the measurements both decisions rest on — is in
+[docs/roadmap.md](docs/roadmap.md).
 
 ## License
 
