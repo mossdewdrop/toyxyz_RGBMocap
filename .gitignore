@@ -2,6 +2,7 @@
 # repository root: an unanchored `models/` also swallows the vendored Python
 # packages named models (third_party/FlowHMR/.../dinov3/models and friends).
 native_engine/build*/
+/build/
 /dist/
 
 # Data, not source: exported ONNX graphs and body models are installed separately
