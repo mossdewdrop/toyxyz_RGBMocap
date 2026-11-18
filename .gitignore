@@ -16,6 +16,7 @@ third_party/FlowHMR/assets/body_models/
 
 # Editor/IDE noise
 .vs/
+.vscode/
 *.user
 *.suo
 

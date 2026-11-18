@@ -7,6 +7,62 @@ export chain. One source tree builds for Windows and Linux. No Python is needed 
 Blender project export, which runs scripts inside Blender's own interpreter (see
 [Blender integration](#blender-integration)).
 
+## Origin and provenance
+
+**This tree is a fork of [toyxyz_RGBMocap](https://github.com/toyxyz/toyxyz_RGBMocap.git).**
+The upstream project is the Python desktop application of the same name; this
+fork reimplements it natively, keeping the pipeline and the user interface — one
+clip in, a reconstructed, corrected, retargeted and exported animation out — and
+replacing the Python runtime with C++ and ONNX Runtime.
+
+| | |
+|---|---|
+| Upstream | [toyxyz_RGBMocap](https://github.com/toyxyz/toyxyz_RGBMocap.git) — the Python original |
+| This tree | the native C++ port, maintained as the clean release build |
+| Development copy | a separate working tree of the same code, used for day-to-day testing; it holds the upstream clone, the local runtimes and the model store, none of which belong in a release |
+| Reference implementation | `_legacy_python/` — a copy of the upstream application, kept only for the parity checks in `native_engine/tools/check_*_cpp.py`. Nothing in it runs in the shipped application |
+| Model weights | not in this repository. They are converted from the upstream checkpoints by `native_engine/export/`, see [docs/model-conversion.md](docs/model-conversion.md) |
+
+What is inherited from upstream: the reconstruction, correction, retargeting and
+export algorithms; the browser UI and its behaviour; the third-party research
+code under `third_party/`; and the pretrained weights the ONNX graphs are
+converted from. What this fork adds: the C++ engine and services, the ONNX graph
+export and the rewrites that make it fast, and the native packaging.
+
+## Licensing
+
+**The code and documentation in this repository are MIT** — see
+[LICENSE](LICENSE), copyright 2026 RGB MoCap contributors. The same MIT grant
+covers the original upstream code this fork derives from.
+
+That grant does **not** extend to model weights, registered body models,
+third-party research code or any upstream-derived material. Those keep their own
+terms, wherever they live. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) is the
+full notice file; the components that matter for this tree are:
+
+| Component | Where | License / condition |
+|---|---|---|
+| [FlowHMR](https://github.com/flowhmr/flowhmr) | `third_party/FlowHMR/` | Apache-2.0 ([LICENSE](third_party/FlowHMR/LICENSE)) |
+| [Kimodo MotionCorrection](https://github.com/nv-tlabs/kimodo) | `third_party/KimodoMotionCorrection/` | Apache-2.0 ([LICENSE](third_party/KimodoMotionCorrection/LICENSE)) |
+| [OSNet](https://github.com/KaiyangZhou/deep-person-reid) | `third_party/OSNet/` | MIT ([LICENSE](third_party/OSNet/LICENSE)) |
+| [Eigen](https://eigen.tuxfamily.org/) | `third_party/eigen/` | MPL2 ([COPYING.MPL2](third_party/eigen/COPYING.MPL2)) |
+| [SAM 3D Body](https://github.com/facebookresearch/sam-3d-body) / [Fast SAM 3D Body](https://github.com/yangtiming/Fast-SAM-3D-Body) | vendored under FlowHMR | SAM License; the fork's own contributions are MIT |
+| [DINOv3](https://github.com/facebookresearch/dinov3) | vendored under FlowHMR | DINOv3 License |
+| [VGGT-Omega](https://huggingface.co/facebook/VGGT-Omega) | vendored under FlowHMR | FAIR Noncommercial Research License |
+| [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) | vendored under FlowHMR | Apache-2.0 |
+| [HaMeR](https://github.com/geopavlakos/hamer) | via the export chain | MIT source; weights keep provider terms |
+| [Ultralytics YOLO](https://www.ultralytics.com/license) | detector graph | AGPL-3.0 by default, or a separate provider agreement |
+| SMPL / SMPL-X / SMPL-H / MANO | not bundled | registered body models; obtain under your own agreement, no public redistribution |
+
+**Weights are not in this repository, and a release is not automatically
+distributable.** Redistributing a build means satisfying each of the terms above
+at once: the AGPL-3.0 detector, the noncommercial-research weights (SAM 3D Body,
+DINOv3, VGGT-Omega), and the registered body models all constrain a combined
+distribution in different ways. The MIT grant here resolves none of that, and
+keeping a component in a separate process does not change its license. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the retained notices and
+provider terms.
+
 ## Installed layout
 
 `build.cmd` (Windows) or `build.sh` (Linux) lays the application out in `dist/`.

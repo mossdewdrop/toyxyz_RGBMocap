@@ -64,9 +64,24 @@ copying the snapshot to the right place before running anything.
 ```
 
 **The interpreter.** Use the reference tree's `.venv`; `convert.py` finds
-`<tree>/.venv/bin/python*` or `.venv/Scripts/python.exe` automatically. It needs
-`torch`, `onnx`, `onnxruntime` (CPU is enough), `onnxconverter-common`,
-`ultralytics` for YOLO and `opencv-python` for the SAM fixture.
+`<tree>/.venv/bin/python*`, `.venv/Scripts/python.exe`, or the same one level up
+(the layout where the venv sits beside the reference tree) automatically. It is
+not a stock interpreter: it needs `torch`, `onnx`, `onnxruntime` (CPU is enough),
+`onnxconverter-common`, `ultralytics` for YOLO and `opencv-python` for the SAM
+fixture. `--python PATH` overrides the search, and `PYTHONPATH` is inherited, so
+an overlay-based runtime works too.
+
+On the Windows development tree the pinned runtimes (`runtime\` plus the
+`runtime_*` overlays) carry torch but **not** `onnx` or `onnxconverter-common`,
+so the exports are currently run on the Linux box with the project `.venv`:
+
+```sh
+cd <reference>
+.venv/bin/python native_engine/export/convert.py torch --tree .
+```
+
+To convert on Windows, add those two packages to a copy of the torch overlay
+first; do not install them into the shared runtime.
 
 **`RGB_MOCAP_SKIP_RUNTIME_CHECK=1`.** `mocap.runtime_registry` validates a pinned
 interpreter path and patch version for each profile. The exports deliberately run
