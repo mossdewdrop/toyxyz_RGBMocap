@@ -1,11 +1,20 @@
 # RGB MoCap — native C++ engine
 
 Turns a video into editable human animation. The whole application is C++: a
-browser front end served on loopback by `mocap_server`, and a set of ONNX
-Runtime services that run the FlowHMR reconstruction, motion correction and
-export chain. One source tree builds for Windows and Linux. No Python is needed at run time — the one exception is the optional
-Blender project export, which runs scripts inside Blender's own interpreter (see
+browser front end served by `mocap_server` (loopback by default), and a set of
+ONNX Runtime services that run the FlowHMR reconstruction, motion correction and
+export chain. One source tree builds for Windows and Linux. No Python is needed
+at run time — the one exception is the optional Blender project export, which
+runs scripts inside Blender's own interpreter (see
 [Blender integration](#blender-integration)).
+
+> **Scope: only the FlowHMR path is ported.** This tree implements one
+> reconstruction pipeline end to end — FlowHMR with its detection, VGGT camera,
+> SAM body/hand features, HaMeR finger pass, motion correction and BVH/FBX export.
+> The upstream models ExMR, GVHMR, MAMMA, PromptHMR and PEAR, and the add-ons HTD
+> Refine, FootMR and HandFlow, are not part of this port; the workspace keeps
+> their controls in place, disabled, with a translated note. See
+> [What is not ported](#what-is-not-ported).
 
 ## Origin and provenance
 
@@ -21,13 +30,50 @@ replacing the Python runtime with C++ and ONNX Runtime.
 | This tree | the native C++ port, maintained as the clean release build |
 | Development copy | a separate working tree of the same code, used for day-to-day testing; it holds the upstream clone, the local runtimes and the model store, none of which belong in a release |
 | Reference implementation | `_legacy_python/` — a copy of the upstream application, kept only for the parity checks in `native_engine/tools/check_*_cpp.py`. Nothing in it runs in the shipped application |
-| Model weights | not in this repository. They are converted from the upstream checkpoints by `native_engine/export/`, see [docs/model-conversion.md](docs/model-conversion.md) |
+| Model weights | none in this repository — obtain each one yourself and convert it, see [Models are not shipped](#models-are-not-shipped) |
 
 What is inherited from upstream: the reconstruction, correction, retargeting and
 export algorithms; the browser UI and its behaviour; the third-party research
 code under `third_party/`; and the pretrained weights the ONNX graphs are
 converted from. What this fork adds: the C++ engine and services, the ONNX graph
 export and the rewrites that make it fast, and the native packaging.
+
+## Why this fork exists
+
+The upstream application is a desktop tool: a Qt window that drives Python
+workers. This fork re-cuts the same pipeline for a machine that other machines
+and other people reach.
+
+- **A server instead of a window.** `mocap_server` owns the projects, the job
+  queue and the pipeline; it can bind a LAN or loopback address, run headless on
+  a workstation with the GPU, and keep working while the page is closed. There is
+  no desktop shell to port and no Qt dependency in the build.
+- **An HTTP/JSON API for everything the page can do.** The workspace is an API
+  client, not a special case: upload, options, stages, takes, hands, correction,
+  export, preview, models and jobs are ordinary endpoints
+  (see [Serving over HTTP](#serving-over-http)). Anything the browser can do, a
+  script can do.
+- **A static web front end instead of a native UI.** `web/` is plain HTML, CSS
+  and JavaScript served from the installation, with no build step and no
+  framework runtime. The layout, the timeline editing, the viewport renderer and
+  the eight translations follow the original window, so nothing has to be
+  relearned.
+- **No Python at run time.** The reconstruction, correction, retargeting and
+  export code runs in C++ against ONNX Runtime graphs. Nothing in the installation
+  is an interpreter or a package tree: the desktop build's three runtimes
+  (≈ 1.7 GB) and its 4.8 GB torch overlay have no counterpart here, and no stage
+  pays an interpreter import (`import torch` alone is 0.96 s on a current
+  workstation). The only remaining interpreter is Blender's own, and only when a
+  portable `.blend` bundle is requested.
+- **Native numerics on the same graphs.** Every network is converted once, the
+  graph is rewritten where ONNX Runtime leaves performance on the table, and the
+  services keep the GPU busy with pipelined frames; see
+  [Performance](#performance) for what that measures to.
+
+The costs are stated plainly: converted ONNX graphs are a user step (none are
+shipped here), the engine needs the CUDA build of ONNX Runtime, and the
+non-FlowHMR models, the desktop import/retarget workflow and a native window are
+not part of this tree.
 
 ## Licensing
 
@@ -98,6 +144,35 @@ server prints its URL and `--root` defaults to the folder that contains
 `MOCAP_PORT` in `.env` decide the bind address and port, which is how a server on
 a LAN machine is published (see [docs/configuration.md](docs/configuration.md)).
 
+## Serving over HTTP
+
+One process serves both the page and the API: `bin/mocap_server --root dist`.
+It listens on loopback by default; `MOCAP_LISTEN` and `MOCAP_PORT` in `.env`
+publish it to a LAN or behind a reverse proxy (recipes in
+[docs/configuration.md](docs/configuration.md)). The API is plain JSON over
+HTTP with no authentication layer of its own — put it behind your own proxy or
+VPN before exposing it.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/health` | version, execution provider and readiness probe |
+| `GET /api/projects`, `POST /api/projects` | list projects; upload a clip and create one |
+| `GET/DELETE /api/projects/<ref>` | manifest, and retire a project (moved to `.trash`); `<ref>` is an id or `<id>/takes/<window>` |
+| `POST /api/projects/<id>/{open,copy,trim,workspace}` | workspace selection, project copy, take trimming, served workspace files |
+| `POST /api/projects/<id>/{person,take}` | follow a different actor; select or create a take |
+| `GET/POST /api/projects/<id>/{contacts,correction,hands,options}` | timeline contacts, correction settings, the HaMeR switch, FlowHMR options — each reads and writes the same resource |
+| `POST /api/projects/<id>/{export,preview}` | BVH/FBX export; preview video encode |
+| `GET /api/projects/<id>/{log,people/<n>/thumbnail.png,blend.zip}` | run log, person stills, the portable Blender bundle |
+| `GET/POST /api/jobs`, `DELETE /api/jobs/<id>` | start a chain (optionally from a stage), poll, cancel |
+| `GET /api/models`, `GET /api/assets` | model store status; clips, assets and settings |
+| `GET/POST /api/settings`, `POST /api/shutdown` | `.env` settings; clean shutdown |
+
+A job names the project and the stage to start from (`people`, `detect`,
+`flowhmr`, `hands`, `correct`, `export`, `blend`); the server runs the chain in
+order and reports progress per stage, so a caller polls one resource instead of
+orchestrating stages. Jobs are queued one at a time — two chains would need two
+sets of GPU services at once.
+
 ## What the app does
 
 The page is one project per window, laid out like the desktop original: a File/Help
@@ -166,7 +241,7 @@ failed run can be resumed instead of restarted. One run happens at a time: a job
 started while another is running waits in the queue, because two chains would
 need two sets of GPU services at once.
 
-## Requirements
+## Requirements and dependencies
 
 - 64-bit Windows 10/11 or a current Linux distribution, and a compatible NVIDIA
   GPU with a current driver.
@@ -188,6 +263,26 @@ need two sets of GPU services at once.
 - Visual Studio 2022 with the C++ desktop workload (Windows), or GCC/Clang, and
   CMake 3.20 or newer.
 
+### Third-party dependencies at a glance
+
+| Dependency | Needed for | Where it comes from |
+|---|---|---|
+| ONNX Runtime, CUDA execution provider | build and run | you supply the package (`sdk/onnxruntime/` or `ORT_DIR`) |
+| CUDA runtime, cuDNN | run | your driver installation |
+| Media Foundation | run on Windows | part of the OS |
+| ffmpeg, libavcodec / libavformat / libavutil / libswscale | build and run on Linux | the distribution |
+| Eigen (MPL2) | build — sparse algebra in the correction solver | vendored in `third_party/eigen` |
+| Kimodo MotionCorrection (Apache-2.0) | build — the trajectory solver, linked as a static library | vendored in `third_party/KimodoMotionCorrection` |
+| FlowHMR and its vendored research code — SAM 3D Body, Fast SAM 3D Body, DINOv3, VGGT-Omega, YOLOX | conversion and parity checks only; the engine loads the converted graphs | vendored in `third_party/FlowHMR` |
+| OSNet (MIT) | the ReID exporter | vendored in `third_party/OSNet` |
+| Blender | optional, run time | your own Blender install; only for portable `.blend` bundles |
+| torch, onnx, onnxconverter-common, ultralytics, opencv-python | conversion only | a separate environment on the conversion machine (see [Models are not shipped](#models-are-not-shipped)) |
+
+Nothing in the run-time path imports Python, links torch or ships a CUDA
+toolkit. Licences and the redistribution conditions of the weights and the
+vendored research code are in [Licensing](#licensing) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Build
 
 ```cmd
@@ -204,11 +299,115 @@ executable loads it from its own folder (on Linux the executables also carry an
 found. Both scripts also take `--target`, `--prefix`, `--build-dir` and
 `--clean`; [docs/build.md](docs/build.md) is the full guide.
 
-Model files are not built — see [docs/model-conversion.md](docs/model-conversion.md).
-Put them in `models/` as shown above. On Windows the install step links each
-`models/<name>` folder that already exists beside the source tree, so a
+Model files are not built and not shipped — see
+[Models are not shipped](#models-are-not-shipped). On Windows the install step
+links each `models/<name>` folder that already exists beside the source tree, so a
 development tree with the graphs in place produces a runnable `dist/` without
 copying them; `-DMOCAP_LINK_MODELS=OFF` turns that off.
+
+## Models are not shipped
+
+**This repository contains no model weights of any kind** — neither the source
+checkpoints nor the converted ONNX graphs. Every network the engine loads is
+something you obtain and convert yourself, because none of these weights may be
+redistributed here:
+
+| What you need | Where it comes from | Used for |
+|---|---|---|
+| FlowHMR checkpoint + config | the upstream FlowHMR release | the motion denoiser |
+| SAM 3D Body (or Fast SAM 3D Body) checkpoint | the provider's release | body/hand features, MHR parameters |
+| VGGT-Omega 512 | the provider's release | scene camera |
+| HaMeR checkpoint + MANO mean parameters | the HaMeR release | the finger pass |
+| YOLOv8x, OSNet x0.25 | the Ultralytics / deep-person-reid releases | detection and re-identification |
+| SMPL-H neutral, MANO right | registration at the provider's site | body surface and finger model |
+
+Each of those keeps its own licence; check the terms before you rely on a
+converted store (see [Licensing](#licensing) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+
+Conversion is one offline pass, driven from this tree:
+
+```sh
+python3 native_engine/export/convert.py all --tree ../torchref
+```
+
+`--tree` points at a reference checkout that holds the upstream Python
+implementation, the source weights and a torch environment; `convert.py` copies
+its exporter snapshot into that tree, runs the exports in order, rewrites the
+graphs the engine needs, installs the result into `models/` and checks what will
+actually load. The engine refuses to start a chain without the graphs and names
+the missing file, so a half-converted store fails loudly instead of silently.
+[docs/model-conversion.md](docs/model-conversion.md) is the full guide: the
+per-graph list, the pinned exporter versions, the rewrites (fused attention,
+the Atan/Asin replacement, fp16 backbones), the TensorRT caches and the numerics
+each step costs.
+
+Two practical notes: conversion needs `torch`, `onnx`, `onnxconverter-common`,
+`ultralytics` and `opencv-python`, which is a heavier environment than the engine
+itself ever needs; and the converted store is larger than the checkpoints it came
+from (see [Footprint](#footprint)), so budget disk on the conversion machine, not
+on the serving machine.
+
+## Performance
+
+Single-run observations, not a benchmark suite: one 1080p clip per table, page
+cache warm, one RTX 4090 24 GB, the same tracking boxes for both sides, and the
+reference run is the upstream Python pipeline on torch 2.14.1 + CUDA 13. Stage
+times are wall clock for the whole stage, so each row carries its own model or
+checkpoint load; they are end-to-end stage costs, not kernel benchmarks.
+
+### Motion chain, 300-frame clip, no TensorRT caches
+
+| Stage | Reference (Python + torch) | This engine |
+|---|---:|---:|
+| VGGT scene camera, 101 views | 17.6 s | 23.0 s |
+| SAM body and hand features, 300 frames | 25.0 s | 47.3 s |
+| FlowHMR denoise (20 Euler steps) + decode | 6.5 s, 4.6 s of it checkpoint load | 2.4 s, with the graph load overlapped by the camera stage |
+| HaMeR finger pass, both hands × 300 frames | 10.1 s | 4.3 s |
+| chain without the finger pass | ≈ 49 s | ≈ 73 s |
+| chain with the finger pass | ≈ 59 s | ≈ 77 s |
+
+What the rows say, without rounding in the fork's favour:
+
+- The finger pass is the native win (2.3×), and the Euler integration itself is
+  at parity (1.9 s of stepping on the torch side once its load is excluded).
+- The SAM graph is where the native path trails by default: the torch fast-SAM
+  path batches frames more aggressively than the fused service. With the opt-in
+  caches below, the same stage drops below the torch cost.
+- The VGGT camera stays roughly 1.3× slower; the vendored attention export is the
+  remaining gap, and `docs/sam-batch-reexport.md` records what was tried.
+
+### With the opt-in TensorRT fp16 caches, 1000-frame clip
+
+| Stage | This engine | Reference |
+|---|---:|---:|
+| people (detect + track) | 13 s | not measured |
+| scene camera | 11.2 s | not measured |
+| SAM features | 69.7 s (≈ 70 ms/frame) | ≈ 83 ms/frame observed in the 300-frame run above |
+| HaMeR finger pass | 8 s | not measured |
+| whole chain (people → export) | 120 s | 111 s for the reference's corresponding FlowHMR stage |
+
+The caches are built at first run from the same graphs; the cost is numeric
+noise. Two runs of the unmodified chain differ by a median 0.062° in the exported
+rotations (p99 1.0°, max 7.3°); fp32 against fp16 differs by 0.155° (p99 2.7°,
+max 32°). Set `SAM_TENSORRT=0 HAMER_TENSORRT=0 DETECTOR_TENSORRT=0` for the
+strictest numbers. The whole chain figure comes from the optimization pass on
+this clip, which started at 479 s — the wins there were graph rewrites and
+pipelining, not the GPU; [docs/sam-batch-reexport.md](docs/sam-batch-reexport.md)
+has the record.
+
+### Footprint
+
+| Component | Upstream desktop app | This engine |
+|---|---|---|
+| Interpreter and packages | `runtime` + `runtime_flow` + `runtime_gui` ≈ 1.7 GB, plus a 4.8 GB torch overlay for the tools that still need it | none |
+| Application code and libraries | ≈ 0.7 GB (the native services under `native_engine/gpu_run`) | `bin/` 656 MB + `engine/` 664 MB + `web/` 0.5 MB + `data/` 11 MB ≈ 1.33 GB, of which 674 MB is the ONNX Runtime CUDA provider, carried next to each executable |
+| Model store | source checkpoints ≈ 11.8 GB (FlowHMR 8.6 GB, HaMeR 3.2 GB) | converted graphs ≈ 15 GB (SAM 5.2, VGGT 4.5, HaMeR 2.7, FlowHMR 1.85, YOLO 0.26, SMPL-H 0.08) |
+| Per-stage startup | an interpreter import before any work — `import torch` alone is 0.96 s on this machine | a service process; the graphs load once per resident service, not once per stage |
+
+A development store that also keeps fp32 graph backups, the alternate VGGT
+graph and the TensorRT caches reaches about 47 GB; none of that is needed on the
+serving machine beyond the graphs the engine loads.
 
 ## Source map
 

@@ -5,6 +5,13 @@ ONNX graphs (plus a few data files and TensorRT engine caches) that the C++
 services load. This document is the guide to that conversion: what to produce,
 how to produce it, how to check it, and what must not be changed.
 
+**No model files are provided here** — not the converted graphs and not the
+source checkpoints. Obtain each network from its own provider, under that
+provider's terms (the table in [What the engine loads](#what-the-engine-loads)
+and the rights summary in the repository README list which ones), then run the
+conversion yourself. A build without a converted store starts, serves the page
+and reports the missing graph instead of running a chain.
+
 - [What the engine loads](#what-the-engine-loads)
 - [Prerequisites](#prerequisites)
 - [Quick start](#quick-start)

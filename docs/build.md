@@ -131,7 +131,8 @@ dist/
   log/       one file per start
 ```
 
-Model files are **not** built — see [model-conversion.md](model-conversion.md).
+Model files are **neither built nor shipped**: obtain each checkpoint under its
+own terms and convert it yourself, see [model-conversion.md](model-conversion.md).
 On Windows the install step links each `models/<name>` folder that already exists
 beside the source tree, so a development tree produces a runnable `dist/`
 without copying multi-gigabyte graphs; `-DMOCAP_LINK_MODELS=OFF` turns that off.
