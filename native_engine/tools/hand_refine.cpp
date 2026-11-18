@@ -69,11 +69,14 @@ bool usable(const float* box, int width, int height) {
     return clipped_x * clipped_y >= 0.1 * size_x * size_y;
 }
 
-// The left hand is mirrored into the crop, so its rotation comes back mirrored.
+// The left hand is mirrored into the crop, so every joint comes back mirrored.
 void unmirror(float* rotation) {
-    // diag(-1, 1, 1) * R * diag(-1, 1, 1): flip the first row and column.
-    for (int column = 0; column < 3; ++column) rotation[column] = -rotation[column];
-    for (int row = 0; row < 3; ++row) rotation[row * 3] = -rotation[row * 3];
+    for (int finger = 0; finger < kFingersPerSide; ++finger) {
+        float* matrix = rotation + finger * 9;
+        // diag(-1, 1, 1) * R * diag(-1, 1, 1): flip the first row and column.
+        for (int column = 0; column < 3; ++column) matrix[column] = -matrix[column];
+        for (int row = 0; row < 3; ++row) matrix[row * 3] = -matrix[row * 3];
+    }
 }
 
 }  // namespace
