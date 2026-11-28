@@ -1522,7 +1522,24 @@ in isolation (`LeftUpLeg/LeftLeg/LeftFoot` on `jnt_007/009/011`, right on `008/0
 spine slots is exactly the class of error that shifts a body's height, and it should be settled
 before the leg transfer is blamed.
 
-**So the retarget's leg mapping is suspect and no sole gate can be set until it is understood**
+**The legs do not reproduce the source's flexion.** Comparing hip-to-ankle extension frame by
+frame (source scaled by 0.8168, character measured from `Hips` to `LeftFoot`):
+
+| frame | source, scaled | character |
+|---:|---:|---:|
+| 0 | 0.5704 | 0.5219 |
+| 2 | 0.5744 | 0.5748 |
+| 4 | 0.5640 | 0.6132 |
+| 6 | 0.6198 | 0.6360 |
+| 8 | 0.6717 | 0.6500 |
+| 11 | 0.6940 | 0.6687 |
+
+The source's extension dips (0.570 → 0.564) and then recovers to 0.694; the character's rises
+**monotonically** from 0.522 to 0.669 and never dips. So the transfer is not reproducing the
+knee flexion — it under-extends early and over-extends late, which is what lifts the feet off
+the floor rather than placing them on it.
+
+**So the retarget's leg transfer is wrong and no sole gate can be set until it is understood**
 — a ≤ 2 mm threshold against a take that floats a third of a metre would be measuring nothing.
 The probe is `probe_retarget_soles.py` in this session's scratch, deliberately not in the suite.
 
