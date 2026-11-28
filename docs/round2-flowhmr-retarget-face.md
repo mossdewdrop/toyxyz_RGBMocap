@@ -1347,22 +1347,23 @@ its cuDNN selection is equally per-process — so paying that for bit-equality w
 port slower than the thing it replaces in exchange for a property the product never had. What
 the pipeline needs is a stable *gate*, and the seam gives that without taxing a run.
 
-**The other services are not pinned, and the measurement says the plan is not their problem.**
-Three runs of the stage built on SAM — `flowhmr_project` on private copies — move the hand boxes
-it writes by **0.016–0.029 px**, two orders of magnitude below a pixel and a hundred times below
-the 3.3 px median difference this tree already carries against the reference recording. The whole
-reconstruction moves with them: `flow_prediction`'s `rot6d` differs by up to **5.8e-3** (about
-0.33°) and `trans` by **1.2 mm**, on every joint rather than only the hands.
+**The drift is SAM, and it is not the plan.** `sam_tokens` on *identical* frames and boxes, run
+twice: `tokens` differ by **0.54**, `hand_boxes` by **0.026 px**, `hips` by 6.1e-5 and `cam_t` by
+1.9e-4. The input is not the variable — three `video_probe` decodes of the clip are bit-identical,
+0 of 74,649,600 samples differing — so the inference is. It is not the cuDNN plan either: pinning
+it in the denoise service, and then in SAM's CUDA provider as well, left the spread unchanged
+(4.8e-3 with the denoise step pinned, 8.5e-3 with all three), so those two knobs were reverted
+rather than shipped as a fix that fixes nothing. Nor is it a backend fallback: `backbone.onnx` is
+the one SAM graph that cannot be captured, and it says so identically on every run.
 
-It is **not** the cuDNN plan. Pinning the plan in the denoise service, and then in SAM's CUDA
-provider as well, left the same spread — 4.8e-3 with the denoise step pinned, 8.5e-3 with all
-three — and the hand boxes still differed. Those knobs were removed again rather than shipped as
-a fix that fixes nothing. VGGT, by contrast, is exact: three runs of `vggt_camera` on the same
-frames give **0.000e+00** on every field of the camera artifact.
-
-So the pipeline is reproducible at the camera and not at the motion, the cause of the second is
-**open**, and the detector stays the one stage where a fixed plan demonstrably worked — because
-there the variation was ~1 px and flipped whole detections.
+What carries the drift downstream is the tokens: the FlowHMR prediction moves by 5.8e-3 in
+`rot6d` (about 0.33°) and 1.2 mm in `trans`, on every joint rather than only the hands. So this
+pipeline reproduces exactly at the decode and at the camera — three `vggt_camera` runs give
+0.000e+00 on every field — and drifts from SAM onwards, at a scale that changes no crop and no
+contact but does mean the same clip does not give the same animation twice. Which kernel
+accumulates in a varying order is **open**; the three runs of the stage it was measured through
+move the hand boxes by 0.016–0.029 px, two orders of magnitude below a pixel and a hundred times
+below the 3.3 px median this tree already carries against the reference recording.
 
 What this leaves open, and it is the honest part: our hand crops genuinely differ from the
 reference's on some frames, and HaMeR crops with them. Nothing today establishes which of the
