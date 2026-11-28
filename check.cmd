@@ -62,7 +62,17 @@ if not "%~1"=="" (
 
 set "FAILED="
 set "RAN=0"
+rem The C++ port's own checks.
 for %%F in ("%HERE%\native_engine\tools\check_*_cpp.py") do (
+    set /a RAN+=1
+    echo === %%~nxF
+    "%PYTHON%" "%%F"
+    if errorlevel 1 set "FAILED=!FAILED! %%~nxF"
+)
+rem The checks that drive Blender to read back what the export wrote. They skip when no
+rem Blender is configured, so a machine without one still runs the suite; where one is
+rem present they are the only thing that runs the shipped scripts at all.
+for %%F in ("%HERE%\native_engine\tools\check_*_import.py") do (
     set /a RAN+=1
     echo === %%~nxF
     "%PYTHON%" "%%F"

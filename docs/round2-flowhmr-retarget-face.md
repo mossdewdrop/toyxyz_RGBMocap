@@ -1486,7 +1486,8 @@ New:
 | `check_one_euro_cpp.py` | seed, noise reduction, wider band reaches a step sooner, reseed after a gap, determinism |
 | `check_face_bones_cpp.py` | 169-bone hierarchy, neutral rest, FK round-trip (bone table + drives already gated) |
 | `check_face_points_cpp.py` | schema, frame alignment, LINEAR keys |
-| `check_blender_scripts_version.py` | every shipped script runs on Blender 4.5 **and** 5.1 |
+| `check_face_points_import.py` | the shipped importer in Blender: 20 named empties, one key per frame, LINEAR, frame 0 on `rest × scale`, idempotent. **Run by `check.cmd` since 2026-11-28** — it used to exist and be documented while nothing ever executed it. Verified on Blender 5.0, which is the newer-than-shipped case the version risk is about |
+| `check_blender_scripts_version.py` | **not written.** The promise was "every shipped script runs on Blender 4.5 *and* 5.1"; what exists is one importer verified on one newer Blender (5.0). The risk below therefore has a partial mitigation, not the stated one |
 
 ### Risks
 
@@ -1509,9 +1510,11 @@ New:
 
 ## Where the round stands (2026-11-28)
 
-`check.cmd`: **99 checks, all passing**, on the source in this commit; `dist/` is installed
+`check.cmd`: **100 checks, all passing**, on the source in this commit; `dist/` is installed
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
-the front end is `dist/bin/mocap_server.exe`).
+the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
+existed and was documented but had never been executed by anything until it was wired in on
+2026-11-28 — it passes on Blender 5.0 and skips cleanly where no Blender is configured.
 
 | Track | State |
 |---|---|
