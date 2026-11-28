@@ -140,7 +140,7 @@ add_executable(vggt_camera tools/vggt_camera.cpp src/artifacts.cpp src/services.
 # The whole FlowHMR chain for one person, streamed from the project.
 add_executable(flowhmr_project tools/flowhmr_project.cpp src/artifacts.cpp src/services.cpp
                src/vggt.cpp src/image.cpp src/flow_decode.cpp src/gpu.cpp src/project.cpp
-               src/vram.cpp)
+               src/vram.cpp src/camera_refine.cpp)
 target_link_libraries(flowhmr_project PRIVATE video_reader)
 # The people stage: detect, track, encode appearance, reconnect ids.
 add_executable(people_stage tools/people_stage.cpp src/artifacts.cpp src/services.cpp
@@ -175,7 +175,54 @@ add_executable(export_flow tools/export_flow.cpp src/artifacts.cpp src/smpl.cpp 
                src/export_bvh.cpp src/bvh.cpp src/source_animation.cpp src/smoothing.cpp
                src/surface_roll.cpp src/source_surface.cpp src/correction.cpp src/banded.cpp
                src/correction_settings.cpp src/foot_contacts.cpp src/biped_bvh.cpp
-               src/bvh_edit.cpp src/bvh_symmetric.cpp src/fbx_writer.cpp)
+               src/bvh_edit.cpp src/bvh_symmetric.cpp src/fbx_writer.cpp src/fbx_frames.cpp)
+# Semantic slot inference for an imported character rig (geometry, not names).
+add_executable(rig_infer tools/rig_infer.cpp src/rig_map.cpp)
+# Character rig import as a stage: Blender writes the descriptor, this validates it.
+add_executable(rig_import tools/rig_import_stage.cpp src/rig_map.cpp src/blender.cpp)
+# Face parameters from a MediaPipe landmark set.
+add_executable(face_params_probe tools/face_params_probe.cpp src/face_params.cpp
+               src/artifacts.cpp)
+# The One Euro filter the face parameters are smoothed with.
+add_executable(one_euro_probe tools/one_euro_probe.cpp src/one_euro.cpp)
+# Driver points: the face layer's second sink.
+add_executable(face_points_probe tools/face_points_probe.cpp src/face_points.cpp
+               src/face_bones.cpp src/face_params.cpp src/artifacts.cpp)
+# The background rotation fit behind "Refine Camera Rotation".
+add_executable(camera_refine_probe tools/camera_refine_probe.cpp
+               src/camera_refine.cpp src/artifacts.cpp)
+# The pipeline pass: decode a project's clip at a bounded width and refine its camera.
+add_executable(refine_camera tools/refine_camera.cpp src/camera_refine.cpp src/artifacts.cpp)
+target_link_libraries(refine_camera PRIVATE video_reader)
+# Expression bones from a parameter set.
+add_executable(face_bones_probe tools/face_bones_probe.cpp src/face_bones.cpp
+               src/face_params.cpp)
+# The face stage: the landmarker graph over each frame's tracked box, the parameters
+# from those landmarks, per-person `face_params.npz`.
+add_executable(face_track tools/face_track.cpp src/face_params.cpp src/one_euro.cpp
+               src/artifacts.cpp src/services.cpp)
+target_link_libraries(face_track PRIVATE video_reader)
+target_include_directories(face_track PRIVATE "${ORT_DIR}/include")
+target_link_directories(face_track PRIVATE "${ORT_DIR}/lib")
+target_link_libraries(face_track PRIVATE onnxruntime)
+if(WIN32)
+    add_custom_command(TARGET face_track POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_DIR}/bin/onnxruntime.dll" "$<TARGET_FILE_DIR:face_track>/")
+else()
+    set_target_properties(face_track PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+    file(GLOB ORT_SHARED ${ORT_RUNTIME_GLOB})
+    foreach(library ${ORT_SHARED})
+        add_custom_command(TARGET face_track POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${library}"
+                    "$<TARGET_FILE_DIR:face_track>/")
+    endforeach()
+endif()
+# Source take onto a character rig: rotation transfer, root scaling, BVH on its own
+# hierarchy.
+add_executable(retarget_rig tools/retarget_rig.cpp src/rig_map.cpp src/bvh.cpp
+               src/mixamo.cpp src/fbx_writer.cpp src/fbx_frames.cpp src/artifacts.cpp
+               src/face_bones.cpp src/face_params.cpp)
 # BVH writer probe.
 add_executable(bvh_probe tools/bvh_probe.cpp src/bvh.cpp)
 # Character Studio naming and ZXY re-encoding for 3ds Max Biped.
@@ -263,7 +310,7 @@ add_executable(image_probe tools/image_probe.cpp src/artifacts.cpp src/image.cpp
 add_executable(mocap_server src/server.cpp src/scene_floor.cpp src/project.cpp
                src/foot_records.cpp src/foot_contacts.cpp src/gpu.cpp src/vram.cpp
                src/artifacts.cpp src/services.cpp src/transcode.cpp src/placement.cpp
-               src/blender.cpp src/dotenv.cpp)
+               src/blender.cpp src/dotenv.cpp src/rig_map.cpp)
 target_link_libraries(mocap_server PRIVATE video_reader)
 if(WIN32)
     target_link_libraries(mocap_server PRIVATE ws2_32 shell32)
@@ -277,17 +324,22 @@ endif()
 set(ENGINE_TARGETS
     detector_service reid_service pose_service sam_service flow_dit_service vggt_service
     hamer_service people_stage flowhmr_project correct_flow export_flow export_mesh
-    make_take hand_refine place_motion blend_bundle cuda_probe)
+    make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
+    face_track cuda_probe refine_camera)
 set(DEV_TARGETS
     runner attn_probe mhr_test check_artifacts check_smpl video_probe detect_video
     track_boxes reid_crops sam_tokens vggt_math vggt_camera identity_probe run_flowhmr
     mixamo_probe bvh_probe biped_probe correct_motion sole_probe correct_take
+    face_params_probe face_bones_probe face_points_probe one_euro_probe
+    camera_refine_probe
     project_probe image_probe fbx_probe hand_crop_probe preview_encode)
 
 install(TARGETS mocap_server RUNTIME DESTINATION bin)
 install(TARGETS ${ENGINE_TARGETS} RUNTIME DESTINATION engine)
 # The Blender scene builder runs inside Blender, so it travels as data.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/blend_export_scene.py" DESTINATION engine)
+# The character importer writes the rig descriptor the same way: inside Blender.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/rig_import.py" DESTINATION engine)
 option(MOCAP_INSTALL_DEV_TOOLS "Install the development probes next to the engine" ON)
 if(MOCAP_INSTALL_DEV_TOOLS)
     install(TARGETS ${DEV_TARGETS} RUNTIME DESTINATION engine)

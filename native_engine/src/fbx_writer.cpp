@@ -15,7 +15,8 @@ namespace {
 constexpr int kVersion = 7400;
 constexpr int64_t kTicks = 46186158000LL;
 constexpr double kPi = 3.14159265358979323846;
-constexpr int kSkeletonJoints = 52;
+// The take carries its own joint count: a character rig is written with the
+// same writer the 52-bone source export uses, so nothing here may assume 52.
 
 // The reference appends a NUL, a class tag byte and the class name to every
 // object name; the bytes are part of the format, not decoration.
@@ -281,20 +282,22 @@ Vec3 mat3_tvec(const double* matrix, const Vec3& vector) {
             matrix[2] * vector[0] + matrix[5] * vector[1] + matrix[8] * vector[2]};
 }
 
-const double* joint_transform(const std::vector<double>& frames, int frame, int joint) {
-    return frames.data() + (static_cast<size_t>(frame) * kSkeletonJoints + static_cast<size_t>(joint)) * 16;
+const double* joint_transform(const std::vector<double>& frames, int joints, int frame, int joint) {
+    return frames.data() + (static_cast<size_t>(frame) * static_cast<size_t>(joints) +
+                            static_cast<size_t>(joint)) * 16;
 }
 
 // The rotation part as a packed 3x3; the stored transforms carry a fourth row
 // and column, so they cannot be handed to the 3x3 helpers directly.
-void joint_rotation(const std::vector<double>& frames, int frame, int joint, double* out) {
-    const double* matrix = joint_transform(frames, frame, joint);
+void joint_rotation(const std::vector<double>& frames, int joints, int frame, int joint,
+                   double* out) {
+    const double* matrix = joint_transform(frames, joints, frame, joint);
     for (int row = 0; row < 3; ++row)
         for (int column = 0; column < 3; ++column) out[row * 3 + column] = matrix[row * 4 + column];
 }
 
-Vec3 joint_position(const std::vector<double>& frames, int frame, int joint) {
-    const double* matrix = joint_transform(frames, frame, joint);
+Vec3 joint_position(const std::vector<double>& frames, int joints, int frame, int joint) {
+    const double* matrix = joint_transform(frames, joints, frame, joint);
     return {matrix[3], matrix[7], matrix[11]};
 }
 
@@ -354,16 +357,16 @@ void continuous_angles(std::vector<std::array<double, 3>>& angles) {
 
 bool write(const std::string& path, const Take& take, std::string& error) {
     const int count = take.count;
+    const int joints = static_cast<int>(take.names.size());
     if (count < 1 || !std::isfinite(take.fps) || take.fps <= 0.0) {
         error = "invalid frame count or timing";
         return false;
     }
-    if (take.names.size() != kSkeletonJoints || take.parents.size() != kSkeletonJoints ||
-        take.parents[0] != -1) {
-        error = "expected a plain " + std::to_string(kSkeletonJoints) + "-bone hierarchy from Hips";
+    if (joints < 2 || take.parents.size() != take.names.size() || take.parents[0] != -1) {
+        error = "expected a hierarchy with one root first and a parent per bone";
         return false;
     }
-    for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+    for (int joint = 0; joint < joints; ++joint) {
         if (!ascii_name_ok(take.names[static_cast<size_t>(joint)])) {
             error = "invalid bone name";
             return false;
@@ -374,13 +377,13 @@ bool write(const std::string& path, const Take& take, std::string& error) {
             return false;
         }
     }
-    if (take.rest.size() != kSkeletonJoints || take.tip.size() != kSkeletonJoints ||
-        take.rest_frames.size() != kSkeletonJoints * 9 ||
-        take.display.size() != kSkeletonJoints * 9) {
+    if (take.rest.size() != joints || take.tip.size() != joints ||
+        take.rest_frames.size() != joints * 9 ||
+        take.display.size() != joints * 9) {
         error = "invalid rest dimensions";
         return false;
     }
-    if (take.frames.size() != static_cast<size_t>(count) * kSkeletonJoints * 16) {
+    if (take.frames.size() != static_cast<size_t>(count) * joints * 16) {
         error = "invalid frame dimensions";
         return false;
     }
@@ -393,7 +396,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
             error = "the motion is not finite";
             return false;
         }
-    for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+    for (int joint = 0; joint < joints; ++joint) {
         if (!orthonormal(&take.rest_frames[joint * 9]) || !orthonormal(&take.display[joint * 9])) {
             error = "invalid rest rotation";
             return false;
@@ -418,9 +421,9 @@ bool write(const std::string& path, const Take& take, std::string& error) {
     }
 
     // Rest data in each bone's own frame: what the node defaults carry.
-    std::vector<double> local_rest(kSkeletonJoints * 9);
-    std::vector<double> source_offsets(kSkeletonJoints * 3);
-    for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+    std::vector<double> local_rest(joints * 9);
+    std::vector<double> source_offsets(joints * 3);
+    for (int joint = 0; joint < joints; ++joint) {
         const int parent = take.parents[static_cast<size_t>(joint)];
         if (parent < 0) {
             std::memcpy(&local_rest[static_cast<size_t>(joint) * 9],
@@ -461,7 +464,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
     objects.push_back(std::move(rig_model));
     link(900, 0, "");
 
-    for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+    for (int joint = 0; joint < joints; ++joint) {
         const int parent = take.parents[static_cast<size_t>(joint)];
         Element model = element("Model");
         add_i64(model.props, 1000 + joint);
@@ -495,11 +498,11 @@ bool write(const std::string& path, const Take& take, std::string& error) {
     }
 
     // Leaf markers keep the terminal lengths an importer would otherwise lose.
-    std::vector<bool> has_children(kSkeletonJoints, false);
-    for (int joint = 1; joint < kSkeletonJoints; ++joint)
+    std::vector<bool> has_children(joints, false);
+    for (int joint = 1; joint < joints; ++joint)
         if (take.parents[static_cast<size_t>(joint)] >= 0)
             has_children[static_cast<size_t>(take.parents[static_cast<size_t>(joint)])] = true;
-    for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+    for (int joint = 0; joint < joints; ++joint) {
         if (has_children[static_cast<size_t>(joint)]) continue;
         Element marker = element("Model");
         add_i64(marker.props, 3000 + joint);
@@ -540,7 +543,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
         scene.children.push_back(element("Matrix"));
         scene.children.back().props = std::move(identity_values);
         nodes.push_back(std::move(scene));
-        for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+        for (int joint = 0; joint < joints; ++joint) {
             // M row-major; the file stores the column-major flattening of M.
             double values[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             for (int row = 0; row < 3; ++row)
@@ -657,10 +660,14 @@ bool write(const std::string& path, const Take& take, std::string& error) {
     for (int row = 0; row < 3; ++row)
         for (int column = 0; column < 3; ++column)
             transform_rotation[row * 3 + column] = transform[row * 4 + column];
-    for (int joint = 0; joint < kSkeletonJoints; ++joint) {
+    for (int joint = 0; joint < joints; ++joint) {
         const int parent = take.parents[static_cast<size_t>(joint)];
         const double* display = &take.display[static_cast<size_t>(joint) * 9];
+        const bool moving = joint < static_cast<int>(take.translate.size()) &&
+                            take.translate[static_cast<size_t>(joint)] != 0;
         std::vector<double> locals(static_cast<size_t>(keys) * 9, 0.0);
+        std::vector<double> local_translation;
+        if (moving) local_translation.assign(static_cast<size_t>(keys) * 3, 0.0);
         const int offset = take.prepend_tpose ? 1 : 0;
         if (take.prepend_tpose) {
             // The first key is the straight-arm bind pose. The node carries the
@@ -678,7 +685,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
             translation.assign(static_cast<size_t>(keys) * 3, 0.0);
             for (int frame = 0; frame < count; ++frame) {
                 double frame_rotation[9];
-                joint_rotation(take.frames, frame, joint, frame_rotation);
+                joint_rotation(take.frames, joints, frame, joint, frame_rotation);
                 // The scene transform carries the motion and the bone's own display
                 // frame carries the axes an importer rebuilds: node world rotation
                 // = PreRotation * LclRotation = local_rest * (local_rest^T * local).
@@ -686,7 +693,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
                 mat3_mul(transform_rotation, frame_rotation, placed_rotation);
                 mat3_mul(placed_rotation, display,
                          &locals[static_cast<size_t>(frame + offset) * 9]);
-                const Vec3 position = joint_position(take.frames, frame, 0);
+                const Vec3 position = joint_position(take.frames, joints, frame, 0);
                 const Vec3 placed = mat3_vec(transform_rotation, position);
                 for (int axis = 0; axis < 3; ++axis)
                     translation[static_cast<size_t>(frame + offset) * 3 + static_cast<size_t>(axis)] =
@@ -699,8 +706,8 @@ bool write(const std::string& path, const Take& take, std::string& error) {
             const double* parent_display = &take.display[static_cast<size_t>(parent) * 9];
             for (int frame = 0; frame < count; ++frame) {
                 double joint_frame[9], parent_frame_rest[9];
-                joint_rotation(take.frames, frame, joint, joint_frame);
-                joint_rotation(take.frames, frame, parent, parent_frame_rest);
+                joint_rotation(take.frames, joints, frame, joint, joint_frame);
+                joint_rotation(take.frames, joints, frame, parent, parent_frame_rest);
                 // Both sides of the parent relation in the axes their nodes present:
                 // local = (parent_world * parent_display)^T * (joint_world * display).
                 double parent_world[9], joint_world[9];
@@ -709,11 +716,19 @@ bool write(const std::string& path, const Take& take, std::string& error) {
                 mat3_mul_transposed(parent_world, joint_world,
                                     &locals[static_cast<size_t>(frame + offset) * 9]);
                 // A committed take must hold each bone's offset in its parent.
-                const Vec3 child = joint_position(take.frames, frame, joint);
-                const Vec3 origin = joint_position(take.frames, frame, parent);
+                const Vec3 child = joint_position(take.frames, joints, frame, joint);
+                const Vec3 origin = joint_position(take.frames, joints, frame, parent);
                 const Vec3 actual = mat3_tvec(parent_world, {child[0] - origin[0],
                                                              child[1] - origin[1],
                                                              child[2] - origin[2]});
+                if (moving) {
+                    // This joint moves on purpose, so its offset is a track and not a check.
+                    for (int axis = 0; axis < 3; ++axis)
+                        local_translation[static_cast<size_t>(frame + offset) * 3 +
+                                          static_cast<size_t>(axis)] =
+                            actual[static_cast<size_t>(axis)];
+                    continue;
+                }
                 for (int axis = 0; axis < 3; ++axis)
                     if (std::abs(actual[static_cast<size_t>(axis)] -
                                  source_offsets[static_cast<size_t>(joint) * 3 + axis]) > 2e-5) {
@@ -745,6 +760,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
                     angles[static_cast<size_t>(frame)][static_cast<size_t>(axis)] * 180.0 / kPi;
 
         if (parent < 0) curves(joint, true, translation);
+        else if (moving) curves(joint, true, local_translation);
         curves(joint, false, degrees);
     }
 

@@ -23,6 +23,7 @@
 #include "../src/bvh_edit.h"
 #include "../src/bvh_symmetric.h"
 #include "../src/export_bvh.h"
+#include "../src/fbx_frames.h"
 #include "../src/fbx_writer.h"
 #include "../src/json.h"
 #include "../src/mixamo.h"
@@ -92,89 +93,6 @@ void measure_frames(const std::vector<double>& matrices, double& residual, doubl
 }
 
 using Vec3 = std::array<double, 3>;
-
-// Zero-roll +Y bone frame for one bone direction: `bone_overlay.reference_frame`.
-// Columns are the bone's axes, so `frame^T @ v` is `v` in the bone's own frame.
-// Blender builds imported edit bones this way, and a frame built from the animated
-// direction instead would discard the committed bone roll.
-void reference_frame(const Vec3& delta, double* out) {
-    for (int index = 0; index < 9; ++index) out[index] = 0.0;
-    out[0] = out[4] = out[8] = 1.0;
-    const double length =
-        std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
-    if (!(length > 1e-12)) return;
-    const double x = delta[0] / length;
-    const double y = delta[1] / length;
-    const double z = delta[2] / length;
-    const double transverse = std::hypot(x, z);
-    // The stable, symmetric reference used at the -Y singularity.
-    if (transverse <= 2.5e-4 && y < 0.0) {
-        out[0] = -1.0;
-        out[4] = -1.0;
-        return;
-    }
-    if (transverse < 1e-12) return;
-    const double axis[3] = {z / transverse, 0.0, -x / transverse};
-    const double angle = std::atan2(transverse, y);
-    const double sine = std::sin(angle);
-    const double cosine = std::cos(angle);
-    const double cross[3][3] = {{0.0, -axis[2], axis[1]},
-                               {axis[2], 0.0, -axis[0]},
-                               {-axis[1], axis[0], 0.0}};
-    for (int row = 0; row < 3; ++row)
-        for (int column = 0; column < 3; ++column)
-            out[row * 3 + column] = (row == column ? cosine : 0.0) +
-                                    (1.0 - cosine) * axis[row] * axis[column] +
-                                    sine * cross[row][column];
-}
-
-// Per-bone display frames: the shortest arc from +Y to the bone's own direction,
-// exactly `bone_overlay.reference_frame`. They are what makes a bone's local Y
-// point along the bone; without them every bone imports with its Y at world up
-// and the skeleton is drawn as vertical sticks. They also carry the rest pose into
-// the FBX node defaults, which is what a skinned surface is bound against.
-void bone_frames(const std::vector<int>& parents, const std::vector<Vec3>& rest,
-                 const std::vector<Vec3>& ends, std::vector<double>& display,
-                 std::vector<Vec3>& tips) {
-    display.assign(static_cast<size_t>(kJoints) * 9, 0.0);
-    tips.assign(static_cast<size_t>(kJoints), Vec3{0.0, 0.0, 0.0});
-    std::vector<int> children(static_cast<size_t>(kJoints), 0);
-    std::vector<Vec3> child_sum(static_cast<size_t>(kJoints), Vec3{0.0, 0.0, 0.0});
-    for (int joint = 1; joint < kJoints; ++joint) {
-        const int parent = parents[static_cast<size_t>(joint)];
-        if (parent < 0) continue;
-        ++children[static_cast<size_t>(parent)];
-        for (int axis = 0; axis < 3; ++axis)
-            child_sum[static_cast<size_t>(parent)][static_cast<size_t>(axis)] +=
-                rest[static_cast<size_t>(joint)][static_cast<size_t>(axis)];
-    }
-    for (int joint = 0; joint < kJoints; ++joint) {
-        // A bone points at the mean of its children; a leaf has no child to point
-        // at, so its own end offset stands in for the direction.
-        Vec3 delta = ends[static_cast<size_t>(joint)];
-        const int count = children[static_cast<size_t>(joint)];
-        if (count > 0) {
-            for (int axis = 0; axis < 3; ++axis)
-                delta[static_cast<size_t>(axis)] =
-                    child_sum[static_cast<size_t>(joint)][static_cast<size_t>(axis)] /
-                        static_cast<double>(count) -
-                    rest[static_cast<size_t>(joint)][static_cast<size_t>(axis)];
-        }
-        const double length =
-            std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
-        if (length < 0.001) delta[1] += 0.1;  // the reference's degenerate fallback
-        double* frame = &display[static_cast<size_t>(joint) * 9];
-        reference_frame(delta, frame);
-        // The leaf marker carries the bone's end in the bone's own frame.
-        Vec3 tip;
-        for (int column = 0; column < 3; ++column)
-            tip[static_cast<size_t>(column)] =
-                frame[0 * 3 + column] * ends[static_cast<size_t>(joint)][0] +
-                frame[1 * 3 + column] * ends[static_cast<size_t>(joint)][1] +
-                frame[2 * 3 + column] * ends[static_cast<size_t>(joint)][2];
-        tips[static_cast<size_t>(joint)] = tip;
-    }
-}
 
 // The body's own rig, as an FBX: the model's rest joints and its per-frame joint
 // transforms, in the model's joint order. A surface skinned to this skeleton
@@ -252,7 +170,7 @@ bool write_body_rig(const std::string& path, const smpl::Model& model,
     take.count = frames;
     take.fps = fps;
     take.prepend_tpose = tpose;
-    bone_frames(parents, rest, ends, take.display, take.tip);
+    fbx_frames::bone_frames(parents, rest, ends, take.display, take.tip);
     take.rest_frames = take.display;
 
     // The model's own forward kinematics: every bone's world rotation and its joint
@@ -304,11 +222,18 @@ bool write_body_rig(const std::string& path, const smpl::Model& model,
 // bone frames match the rest pose an importer rebuilds.
 bool write_fbx(const std::string& path, const mixamo::Skeleton& rig,
                const std::vector<double>& roots, const std::vector<double>& locals, int frames,
-               double fps, bool tpose, bool origin, std::string& error) {
+               double fps, bool tpose, bool origin, double sole_gap, std::string& error) {
     export_bvh::Binding binding;
     if (!export_bvh::bind_pose(rig.rig, rig.alignment, binding, error)) return false;
     const std::vector<int>& parents = binding.rig.parents;
-    const std::vector<Vec3>& rest = binding.rig.rest;
+    // The rest pose stands on the body's soles, the way the motion does. The foot
+    // joints sit inside the foot, so anchoring the bind pose on them floated every
+    // take by that gap times the leg ratio (upstream `fbx_bind.prepare`, 2026-11-27).
+    // The BVH keeps the joint anchor: upstream left its bind rule untouched. The
+    // shift has to land in the rest positions before anything is derived from them,
+    // or the display frames and the bind table keep the old anchor.
+    std::vector<Vec3> rest = binding.rig.rest;
+    for (Vec3& position : rest) position[1] += sole_gap;
     const std::vector<Vec3>& ends = binding.rig.ends;
 
     fbx_writer::Take take;
@@ -319,7 +244,7 @@ bool write_fbx(const std::string& path, const mixamo::Skeleton& rig,
     take.fps = fps;
     take.prepend_tpose = tpose;
 
-    bone_frames(parents, rest, ends, take.display, take.tip);
+    fbx_frames::bone_frames(parents, rest, ends, take.display, take.tip);
     take.rest_frames = take.display;
 
     // The export change of basis, then the chain an importer rebuilds from it.
@@ -647,6 +572,50 @@ int main(int argc, char** argv) {
         std::printf("chunk %d..%d of %d\n", first, end, frames);
     }
 
+    // The take is exported standing on the floor the correction was applied against:
+    // upstream aligns the automatic flat floor at export time (857af22), so a take
+    // does not ship hovering above or sunk into the ground its preview showed. Only an
+    // applied *automatic* flat floor qualifies - a manual height is the operator's own
+    // number, and a tilted shared plane cannot be flattened in a standalone take.
+    {
+        bool align = true;
+        for (int index = 1; index < argc; ++index)
+            if (std::strcmp(argv[index], "--floor-align") == 0 && index + 1 < argc)
+                align = std::string(argv[index + 1]) != "0";
+        double height = 0.0;
+        bool applied = false;
+        if (align && !project_path.empty()) {
+            const std::string report_path =
+                (fs::path(project_path) / "corrected_initial_correction.json").generic_string();
+            Value report;
+            std::string parse_error;
+            if (Value::parse(read_text(report_path), report, parse_error)) {
+                const Value* options = report.find("options");
+                const bool auto_floor = options != nullptr && options->find("auto_floor") != nullptr
+                                            ? options->find("auto_floor")->boolean()
+                                            : false;
+                const bool foot_lock = options != nullptr && options->find("foot_lock") != nullptr
+                                           ? options->find("foot_lock")->boolean()
+                                           : true;
+                const Value* mode = report.find("mode");
+                const Value* floor = report.find("floor");
+                const Value* segments = report.find("segment_count");
+                applied = auto_floor && foot_lock &&
+                          (mode == nullptr || mode->text() == "flat") && floor != nullptr &&
+                          floor->is_number() && std::isfinite(floor->number()) &&
+                          (segments == nullptr || segments->integer64() > 0);
+                if (applied) height = floor->number();
+            }
+        }
+        if (applied && height != 0.0) {
+            for (int frame = 0; frame < frames; ++frame)
+                roots[static_cast<size_t>(frame) * 3 + 1] -= height;
+            char note[128];
+            std::snprintf(note, sizeof(note), "floor-align: shifted the take by %.4f m\n", -height);
+            std::fputs(note, stdout);
+        }
+    }
+
     // Biped wants Character Studio bone names and one Euler convention, so the
     // generic file is written first and converted from it.
     const std::string profile = option(argc, argv, "--profile");
@@ -697,12 +666,24 @@ int main(int argc, char** argv) {
     // files always describe one take.
     const std::string fbx_path = option(argc, argv, "--fbx");
     if (!fbx_path.empty()) {
+        // How far the foot joints sit above the rest body's lowest vertex, measured
+        // on the template surface the export rig was fitted to.
+        double surface_low = 1e18;
+        for (size_t index = 1; index < template_surface.size(); index += 3)
+            surface_low = std::min(surface_low, static_cast<double>(template_surface[index]));
+        // Both numbers come from the model's own space, where the reference measures
+        // them: the source rest joints and the template surface are what the export
+        // rig was fitted to, and comparing a fitted-rig value with a surface value
+        // would mix two spaces.
+        const double toe_low = std::min(source_rest[10 * 3 + 1], source_rest[11 * 3 + 1]);
+        const double sole_gap = surface_low < 1e17 ? std::max(0.0, toe_low - surface_low) : 0.0;
         if (!write_fbx(fbx_path, rig, roots, locals, frames, fps, flag(argc, argv, "--tpose"),
-                       flag(argc, argv, "--origin"), error)) {
+                       flag(argc, argv, "--origin"), sole_gap, error)) {
             std::fprintf(stderr, "error: fbx: %s\n", error.c_str());
             return 1;
         }
-        std::printf("fbx=%s joints=%d\n", fbx_path.c_str(), kJoints);
+        std::printf("fbx=%s joints=%d rest_sole_gap=%.4f (toes %.4f, surface %.4f)\n",
+                    fbx_path.c_str(), kJoints, sole_gap, toe_low, surface_low);
     }
     std::printf("frames=%d fps=%.6f out=%s\n", frames, fps, out_path.c_str());
     return 0;

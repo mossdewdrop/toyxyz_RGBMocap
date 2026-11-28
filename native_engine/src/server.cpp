@@ -62,6 +62,7 @@ inline int closesocket(SOCKET socket) { return ::close(socket); }
 #include "placement.h"
 #include "platform.h"
 #include "project.h"
+#include "rig_map.h"
 #include "scene_floor.h"
 #include "services.h"
 #include "transcode.h"
@@ -1962,6 +1963,11 @@ struct ExportSettings {
     bool fbx = true;
     bool mesh = false;
     bool scene = false;
+    // What was last exported: the file format the dialog was set to and the download
+    // name the user typed. `name` empty means "never exported", so the UI falls back to
+    // the take's own name instead of remembering a stale one.
+    std::string format = "bvh";
+    std::string name;
 };
 
 bool read_export_settings(const fs::path& project, ExportSettings& out, std::string& error) {
@@ -1990,6 +1996,10 @@ bool read_export_settings(const fs::path& project, ExportSettings& out, std::str
             if (value->is_bool()) out.mesh = value->boolean();
         if (const Value* value = record->find("scene"))
             if (value->is_bool()) out.scene = value->boolean();
+        if (const Value* value = record->find("format"))
+            if (value->is_string()) out.format = value->text();
+        if (const Value* value = record->find("name"))
+            if (value->is_string()) out.name = value->text();
     }
     return true;
 }
@@ -2595,6 +2605,16 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                                with_gpu(std::move(arguments)), true);
                 if (ok) prediction = out_text + "/flow_prediction.npz";
             }
+            // The face stage: the landmarker over each frame's own tracked box. It reads
+            // the project's tracking table rather than the body solve, so it can run
+            // before placement and never invalidates the flow, SAM or correction cache.
+            if (ok && (start == "people" || start == "flowhmr" || start == "face")) {
+                ok = run_stage("face", tools + platform::exe("face_track"),
+                               {"--project", project_text, "--root", root_text,
+                                "--person", std::to_string(slot),
+                                "--out", out_text + "/face_params.npz"},
+                               true);
+            }
             // The optional finger pass runs on the prediction the SAM hand boxes
             // belong to, so it follows the motion stage and precedes correction.
             if (ok && (start == "people" || start == "flowhmr" || start == "hands")) {
@@ -3179,15 +3199,17 @@ Response route(const fs::path& root, const std::string& method,
             if (!from->is_string()) return error_response(400, "invalid from");
             start = from->text();
             if (start != "people" && start != "detect" && start != "flowhmr" &&
-                start != "hands" && start != "correct" && start != "export" &&
-                start != "blend")
+                start != "hands" && start != "face" && start != "correct" &&
+                start != "export" && start != "blend")
                 return error_response(
-                    400, "from must be people, detect, flowhmr, hands, correct, export or "
-                         "blend");
+                    400, "from must be people, detect, flowhmr, hands, face, correct, export "
+                         "or blend");
         }
         if (start == "detect" && !fs::is_regular_file(folder / "input.mp4", code))
             return error_response(409, "that project has no clip");
         if (start == "flowhmr" && !fs::is_regular_file(folder / "people.json", code))
+            return error_response(409, "run the people stage first");
+        if (start == "face" && !fs::is_regular_file(folder / "people.json", code))
             return error_response(409, "run the people stage first");
         if (start == "correct" && !fs::is_regular_file(folder / "flow_prediction.npz", code))
             return error_response(409, "run the motion chain first");
@@ -3298,6 +3320,213 @@ Response route(const fs::path& root, const std::string& method,
         body.set("removed", Value(id));
         body.set("trash", Value((trash / (id + "-" + stamp)).generic_string()));
         return json_response(std::move(body));
+    }
+    // -- imported characters -------------------------------------------------
+    // A project keeps rigs under `characters/<name>/`: the descriptor the import
+    // stage published plus, once the operator has assembled it, `map.json`. The page
+    // lists them, reads a slot map (saved, or inferred on demand) and saves an edited
+    // one. Nothing here starts Blender or touches the reconstruction.
+    if (path.rfind("/api/projects/", 0) == 0 && path.find("/characters") != std::string::npos) {
+        const std::string remainder = path.substr(14);
+        const size_t marker_at = remainder.find("/characters");
+        const fs::path folder = project_folder(root, remainder.substr(0, marker_at));
+        if (folder.empty()) return error_response(403, "forbidden path");
+        const fs::path characters = folder / "characters";
+        std::string error;
+        std::error_code code;
+        std::string tail = remainder.substr(marker_at + std::strlen("/characters"));
+
+        // Apply one slot group: every key has to be a slot name and every value a
+        // bone of this rig (or null). `strict` is what a save uses; a saved map
+        // that no longer fits the rig is read leniently so a renamed bone does not
+        // brick the page.
+        const auto apply_group = [](const rig_map::Rig& rig, const Value& group,
+                                    auto& slots, const auto& names, bool strict,
+                                    std::string& why) {
+            for (const auto& member : group.members()) {
+                int index = -1;
+                for (size_t slot = 0; slot < names.size(); ++slot)
+                    if (member.first == names[slot]) index = static_cast<int>(slot);
+                if (index < 0) {
+                    if (strict) why = "unknown slot " + member.first;
+                    continue;
+                }
+                if (member.second.is_null()) {
+                    slots[static_cast<size_t>(index)] = rig_map::Slot{};
+                    continue;
+                }
+                if (!member.second.is_string()) {
+                    if (strict) why = "slot " + member.first + " wants a bone name";
+                    continue;
+                }
+                bool known = false;
+                for (const rig_map::Bone& bone : rig.bones)
+                    known = known || bone.name == member.second.text();
+                if (!known) {
+                    if (strict) why = "no bone named " + member.second.text();
+                    continue;
+                }
+                slots[static_cast<size_t>(index)] = {member.second.text(), 1.0};
+            }
+        };
+
+        if (tail.empty() || tail == "/") {
+            // Import runs the shipping stage synchronously: Blender takes seconds,
+            // not minutes, and the page shows a spinner while it waits.
+            if (method == "POST") {
+                Value request;
+                std::string parse_error;
+                if (!Value::parse(body, request, parse_error) || !request.is_object())
+                    return error_response(400, "invalid json");
+                const Value* source_value = request.find("source");
+                if (source_value == nullptr || !source_value->is_string())
+                    return error_response(400, "source must be the path of a character file");
+                const fs::path source(source_value->text());
+                if (!fs::is_regular_file(source, code))
+                    return error_response(400, "no such file on the server: " +
+                                                   source_value->text());
+                std::string id = source.stem().generic_string();
+                for (char& letter : id)
+                    if (!std::isalnum(static_cast<unsigned char>(letter)) && letter != '-' &&
+                        letter != '_')
+                        letter = '_';
+                if (id.empty()) return error_response(400, "the file name gives no character id");
+                fs::create_directories(characters, code);
+                if (code) return error_response(500, "cannot create the characters folder");
+                const fs::path log = folder / "log" / "rig_import.log";
+                fs::create_directories(log.parent_path(), code);
+                void* process = nullptr;
+                const std::vector<std::string> arguments{
+                    "--source", source.generic_string(), "--out", (characters / id).generic_string(),
+                    "--engine", (root / "engine").generic_string()};
+                if (!spawn_logged((root / "engine" / platform::exe("rig_import")).generic_string(),
+                                  arguments, log, false, process, error))
+                    return error_response(500, error);
+                platform::wait(process, -1);
+                const int status = platform::exit_code(process);
+                platform::close_handle(process);
+                if (status != 0)
+                    return error_response(500, "the import failed; see " + log.generic_string());
+                rig_map::Rig imported;
+                if (!rig_map::load((characters / id).generic_string(), imported, error))
+                    return error_response(500, error);
+                Value answer = Value::object();
+                answer.set("id", Value(id));
+                answer.set("bones", Value(static_cast<int64_t>(imported.bones.size())));
+                answer.set("height", Value(imported.height));
+                return json_response(std::move(answer));
+            }
+            if (method != "GET") return error_response(405, "GET or POST");
+            std::vector<fs::path> found;
+            if (fs::is_directory(characters, code))
+                for (const auto& entry : fs::directory_iterator(characters, code))
+                    if (!code && entry.is_directory(code) &&
+                        fs::is_regular_file(entry.path() / "rig.json", code))
+                        found.push_back(entry.path());
+            std::sort(found.begin(), found.end());
+            Value list = Value::array();
+            for (const fs::path& one : found) {
+                rig_map::Rig rig;
+                std::string load_error;
+                // The list is a summary: a rig the mapper cannot read is not offered.
+                if (!rig_map::load(one.generic_string(), rig, load_error)) continue;
+                Value entry = Value::object();
+                entry.set("id", Value(one.filename().generic_string()));
+                entry.set("bones", Value(static_cast<int64_t>(rig.bones.size())));
+                entry.set("height", Value(rig.height));
+                entry.set("map", Value(fs::is_regular_file(one / "map.json", code)));
+                list.push(std::move(entry));
+            }
+            Value document = Value::object();
+            document.set("characters", std::move(list));
+            return json_response(std::move(document));
+        }
+
+        // The panel draws the rig from these positions, so the skeleton is a separate
+        // read: the slot map does not carry geometry.
+        if (tail.size() > 9 && tail.compare(tail.size() - 9, 9, "/skeleton") == 0) {
+            tail.resize(tail.size() - 9);
+            if (tail.size() < 2 || tail[0] != '/')
+                return error_response(404, "unknown character route");
+            const fs::path folder_of = characters / tail.substr(1);
+            if (fs::path(tail.substr(1)).filename().generic_string() != tail.substr(1))
+                return error_response(403, "forbidden path");
+            if (!fs::is_regular_file(folder_of / "rig.json", code))
+                return error_response(404, "no such character");
+            rig_map::Rig skeleton;
+            if (!rig_map::load(folder_of.generic_string(), skeleton, error))
+                return error_response(500, error);
+            Value document = Value::object();
+            document.set("id", Value(tail.substr(1)));
+            document.set("height", Value(skeleton.height));
+            Value list = Value::array();
+            for (const rig_map::Bone& bone : skeleton.bones) {
+                Value entry = Value::object();
+                entry.set("name", Value(bone.name));
+                entry.set("parent", Value(bone.parent));
+                entry.set("depth", Value(bone.depth));
+                entry.set("length", Value(bone.length));
+                entry.set("topology", Value(bone.topology));
+                Value rest = Value::array();
+                for (const double axis : bone.rest) rest.push(Value(axis));
+                entry.set("rest", std::move(rest));
+                list.push(std::move(entry));
+            }
+            document.set("bones", std::move(list));
+            return json_response(std::move(document));
+        }
+        bool wants_map = false;
+        if (tail.size() > 4 && tail.compare(tail.size() - 4, 4, "/map") == 0) {
+            wants_map = true;
+            tail.resize(tail.size() - 4);
+        }
+        if (tail.size() < 2 || tail[0] != '/') return error_response(404, "unknown character route");
+        const std::string name = tail.substr(1);
+        // A character name is one path component: anything that walks out of
+        // `characters/` is refused without spelling a separator literal here.
+        if (name.empty() || name == "." || name == ".." ||
+            fs::path(name).filename().generic_string() != name)
+            return error_response(403, "forbidden path");
+        const fs::path one = characters / name;
+        if (!fs::is_regular_file(one / "rig.json", code))
+            return error_response(404, "no such character");
+        rig_map::Rig rig;
+        if (!rig_map::load(one.generic_string(), rig, error)) return error_response(500, error);
+        if (!wants_map) return error_response(404, "unknown character route");
+
+        rig_map::Map map = rig_map::infer(rig);
+        const std::string map_path = (one / "map.json").generic_string();
+        bool stored = false;
+        Value saved;
+        if (project::read_json(map_path, stored, saved, error) && stored) {
+            std::string ignored;
+            if (const Value* group = saved.find("body"))
+                apply_group(rig, *group, map.body, rig_map::kBodyNames, false, ignored);
+            if (const Value* group = saved.find("fingers"))
+                apply_group(rig, *group, map.fingers, rig_map::kFingerNames, false, ignored);
+        }
+        if (method == "GET")
+            return json_response(rig_map::document(map, one.generic_string()));
+        if (method != "POST") return error_response(405, "GET or POST");
+
+        Value request;
+        std::string parse_error;
+        if (!Value::parse(body, request, parse_error) || !request.is_object())
+            return error_response(400, "invalid json");
+        std::string why;
+        if (const Value* group = request.find("body")) {
+            if (!group->is_object()) return error_response(400, "body must be an object");
+            apply_group(rig, *group, map.body, rig_map::kBodyNames, true, why);
+        }
+        if (why.empty())
+            if (const Value* group = request.find("fingers")) {
+                if (!group->is_object()) return error_response(400, "fingers must be an object");
+                apply_group(rig, *group, map.fingers, rig_map::kFingerNames, true, why);
+            }
+        if (!why.empty()) return error_response(400, why);
+        Value document = rig_map::document(map, one.generic_string());
+        if (!project::atomic_json(map_path, document, error)) return error_response(500, error);
+        return json_response(std::move(document));
     }
     // `POST /api/projects/<id>/person` switches which actor the chain follows.
     const std::string take_suffix_probe = "/take";
@@ -3514,9 +3743,11 @@ Response route(const fs::path& root, const std::string& method,
             const Value* fbx = request.find("fbx");
             const Value* mesh = request.find("mesh");
             const Value* scene = request.find("scene");
+            const Value* format = request.find("format");
+            const Value* name = request.find("name");
             if (profile == nullptr && tpose == nullptr && origin == nullptr &&
                 symmetric == nullptr && fbx == nullptr && mesh == nullptr &&
-                scene == nullptr)
+                scene == nullptr && format == nullptr && name == nullptr)
                 return error_response(400, "send profile, tpose, origin, symmetric and/or fbx");
             if (profile != nullptr && (!profile->is_string() ||
                                        (profile->text() != "generic" &&
@@ -3534,6 +3765,16 @@ Response route(const fs::path& root, const std::string& method,
                 return error_response(400, "mesh must be true or false");
             if (scene != nullptr && !scene->is_bool())
                 return error_response(400, "scene must be true or false");
+            if (format != nullptr && (!format->is_string() || (format->text() != "bvh" &&
+                                                               format->text() != "fbx" &&
+                                                               format->text() != "blend")))
+                return error_response(400, "format must be bvh, fbx or blend");
+            if (name != nullptr) {
+                // The name becomes a download filename, so it may not carry a directory.
+                if (!name->is_string() || name->text().empty() || name->text().size() > 128 ||
+                    name->text().find_first_of("/\\") != std::string::npos)
+                    return error_response(400, "name must be a plain file name");
+            }
             bool found = false;
             Value manifest;
             if (!project::read_json((folder / "project.json").generic_string(), found, manifest,
@@ -3549,6 +3790,8 @@ Response route(const fs::path& root, const std::string& method,
             if (fbx != nullptr) record.set("fbx", *fbx);
             if (mesh != nullptr) record.set("mesh", *mesh);
             if (scene != nullptr) record.set("scene", *scene);
+            if (format != nullptr) record.set("format", *format);
+            if (name != nullptr) record.set("name", *name);
             manifest.set("export", std::move(record));
             if (!project::atomic_json((folder / "project.json").generic_string(), manifest, error))
                 return error_response(500, error);
@@ -3563,6 +3806,8 @@ Response route(const fs::path& root, const std::string& method,
         document.set("fbx", Value(settings.fbx));
         document.set("mesh", Value(settings.mesh));
         document.set("scene", Value(settings.scene));
+        document.set("format", Value(settings.format));
+        document.set("name", Value(settings.name));
         Value profiles = Value::array();
         for (const char* name : {"generic", "biped"}) profiles.push(Value(name));
         document.set("profiles", std::move(profiles));

@@ -110,8 +110,11 @@ def fbx_positions(nodes):
     for name, props, children in objects[2]:
         if name == "Model":
             identifier = int(props[0])
-            if not 1000 <= identifier < 1052:
-                continue  # the armature container and the leaf markers
+            # Joints are 1000+index, leaf markers 3000+index and the armature
+            # container 900, so the range is what separates them, not a 52-bone count
+            # (a character take carries 149).
+            if not 1000 <= identifier < 3000:
+                continue
             values = {"translation": None, "prerotation": None,
                       "name": props[1].split(chr(0))[0]}
             for child_name, _, grandchildren in children:
@@ -245,7 +248,19 @@ def main() -> int:
         problems.append(f"{bvh_points.shape[0]} BVH frames vs {reordered.shape[0]} FBX keys")
     shared = min(bvh_points.shape[0], reordered.shape[0])
     if not problems:
-        difference = np.abs(bvh_points[:shared][:, order] - reordered[:shared])
+        # The FBX bind pose now stands on the body's soles while the BVH keeps the
+        # foot-joint anchor (upstream `fbx_bind.prepare`, 2026-11-27). Only the bind
+        # moves: every animated offset is expressed relative to it, so the take's
+        # world positions must still agree exactly with the BVH.
+        import re
+        match = re.search(r"rest_sole_gap=([0-9.]+)", result.stdout or "")
+        sole_gap = float(match.group(1)) if match else 0.0
+        print(f"  rest sole gap: {sole_gap:.4f} m")
+        if not 0.005 <= sole_gap <= 0.05:
+            problems.append(f"the sole gap is {sole_gap:.4f} m, outside the 5-50 mm a "
+                            f"body's foot joint sits above its soles")
+        aligned = bvh_points[:shared][:, order]
+        difference = np.abs(aligned - reordered[:shared])
         worst = float(difference.max())
         print(f"  world positions: max|diff|={worst:.3e} m (limit {LIMIT}), "
               f"mean={difference.mean():.3e} m")

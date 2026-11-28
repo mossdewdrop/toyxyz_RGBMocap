@@ -327,8 +327,20 @@ public:
             candidates.push_back({cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f, best, best_cls});
         }
 
+        // `std::sort` is not stable and this comparator saw only the score, so equal or
+        // near-equal candidates came out in an arbitrary order — and the greedy pass below
+        // suppresses whichever it meets first, so the *kept* set itself changed between two
+        // runs of the same build (measured: worst-case difference 3.84 px on one run and
+        // 19.47 px on the next). A total order makes the result a function of the scores.
         std::sort(candidates.begin(), candidates.end(),
-                  [](const Detection& a, const Detection& b) { return a.conf > b.conf; });
+                  [](const Detection& a, const Detection& b) {
+                      if (a.conf != b.conf) return a.conf > b.conf;
+                      if (a.cls != b.cls) return a.cls < b.cls;
+                      if (a.x1 != b.x1) return a.x1 < b.x1;
+                      if (a.y1 != b.y1) return a.y1 < b.y1;
+                      if (a.x2 != b.x2) return a.x2 < b.x2;
+                      return a.y2 < b.y2;
+                  });
         if (static_cast<int>(candidates.size()) > options_.max_det * 100) candidates.resize(options_.max_det * 100);
 
         std::vector<Detection> kept;

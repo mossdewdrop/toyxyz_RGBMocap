@@ -93,14 +93,18 @@ int main(int argc, char** argv) {
                                                           reinterpret_cast<const int32_t*>(
                                                               parents->bytes.data())[index])));
 
+    // The writer is general over the joint count, so the probe is too: `parents` is what
+    // says how many there are, not the shipping rig's 52.
+    const int64_t joints = parents->count();
     std::vector<double> rest, tip;
-    if (!read_matrix(archive, "rest", 52, 3, rest) || !read_matrix(archive, "tip", 52, 3, tip) ||
-        !read_matrix3(archive, "rest_frames", 52, take.rest_frames) ||
-        !read_matrix3(archive, "display", 52, take.display)) {
+    if (!read_matrix(archive, "rest", joints, 3, rest) ||
+        !read_matrix(archive, "tip", joints, 3, tip) ||
+        !read_matrix3(archive, "rest_frames", joints, take.rest_frames) ||
+        !read_matrix3(archive, "display", joints, take.display)) {
         std::fprintf(stderr, "error: the rest arrays are missing or mistyped\n");
         return 1;
     }
-    for (int joint = 0; joint < 52; ++joint) {
+    for (int joint = 0; joint < static_cast<int>(joints); ++joint) {
         take.rest.push_back({rest[static_cast<size_t>(joint) * 3],
                              rest[static_cast<size_t>(joint) * 3 + 1],
                              rest[static_cast<size_t>(joint) * 3 + 2]});
@@ -111,8 +115,9 @@ int main(int argc, char** argv) {
 
     const artifacts::Array* frames = archive.find("frames");
     if (frames == nullptr || frames->dtype != artifacts::Dtype::F64 || frames->shape.size() != 4 ||
-        frames->shape[1] != 52 || frames->shape[2] != 4 || frames->shape[3] != 4) {
-        std::fprintf(stderr, "error: frames must be (n, 52, 4, 4) float64\n");
+        frames->shape[1] != joints || frames->shape[2] != 4 || frames->shape[3] != 4) {
+        std::fprintf(stderr, "error: frames must be (n, %lld, 4, 4) float64\n",
+                     static_cast<long long>(joints));
         return 1;
     }
     take.count = static_cast<int>(frames->shape[0]);
@@ -130,11 +135,26 @@ int main(int argc, char** argv) {
         std::memcpy(take.transform.data(), transform->f64(), sizeof(double) * 16);
 
     const artifacts::Array* names = archive.find("names");
-    if (names == nullptr || names->count() != 52) {
+    if (names == nullptr || names->count() != joints) {
         std::fprintf(stderr, "error: names must hold 52 entries\n");
         return 1;
     }
     take.names = read_names(*names);
+    // Optional: joints whose translation animates. Absent means the old contract, where
+    // only the root moves and every other bone must hold its offset.
+    if (const artifacts::Array* moving = archive.find("translate")) {
+        std::vector<double> flags;
+        if (moving->dtype == artifacts::Dtype::F64) {
+            flags.assign(moving->f64(), moving->f64() + moving->count());
+        } else if (moving->dtype == artifacts::Dtype::F32) {
+            for (size_t index = 0; index < moving->count(); ++index)
+                flags.push_back(moving->f32()[index]);
+        } else if (moving->dtype == artifacts::Dtype::I64) {
+            for (size_t index = 0; index < moving->count(); ++index)
+                flags.push_back(static_cast<double>(moving->i64()[index]));
+        }
+        for (double value : flags) take.translate.push_back(value != 0.0 ? 1 : 0);
+    }
 
     if (!fbx_writer::write(argv[2], take, error)) {
         std::fprintf(stderr, "error: %s\n", error.c_str());

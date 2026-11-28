@@ -174,9 +174,33 @@ def main() -> int:
               f"scene={document.get('scene')} -> {'OK' if blender_ok else 'FAIL'}")
         call("POST", "/api/projects/demo/export", {"mesh": False, "scene": False})
 
+        # The dialog reopens where it was left, so the format and the download name are
+        # part of the same record — and a later partial update must not wipe them, or the
+        # next export silently forgets what was chosen.
+        status, document = call("POST", "/api/projects/demo/export",
+                                {"format": "fbx", "name": "anna-take.fbx"})
+        stored = manifest(project).get("export", {})
+        remembered = (status == 200 and document.get("format") == "fbx"
+                      and document.get("name") == "anna-take.fbx"
+                      and stored.get("format") == "fbx"
+                      and stored.get("name") == "anna-take.fbx")
+        ok.append(remembered)
+        print(f"  remembered: status={status} format={document.get('format')} "
+              f"name={document.get('name')} -> {'OK' if remembered else 'FAIL'}")
+
+        status, document = call("POST", "/api/projects/demo/export", {"tpose": True})
+        kept = (status == 200 and document.get("format") == "fbx"
+                and document.get("name") == "anna-take.fbx")
+        ok.append(kept)
+        print(f"  a partial update keeps them: status={status} "
+              f"format={document.get('format')} name={document.get('name')} -> "
+              f"{'OK' if kept else 'FAIL'}")
+        call("POST", "/api/projects/demo/export", {"tpose": False})
+
         rejected = []
         for payload in ({"profile": "banana"}, {"profile": 1}, {}, {"tpose": "yes"},
-                        {"origin": "yes"}, {"symmetric": "yes"},
+                        {"origin": "yes"}, {"symmetric": "yes"}, {"format": "obj"},
+                        {"format": 1}, {"name": ""}, {"name": "sub/dir.bvh"}, {"name": 7},
                         {"fbx": "yes"}, {"mesh": "yes"}, {"scene": "yes"}):
             status, _ = call("POST", "/api/projects/demo/export", payload)
             rejected.append(status == 400)

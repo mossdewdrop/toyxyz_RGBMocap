@@ -1,0 +1,510 @@
+// Character rig assembly: which bone of the imported rig plays which slot.
+//
+// The inference fills what geometry can prove; this panel is where an operator
+// corrects the rest. The rig is drawn from the descriptor's rest positions in an
+// orthographic front view (draggable to turn it), so a bone can be picked by
+// clicking it, by typing its name, or by walking the slot list in order.
+window.RGB = window.RGB || {};
+
+RGB.Assembly = (function () {
+  "use strict";
+
+  const BODY_SLOTS = [
+    "Hips", "LeftUpLeg", "RightUpLeg", "Spine", "LeftLeg", "RightLeg", "Spine1",
+    "LeftFoot", "RightFoot", "Spine2", "LeftToeBase", "RightToeBase", "Neck",
+    "LeftShoulder", "RightShoulder", "Head", "LeftArm", "RightArm", "LeftForeArm",
+    "RightForeArm", "LeftHand", "RightHand",
+  ];
+  // Same order the reference walks: trunk first, then the limbs, then the fingers.
+  const GUIDE = ["Hips", "Spine", "Spine1", "Spine2", "Neck", "Head",
+                 "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+                 "RightShoulder", "RightArm", "RightForeArm", "RightHand",
+                 "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase",
+                 "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase"];
+
+  const state = {
+    characters: [],
+    id: null,
+    skeleton: null,
+    map: null,
+    armed: GUIDE[0],
+    yaw: -0.35,
+    zoom: 1,
+    dirty: false,
+    filter: "",
+    status: "",
+  };
+
+  let view = null;      // the rendered controls, so redraws do not rebuild the DOM
+  let api = null;       // the open dialog
+
+  const t = (key, params) => RGB.I18n.t(key, params);
+
+  // `RGB.Shell.state.project` is the project *id string*, the way `people.js` reads
+  // it; treating it as an object silently produces `undefined` paths.
+  function currentProject() {
+    const project = RGB.Shell.state.project;
+    return typeof project === "string" ? project : (project && project.id) || "";
+  }
+
+  function base(id) {
+    return `${RGB.Api.projectPath(id)}/characters`;
+  }
+
+  function project(slot) {
+    return state.map && state.map.body ? state.map.body[slot] : null;
+  }
+
+  // -- the drawing -----------------------------------------------------------
+  function nodes() {
+    const canvas = document.getElementById("assembly-canvas") || (view && view.canvas);
+    return {
+      canvas,
+      arm: document.getElementById("assembly-armed"),
+      slots: document.getElementById("assembly-slots"),
+      status: document.getElementById("assembly-status"),
+      matches: document.getElementById("assembly-matches"),
+      save: document.getElementById("assembly-save"),
+    };
+  }
+
+  function draw() {
+    if (!view || !state.skeleton) return;
+    const canvas = nodes().canvas;
+    const ratio = window.devicePixelRatio || 1;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return;
+    if (canvas.width !== Math.round(width * ratio) ||
+        canvas.height !== Math.round(height * ratio)) {
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+    }
+    const context = canvas.getContext("2d");
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+
+    const bones = state.skeleton.bones;
+    // A front view turned by the drag angle: x stays across, y turns into depth.
+    const cos = Math.cos(state.yaw);
+    const sin = Math.sin(state.yaw);
+    const flat = bones.map((bone) => {
+      const [x, y, z] = bone.rest;
+      return {x: x * cos - y * sin, y: z, depth: x * sin + y * cos, name: bone.name,
+              parent: bone.parent};
+    });
+    const left = Math.min(...flat.map((point) => point.x));
+    const right = Math.max(...flat.map((point) => point.x));
+    const low = Math.min(...flat.map((point) => point.y));
+    const high = Math.max(...flat.map((point) => point.y));
+    const spanX = Math.max(right - left, 1e-3);
+    const spanY = Math.max(high - low, 1e-3);
+    const scale = Math.min(width / (spanX * 1.25), height / (spanY * 1.15)) * state.zoom;
+    const originX = width / 2 - ((left + right) / 2) * scale;
+    const originY = height / 2 + ((low + high) / 2) * scale;
+    const screen = flat.map((point) => ({
+      x: originX + point.x * scale,
+      y: originY - point.y * scale,
+      depth: point.depth,
+    }));
+    view.screen = screen;
+
+    const assigned = new Set();
+    for (const slot of BODY_SLOTS) {
+      const name = project(slot);
+      if (name) assigned.add(name);
+    }
+
+    // Bones behind first, so the near side reads on top.
+    const order = flat.map((_, index) => index).sort((a, b) => screen[a].depth - screen[b].depth);
+    for (const index of order) {
+      const parent = flat[index].parent;
+      if (parent < 0) continue;
+      context.beginPath();
+      context.moveTo(screen[parent].x, screen[parent].y);
+      context.lineTo(screen[index].x, screen[index].y);
+      context.strokeStyle = assigned.has(flat[index].name) ? "rgba(96, 176, 255, 0.9)"
+                                                           : "rgba(160, 168, 180, 0.45)";
+      context.lineWidth = assigned.has(flat[index].name) ? 2 : 1;
+      context.stroke();
+    }
+    for (const index of order) {
+      const point = screen[index];
+      const name = flat[index].name;
+      context.beginPath();
+      context.arc(point.x, point.y, assigned.has(name) ? 3.6 : 2.2, 0, Math.PI * 2);
+      context.fillStyle = assigned.has(name) ? "#60b0ff" : "#8a929c";
+      context.fill();
+    }
+    if (view.hover >= 0) {
+      const point = screen[view.hover];
+      context.beginPath();
+      context.arc(point.x, point.y, 6, 0, Math.PI * 2);
+      context.strokeStyle = "#ffd166";
+      context.lineWidth = 2;
+      context.stroke();
+      context.fillStyle = "#e8eaed";
+      context.font = "12px system-ui, sans-serif";
+      context.fillText(flat[view.hover].name, point.x + 9, point.y - 7);
+    }
+  }
+
+  function nearest(clientX, clientY) {
+    if (!view || !view.screen) return -1;
+    const box = view.canvas.getBoundingClientRect();
+    const x = clientX - box.left;
+    const y = clientY - box.top;
+    let best = -1;
+    let bestDistance = 12;
+    view.screen.forEach((point, index) => {
+      const distance = Math.hypot(point.x - x, point.y - y);
+      if (distance <= bestDistance) {
+        bestDistance = distance;
+        best = index;
+      }
+    });
+    return best;
+  }
+
+  // -- the slot list ---------------------------------------------------------
+  function assign(name) {
+    if (!state.map || !state.armed) return;
+    state.map.body[state.armed] = name || null;
+    const confidence = state.map.confidence || (state.map.confidence = {});
+    confidence[state.armed] = name ? 1 : 0;
+    state.dirty = true;
+    advance();
+    refresh();
+  }
+
+  function advance() {
+    const from = GUIDE.indexOf(state.armed);
+    for (let step = 1; step <= GUIDE.length; ++step) {
+      const slot = GUIDE[(from + step + GUIDE.length) % GUIDE.length];
+      if (!project(slot)) {
+        state.armed = slot;
+        return;
+      }
+    }
+  }
+
+  function flip() {
+    if (!state.map) return;
+    for (const slot of BODY_SLOTS) {
+      if (!slot.startsWith("Left")) continue;
+      const other = "Right" + slot.slice(4);
+      const mine = state.map.body[slot];
+      state.map.body[slot] = state.map.body[other];
+      state.map.body[other] = mine;
+    }
+    state.dirty = true;
+    refresh();
+  }
+
+  function refresh() {
+    if (!view) return;
+    const live = nodes();
+    if (!live.slots) return;
+    live.slots.replaceChildren();
+    for (const slot of BODY_SLOTS) {
+      const row = document.createElement("button");
+      row.className = "assembly-slot" + (state.armed === slot ? " armed" : "");
+      row.type = "button";
+      const label = document.createElement("span");
+      label.className = "assembly-slot-name";
+      label.textContent = slot;
+      const value = document.createElement("span");
+      value.className = "assembly-slot-bone" + (project(slot) ? "" : " empty");
+      value.textContent = project(slot) || "—";
+      const dot = document.createElement("span");
+      const confidence = (state.map && state.map.confidence && state.map.confidence[slot]) || 0;
+      dot.className = "assembly-slot-confidence";
+      dot.style.opacity = String(0.15 + confidence * 0.85);
+      dot.style.background = confidence >= 0.8 ? "#4caf7d"
+        : confidence >= 0.5 ? "#d8a13a" : "#8a929c";
+      dot.title = `${Math.round(confidence * 100)}%`;
+      row.append(label, value, dot);
+      row.addEventListener("click", () => {
+        state.armed = slot;
+        refresh();
+        draw();
+      });
+      live.slots.appendChild(row);
+    }
+    if (live.status) live.status.textContent = state.status;
+    if (live.arm) live.arm.textContent = t("assembly.armed", {slot: state.armed});
+    if (live.save) live.save.disabled = !state.dirty;
+    if (live.matches) live.matches.replaceChildren();
+    const needle = state.filter.trim().toLowerCase();
+    if (needle && state.skeleton) {
+      let shown = 0;
+      for (const bone of state.skeleton.bones) {
+        if (!bone.name.toLowerCase().includes(needle)) continue;
+        if (++shown > 40) break;
+        const choice = document.createElement("button");
+        choice.type = "button";
+        choice.className = "assembly-match";
+        choice.textContent = bone.name;
+        choice.addEventListener("click", () => assign(bone.name));
+        live.matches.appendChild(choice);
+      }
+      if (!shown) {
+        const none = document.createElement("div");
+        none.className = "assembly-match empty";
+        none.textContent = t("assembly.noMatch");
+        live.matches.appendChild(none);
+      }
+    }
+    draw();
+  }
+
+  // -- loading ---------------------------------------------------------------
+  async function loadList() {
+    const project = currentProject();
+    if (!project) return;
+    try {
+      const answer = await RGB.Api.get(base(project));
+      state.characters = answer.characters || [];
+    } catch (problem) {
+      state.characters = [];
+      state.status = RGB.Api.localize(problem);
+    }
+    if (!state.id && state.characters.length) state.id = state.characters[0].id;
+    const select = view.choose;
+    select.replaceChildren();
+    for (const character of state.characters) {
+      const option = document.createElement("option");
+      option.value = character.id;
+      option.textContent = `${character.id} · ${character.bones} ${t("assembly.bones")}` +
+        (character.map ? " · " + t("assembly.mapped") : "");
+      select.appendChild(option);
+    }
+    if (!state.characters.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = t("assembly.none");
+      select.appendChild(option);
+    }
+    select.value = state.id || "";
+  }
+
+  async function loadCharacter(id) {
+    const project = currentProject();
+    state.skeleton = null;
+    state.map = null;
+    state.dirty = false;
+    state.status = "";
+    try {
+      const [skeleton, map] = await Promise.all([
+        RGB.Api.get(`${base(project)}/${encodeURIComponent(id)}/skeleton`),
+        RGB.Api.get(`${base(project)}/${encodeURIComponent(id)}/map`),
+      ]);
+      state.skeleton = skeleton;
+      state.map = map;
+      // Start on the first slot the inference could not fill, if there is one.
+      const missing = GUIDE.find((slot) => !project(slot));
+      state.armed = missing || GUIDE[0];
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    refresh();
+  }
+
+  async function importCharacter() {
+    const project = currentProject();
+    const source = view.source.value.trim();
+    if (!project || !source) return;
+    state.status = t("assembly.importing");
+    view.status.textContent = state.status;
+    try {
+      const answer = await RGB.Api.post(base(project), {source});
+      state.id = answer.id;
+      state.status = t("assembly.imported", {bones: answer.bones});
+      await loadList();
+      await loadCharacter(answer.id);
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+      refresh();
+    }
+  }
+
+  async function save() {
+    const project = currentProject();
+    if (!project || !state.id) return;
+    try {
+      const answer = await RGB.Api.post(
+        `${base(project)}/${encodeURIComponent(state.id)}/map`,
+        {body: state.map.body, fingers: state.map.fingers});
+      state.map = answer;
+      state.dirty = false;
+      state.status = t("assembly.saved");
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    refresh();
+  }
+
+  // -- the panel -------------------------------------------------------------
+  function open() {
+    if (!currentProject()) {
+      RGB.Shell.setStatus("message.noProject", "bad");
+      return;
+    }
+    api = RGB.Shell.openDialog({
+      titleKey: "dialog.assembly",
+      render(body) {
+        view = {};
+        const wrap = document.createElement("div");
+        wrap.className = "assembly";
+
+        const top = document.createElement("div");
+        top.className = "assembly-top";
+        state.filter = "";
+        const choose = document.createElement("select");
+        choose.className = "assembly-choose";
+        choose.id = "assembly-choose";
+        choose.addEventListener("change", () => {
+          if (!choose.value) return;
+          state.id = choose.value;
+          loadCharacter(state.id);
+        });
+        const flipButton = document.createElement("button");
+        flipButton.type = "button";
+        flipButton.className = "button";
+        flipButton.id = "assembly-flip";
+        flipButton.textContent = t("assembly.flip");
+        flipButton.title = t("assembly.flipNote");
+        flipButton.addEventListener("click", flip);
+        const reload = document.createElement("button");
+        reload.type = "button";
+        reload.className = "button";
+        reload.id = "assembly-reload";
+        reload.textContent = t("assembly.reload");
+        reload.addEventListener("click", () => state.id && loadCharacter(state.id));
+        const saveButton = document.createElement("button");
+        saveButton.type = "button";
+        saveButton.className = "button primary";
+        saveButton.id = "assembly-save";
+        saveButton.textContent = t("assembly.save");
+        saveButton.addEventListener("click", save);
+        top.append(choose, flipButton, reload, saveButton);
+
+        const middle = document.createElement("div");
+        middle.className = "assembly-middle";
+        const left = document.createElement("div");
+        left.className = "assembly-view";
+        const canvas = document.createElement("canvas");
+        canvas.className = "assembly-canvas";
+        canvas.id = "assembly-canvas";
+        const arm = document.createElement("div");
+        arm.className = "assembly-armed";
+        arm.id = "assembly-armed";
+        left.append(canvas, arm);
+
+        const right = document.createElement("div");
+        right.className = "assembly-side";
+        const search = document.createElement("input");
+        search.type = "search";
+        search.className = "assembly-search";
+        search.id = "assembly-search";
+        search.placeholder = t("assembly.search");
+        search.addEventListener("input", () => {
+          state.filter = search.value;
+          refresh();
+        });
+        const matches = document.createElement("div");
+        matches.className = "assembly-matches";
+        matches.id = "assembly-matches";
+        const slots = document.createElement("div");
+        slots.className = "assembly-slots";
+        slots.id = "assembly-slots";
+        const status = document.createElement("div");
+        status.className = "assembly-status";
+        status.id = "assembly-status";
+        right.append(search, matches, slots, status);
+        middle.append(left, right);
+
+        const bottom = document.createElement("div");
+        bottom.className = "assembly-import";
+        const source = document.createElement("input");
+        source.type = "text";
+        source.className = "assembly-source";
+        source.id = "assembly-source";
+        source.placeholder = t("assembly.source");
+        const importButton = document.createElement("button");
+        importButton.type = "button";
+        importButton.className = "button";
+        importButton.id = "assembly-import";
+        importButton.textContent = t("assembly.import");
+        importButton.addEventListener("click", importCharacter);
+        bottom.append(source, importButton);
+
+        wrap.append(top, middle, bottom);
+        body.appendChild(wrap);
+
+        Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
+                             source, hover: -1, screen: null});
+
+        // Drag turns the rig; a click without movement picks the bone under it.
+        let downAt = null;
+        let turning = false;
+        canvas.addEventListener("pointerdown", (event) => {
+          downAt = {x: event.clientX, y: event.clientY, yaw: state.yaw};
+          turning = false;
+          canvas.setPointerCapture(event.pointerId);
+        });
+        canvas.addEventListener("pointermove", (event) => {
+          if (downAt) {
+            const moved = Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y);
+            if (moved > 3) {
+              turning = true;
+              state.yaw = downAt.yaw + (event.clientX - downAt.x) * 0.01;
+              draw();
+            }
+            return;
+          }
+          const hover = nearest(event.clientX, event.clientY);
+          if (hover !== view.hover) {
+            view.hover = hover;
+            draw();
+          }
+        });
+        canvas.addEventListener("pointerup", (event) => {
+          const wasTurning = turning;
+          downAt = null;
+          turning = false;
+          if (wasTurning) return;
+          const index = nearest(event.clientX, event.clientY);
+          if (index >= 0 && state.skeleton) assign(state.skeleton.bones[index].name);
+        });
+        canvas.addEventListener("pointerleave", () => {
+          if (view.hover >= 0) {
+            view.hover = -1;
+            draw();
+          }
+        });
+        canvas.addEventListener("wheel", (event) => {
+          event.preventDefault();
+          state.zoom = Math.min(4, Math.max(0.4, state.zoom * (event.deltaY < 0 ? 1.1 : 0.9)));
+          draw();
+        }, {passive: false});
+
+        loadList().then(() => {
+          refresh();
+          if (state.id) loadCharacter(state.id);
+        });
+      },
+      buttons: [{labelKey: "dialog.close"}],
+    });
+    // The rig needs more room than a form dialog; the shell keeps one width for all.
+    const box = api && api.overlay ? api.overlay.querySelector(".dialog") : null;
+    if (box) box.classList.add("dialog-wide");
+    return api;
+  }
+
+  function state_() {
+    return state;
+  }
+
+  return {open, refresh, state: state_};
+})();

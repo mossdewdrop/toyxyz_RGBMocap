@@ -1,0 +1,580 @@
+// Face parameters for one person, from the clip and their tracked box.
+//
+// usage: face_track --project <dir> [--person 1] [--root <dir>] --out <face_params.npz>
+//
+// This is the stage the face sinks read. It takes the reference's own square from the
+// person's tracking box (`mocap/face_capture.py: crop`), runs the short-range face
+// detector over it to find the face — MediaPipe's task does that for us upstream, so
+// skipping it is what made an earlier version need a hand-tuned head crop — then runs
+// the landmarker graph through ONNX Runtime on the CPU, maps the 478 landmarks back to
+// image space and hands them to `face::compute`. The blendshape head is not run: the
+// parameter layer is the primary signal, and the 52 channels were always an optional
+// by-product.
+//
+// The graphs ship with MediaPipe's `face_landmarker.task`; the conversion used here was
+// verified against the original `.tflite` to ~1e-6 relative (see
+// docs/round2-flowhmr-retarget-face.md).
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include <onnxruntime_cxx_api.h>
+
+#include "../src/artifacts.h"
+#include "../src/face_params.h"
+#include "../src/json.h"
+#include "../src/one_euro.h"
+#include "../src/platform.h"
+#include "../src/services.h"
+#include "../src/video.h"
+
+namespace fs = std::filesystem;
+using jsonlite::Value;
+
+namespace {
+
+constexpr int kCrop = 256;   // the landmarker's input edge
+// The graph's face-presence output is a logit, not a probability: 0 is the 50% point
+// MediaPipe thresholds on, and a crop without a face sits near -9.
+constexpr float kPresence = 0.0f;
+
+std::string option(int argc, char** argv, const char* name) {
+    for (int index = 1; index + 1 < argc; ++index)
+        if (std::strcmp(argv[index], name) == 0) return argv[index + 1];
+    return {};
+}
+
+std::string read_text(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+// Bilinear crop of a square region into `kCrop` x `kCrop`, BGR source to RGB at the
+// landmarker's own scale, 0..255. The graph does no normalisation of its own, and a
+// [0,1) input reads as "no face" on every frame of a clip the model otherwise tracks
+// perfectly — so the scale is 255, not 1.
+void crop_square(const uint8_t* bgr, int width, int height, double left, double top,
+                 double side, float* out) {
+    const double step = side / kCrop;
+    for (int row = 0; row < kCrop; ++row) {
+        const double source_y = std::clamp(top + (row + 0.5) * step - 0.5, 0.0, height - 1.0);
+        const int y0 = static_cast<int>(source_y);
+        const int y1 = std::min(y0 + 1, height - 1);
+        const double fy = source_y - y0;
+        for (int column = 0; column < kCrop; ++column) {
+            const double source_x = std::clamp(left + (column + 0.5) * step - 0.5, 0.0, width - 1.0);
+            const int x0 = static_cast<int>(source_x);
+            const int x1 = std::min(x0 + 1, width - 1);
+            const double fx = source_x - x0;
+            for (int channel = 0; channel < 3; ++channel) {
+                const int source_channel = 2 - channel;   // BGR in, RGB out
+                const auto at = [&](int x, int y) {
+                    return static_cast<double>(
+                        bgr[(static_cast<size_t>(y) * width + x) * 3 + source_channel]);
+                };
+                const double top_value = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                const double bottom_value = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                out[(static_cast<size_t>(row) * kCrop + column) * 3 + channel] =
+                    static_cast<float>(top_value * (1.0 - fy) + bottom_value * fy);
+            }
+        }
+    }
+}
+
+// The square the face is read from, in image pixels: the reference's rule
+// (`mocap/face_capture.py: crop`) — a share of the box height, centred on the body
+// rather than on the face, and clamped so a crop at the border is still a square. The
+// detector, not this square, decides where the face actually is.
+struct Square {
+    double left = 0.0;
+    double top = 0.0;
+    double side = 0.0;
+};
+
+Square body_square(const float* box, int width, int height, double side_share,
+                   double centre_share) {
+    const double box_height = std::max(1.0, static_cast<double>(box[3] - box[1]));
+    const double box_width = std::max(1.0, static_cast<double>(box[2] - box[0]));
+    Square square;
+    square.side = std::max({64.0, side_share * box_height,
+                            std::min(0.9 * box_width, 0.59 * box_height)});
+    square.side = std::min(square.side, static_cast<double>(std::min(width, height)));
+    const double centre_x = (static_cast<double>(box[0]) + box[2]) * 0.5;
+    const double centre_y = static_cast<double>(box[1]) + centre_share * box_height;
+    square.left = std::clamp(centre_x - square.side * 0.5, 0.0,
+                             std::max(0.0, width - square.side));
+    square.top = std::clamp(centre_y - square.side * 0.5, 0.0,
+                            std::max(0.0, height - square.side));
+    return square;
+}
+
+// --- The face detector ------------------------------------------------------
+//
+// The reference hands its body-proportioned square to MediaPipe's task, which runs a
+// short-range BlazeFace detector over it and crops the face it finds; the landmarker
+// is only ever shown a face-sized crop. Driving the conversion directly means running
+// that detector here, so the landmarker gets the framing it was trained on.
+//
+// Anchor layout of the shipped short-range graph (128x128, four layers, one aspect
+// ratio plus an interpolated square): 896 anchors, two per cell.
+struct Anchor {
+    double x = 0.0;   // centre, in input pixels (0..128)
+    double y = 0.0;
+    double size = 0.0;
+};
+
+std::vector<Anchor> face_anchors() {
+    constexpr double kSize = 128.0;
+    constexpr double kMinScale = 0.1484375;
+    constexpr double kMaxScale = 0.75;
+    constexpr int kLayers = 4;
+    constexpr int kStrides[kLayers] = {8, 16, 16, 16};
+    std::vector<Anchor> anchors;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        const double scale =
+            kMinScale + (kMaxScale - kMinScale) * layer / (kLayers - 1);
+        const int cells = static_cast<int>(std::ceil(kSize / kStrides[layer]));
+        for (int row = 0; row < cells; ++row) {
+            for (int column = 0; column < cells; ++column) {
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    Anchor anchor;
+                    anchor.x = (column + 0.5) / cells * kSize;
+                    anchor.y = (row + 0.5) / cells * kSize;
+                    anchor.size = scale * kSize;
+                    anchors.push_back(anchor);
+                }
+            }
+        }
+    }
+    return anchors;
+}
+
+struct Crop {
+    double left = 0.0;
+    double top = 0.0;
+    double side = 0.0;
+    double score = 0.0;
+};
+
+// The face the detector sees inside `square`, as a square of `margin` times the box's
+// longer side. Returns score 0 when nothing cleared the threshold, and the caller then
+// falls back to the whole body square.
+Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs,
+                 const uint8_t* bgr, int width, int height, const Square& square,
+                 double centre, double normalise, double margin) {
+    constexpr int kInput = 128;
+    std::vector<float> input(static_cast<size_t>(kInput) * kInput * 3, 0.0f);
+    const double step = square.side / kInput;
+    for (int row = 0; row < kInput; ++row) {
+        const double source_y = std::clamp(square.top + (row + 0.5) * step - 0.5, 0.0,
+                                           height - 1.0);
+        const int y0 = static_cast<int>(source_y);
+        const int y1 = std::min(y0 + 1, height - 1);
+        const double fy = source_y - y0;
+        for (int column = 0; column < kInput; ++column) {
+            const double source_x = std::clamp(square.left + (column + 0.5) * step - 0.5,
+                                               0.0, width - 1.0);
+            const int x0 = static_cast<int>(source_x);
+            const int x1 = std::min(x0 + 1, width - 1);
+            const double fx = source_x - x0;
+            for (int channel = 0; channel < 3; ++channel) {
+                const int source_channel = 2 - channel;
+                const auto at = [&](int x, int y) {
+                    return static_cast<double>(
+                        bgr[(static_cast<size_t>(y) * width + x) * 3 + source_channel]);
+                };
+                const double top_value = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                const double bottom_value = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                input[(static_cast<size_t>(row) * kInput + column) * 3 + channel] =
+                    static_cast<float>(((top_value * (1.0 - fy) + bottom_value * fy) - centre) /
+                                       normalise);
+            }
+        }
+    }
+    const std::array<int64_t, 4> shape{1, kInput, kInput, 3};
+    Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    Ort::Value tensor = Ort::Value::CreateTensor<float>(memory, input.data(), input.size(),
+                                                       shape.data(), shape.size());
+    Ort::AllocatorWithDefaultOptions allocator;
+    const std::string input_name = detector.GetInputNameAllocated(0, allocator).get();
+    const char* input_ptrs[1] = {input_name.c_str()};
+    std::vector<Ort::Value> results = detector.Run(Ort::RunOptions{nullptr}, input_ptrs,
+                                                   &tensor, 1, outputs.data(), outputs.size());
+    // Outputs: one regressor tensor of 896 x 16 boxes and one classifier of 896 scores,
+    // found by element count rather than by order.
+    const float* regressors = nullptr;
+    const float* scores = nullptr;
+    for (size_t index = 0; index < results.size(); ++index) {
+        const size_t count = results[index].GetTensorTypeAndShapeInfo().GetElementCount();
+        if (count == 896 * 16) regressors = results[index].GetTensorData<float>();
+        if (count == 896) scores = results[index].GetTensorData<float>();
+    }
+    Crop best;
+    if (regressors == nullptr || scores == nullptr) return best;
+    const std::vector<Anchor> anchors = face_anchors();
+    for (size_t index = 0; index < anchors.size(); ++index) {
+        const double score = 1.0 / (1.0 + std::exp(-scores[index]));
+        if (score <= best.score || score < 0.5) continue;
+        const float* raw = regressors + index * 16;
+        const double centre_x = raw[0] / kInput * anchors[index].size + anchors[index].x;
+        const double centre_y = raw[1] / kInput * anchors[index].size + anchors[index].y;
+        const double box_w = raw[2] / kInput * anchors[index].size;
+        const double box_h = raw[3] / kInput * anchors[index].size;
+        // Back to image pixels, then out to the square the landmarker is shown.
+        const double scale = square.side / kInput;
+        const double at_x = square.left + centre_x * scale;
+        const double at_y = square.top + centre_y * scale;
+        const double side = margin * std::max(box_w, box_h) * scale;
+        best.side = std::max(24.0, side);
+        best.left = std::clamp(at_x - best.side * 0.5, 0.0,
+                               std::max(0.0, width - best.side));
+        best.top = std::clamp(at_y - best.side * 0.5, 0.0,
+                              std::max(0.0, height - best.side));
+        best.score = score;
+    }
+    return best;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string project_text = option(argc, argv, "--project");
+    const std::string out_text = option(argc, argv, "--out");
+    if (project_text.empty() || out_text.empty()) {
+        std::fprintf(stderr, "usage: face_track --project <dir> [--person 1] [--root <dir>] "
+                             "[--crop-side 0.44] [--crop-centre 0.132] --out <face_params.npz> "
+                             "[--landmarks-out <npy>] [--squares-out <npy>]\n");
+        return 2;
+    }
+    const fs::path project(project_text);
+    const std::string root_text = option(argc, argv, "--root");
+    const fs::path root = root_text.empty() ? fs::path(services::app_root()) : fs::path(root_text);
+    const int slot = option(argc, argv, "--person").empty()
+                         ? 1
+                         : std::stoi(option(argc, argv, "--person"));
+    const double side_share = option(argc, argv, "--crop-side").empty()
+                                  ? 0.44
+                                  : std::stod(option(argc, argv, "--crop-side"));
+    const double centre_share = option(argc, argv, "--crop-centre").empty()
+                                    ? 0.132
+                                    : std::stod(option(argc, argv, "--crop-centre"));
+    // The detector's own input range, measured rather than assumed: `[-1, 1]` is
+    // BlazeFace's training range and is the default; raw `0..255` is measurably worse on
+    // the only take in the tree (3 of 12 frames at 0.61 confidence against 4 of 12 at
+    // 0.66). That take is a screen recording of this application's window whose tracked
+    // box sits on the 3D viewport, so it holds a mannequin rather than a face (see
+    // docs/round2-flowhmr-retarget-face.md) — the comparison separates the two ranges but
+    // says nothing about how well either works on a real face.
+    const std::string detector_text = option(argc, argv, "--detector-scale");
+    const double detector_scale = detector_text == "255" ? 255.0 : 127.5;
+    const double detector_centre = detector_text == "255" ? 0.0 : 127.5;
+    const double face_margin = option(argc, argv, "--face-margin").empty()
+                                   ? 1.5
+                                   : std::stod(option(argc, argv, "--face-margin"));
+
+    std::string error;
+    Value state;
+    if (!Value::parse(read_text(project / "project.json"), state, error)) {
+        std::fprintf(stderr, "error: project.json: %s\n", error.c_str());
+        return 1;
+    }
+    int frames = state.find("frames") ? state.find("frames")->integer() : 0;
+    const double fps = state.find("fps") ? state.find("fps")->number() : 30.0;
+    // A take covers one window of the shared clip — `person_frames` names it, and the
+    // tracking row for the take is already trimmed to that window. Reading the clip's own
+    // frame count instead is what made this stage fail on a trimmed project: it demanded
+    // 1760 boxes from a table that (correctly) holds 24.
+    if (const Value* take = state.find("person_frames")) {
+        const auto& bounds = take->items();
+        if (bounds.size() == 2 && bounds[1].integer() > bounds[0].integer() &&
+            bounds[0].integer() >= 0)
+            frames = static_cast<int>(bounds[1].integer() - bounds[0].integer());
+    }
+    if (frames <= 0) {
+        std::fprintf(stderr, "error: the project has no frames\n");
+        return 1;
+    }
+
+    // The person's tracked boxes: the crop the face is taken from.
+    char folder[24] = {0};
+    std::snprintf(folder, sizeof(folder), "person_%04d", slot);
+    artifacts::Archive tracking;
+    if (!artifacts::load_any((project / "people" / folder / "tracking.npz").generic_string(),
+                             tracking, error)) {
+        std::fprintf(stderr, "error: tracking: %s\n", error.c_str());
+        return 1;
+    }
+    const artifacts::Array* boxes = tracking.find("boxes");
+    if (boxes == nullptr || boxes->dtype != artifacts::Dtype::F32 || boxes->count() < frames * 4) {
+        std::fprintf(stderr, "error: the tracking file has no boxes for %d frames\n", frames);
+        return 1;
+    }
+
+    const std::string model = (root / "models" / "graphs" / "face" /
+                               "face_landmarks_detector.onnx").generic_string();
+    if (!fs::is_regular_file(model)) {
+        std::fprintf(stderr, "error: no landmarker graph at %s\n", model.c_str());
+        return 1;
+    }
+    Ort::Env environment(ORT_LOGGING_LEVEL_ERROR, "face_track");
+    Ort::SessionOptions options;
+    options.SetIntraOpNumThreads(2);
+    Ort::Session session(environment, platform::ort_path(model).c_str(), options);
+    Ort::AllocatorWithDefaultOptions allocator;
+    const std::string input_name = session.GetInputNameAllocated(0, allocator).get();
+    std::vector<std::string> output_names;
+    for (size_t index = 0; index < session.GetOutputCount(); ++index)
+        output_names.push_back(session.GetOutputNameAllocated(index, allocator).get());
+    const char* input_ptrs[1] = {input_name.c_str()};
+    std::vector<const char*> output_ptrs;
+    for (const std::string& name : output_names) output_ptrs.push_back(name.c_str());
+
+    // The conversion emits `[N,1,1,1434]` landmarks plus a one-value presence score;
+    // the order is not part of the contract, so they are found by element count.
+    size_t landmark_output = 0;
+    size_t score_output = 1;
+    for (size_t index = 0; index < output_names.size(); ++index) {
+        const std::vector<int64_t> shape = session.GetOutputTypeInfo(index)
+                                               .GetTensorTypeAndShapeInfo()
+                                               .GetShape();
+        int64_t elements = 1;
+        for (const int64_t extent : shape) elements *= extent;
+        if (elements == face::kLandmarks * 3) landmark_output = index;
+        if (elements == 1) score_output = index;
+    }
+
+    // The detector that finds the face inside the body square. MediaPipe's task runs it
+    // for us upstream; here it is a second graph.
+    const std::string detector_model = (root / "models" / "graphs" / "face" /
+                                        "face_detector.onnx").generic_string();
+    if (!fs::is_regular_file(detector_model)) {
+        std::fprintf(stderr, "error: no face detector graph at %s\n",
+                     detector_model.c_str());
+        return 1;
+    }
+    Ort::Session detector(environment, platform::ort_path(detector_model).c_str(), options);
+    std::vector<std::string> detector_names;
+    for (size_t index = 0; index < detector.GetOutputCount(); ++index)
+        detector_names.push_back(detector.GetOutputNameAllocated(index, allocator).get());
+    std::vector<const char*> detector_ptrs;
+    for (const std::string& name : detector_names) detector_ptrs.push_back(name.c_str());
+
+    video::Reader reader;
+    if (!reader.open((project / "input.mp4").generic_string(), error)) {
+        std::fprintf(stderr, "error: clip: %s\n", error.c_str());
+        return 1;
+    }
+    const int width = reader.width();
+    const int height = reader.height();
+
+    const std::vector<std::string>& keys = face::names();
+    std::vector<float> values(static_cast<size_t>(frames) * keys.size(), 0.0f);
+    std::vector<uint8_t> valid(static_cast<size_t>(frames), 0);
+    std::vector<float> head(static_cast<size_t>(frames) * 9, 0.0f);
+    // Image-space landmarks, written only when asked for: they are what a wrong
+    // index or a wrong output layout shows up in first.
+    const std::string landmarks_text = option(argc, argv, "--landmarks-out");
+    std::vector<float> landmark_store(static_cast<size_t>(frames) * face::kLandmarks * 3, 0.0f);
+    // The square each frame was read from and the detector's score for it: with the
+    // landmarks, this is everything needed to place a disagreement with MediaPipe's own
+    // task on either the detector or the projection.
+    const std::string squares_text = option(argc, argv, "--squares-out");
+    std::vector<float> square_store(static_cast<size_t>(frames) * 4, 0.0f);
+    std::vector<uint8_t> pixels;
+    std::vector<float> crop_input(static_cast<size_t>(kCrop) * kCrop * 3, 0.0f);
+    const std::array<int64_t, 4> shape{1, kCrop, kCrop, 3};
+
+    int tracked = 0;
+    int held = 0;
+    int detected = 0;
+    double best_detection = 0.0;
+    float best_presence = -1e30f;
+    std::array<double, 24> last{};
+    bool have_last = false;
+    for (int frame = 0; frame < frames; ++frame) {
+        if (!reader.read(frame, 1, pixels, error)) {
+            std::fprintf(stderr, "error: frame %d: %s\n", frame, error.c_str());
+            return 1;
+        }
+        const Square body = body_square(boxes->f32() + static_cast<size_t>(frame) * 4,
+                                        width, height, side_share, centre_share);
+        // The detector's face when it finds one, the whole body square when it does not:
+        // a landmarker shown the body square can still succeed on a close-up clip.
+        const Crop found_face = detect_face(detector, detector_ptrs, pixels.data(), width,
+                                            height, body, detector_centre, detector_scale,
+                                            face_margin);
+        const Square square = found_face.score > 0.0
+                                  ? Square{found_face.left, found_face.top, found_face.side}
+                                  : body;
+        if (found_face.score > 0.0) {
+            ++detected;
+            best_detection = std::max(best_detection, found_face.score);
+        }
+        {
+            float* out = square_store.data() + static_cast<size_t>(frame) * 4;
+            out[0] = static_cast<float>(square.left);
+            out[1] = static_cast<float>(square.top);
+            out[2] = static_cast<float>(square.side);
+            out[3] = static_cast<float>(found_face.score);
+        }
+        crop_square(pixels.data(), width, height, square.left, square.top, square.side,
+                    crop_input.data());
+
+        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::Value input = Ort::Value::CreateTensor<float>(
+            memory, crop_input.data(), crop_input.size(), shape.data(), shape.size());
+        std::vector<Ort::Value> outputs = session.Run(Ort::RunOptions{nullptr}, input_ptrs, &input,
+                                                      1, output_ptrs.data(), output_ptrs.size());
+        const float* landmarks = outputs[landmark_output].GetTensorData<float>();
+        const float presence = *outputs[score_output].GetTensorData<float>();
+        best_presence = std::max(best_presence, presence);
+        const bool found = presence >= kPresence;
+
+        if (found) {
+            // Crop pixels -> image pixels, so the parameters are in one space even if
+            // the crop moves between frames.
+            //
+            // The graph emits interleaved triplets per landmark in its own axis order:
+            // channel 0 is image x, channel 1 is depth towards the camera, channel 2 is
+            // image y measured **upwards**. That reading comes from the only take in the
+            // tree, where a triplet read planar or with y in channel 1 scatters every mesh
+            // neighbourhood while this one gives a coherent ring and level eyes — but the
+            // take holds a mannequin rather than a face, so the sign stays unconfirmed
+            // until it is repeated on real frontal footage
+            // (docs/round2-flowhmr-retarget-face.md). `face::compute` wants y down and z
+            // towards the camera, so two of the three are rewritten here.
+            const double scale = square.side / kCrop;
+            std::vector<float> points(static_cast<size_t>(face::kLandmarks) * 3, 0.0f);
+            for (int index = 0; index < face::kLandmarks; ++index) {
+                const float* source = landmarks + static_cast<size_t>(index) * 3;
+                points[static_cast<size_t>(index) * 3] =
+                    static_cast<float>(square.left + source[0] * scale);
+                points[static_cast<size_t>(index) * 3 + 1] =
+                    static_cast<float>(square.top - source[2] * scale);
+                points[static_cast<size_t>(index) * 3 + 2] = static_cast<float>(source[1] * scale);
+            }
+            std::copy(points.begin(), points.end(),
+                      landmark_store.begin() +
+                          static_cast<size_t>(frame) * face::kLandmarks * 3);
+            face::Params params;
+            face::Frame frame_basis;
+            std::string why;
+            if (face::compute(points.data(), face::kLandmarks, params, frame_basis, why)) {
+                const double table[] = {
+                    params.jaw_open,        params.jaw_side,         params.jaw_forward,
+                    params.blink_left,      params.blink_right,      params.squint_left,
+                    params.squint_right,    params.brow_up_left,     params.brow_up_right,
+                    params.brow_inner_left, params.brow_inner_right, params.mouth_corner_up_left,
+                    params.mouth_corner_up_right, params.mouth_wide,  params.lip_pucker,
+                    params.lip_roll_upper,  params.lip_roll_lower,   params.cheek_up_left,
+                    params.cheek_up_right,  params.gaze_x,           params.gaze_y,
+                    params.head_yaw,        params.head_pitch,       params.head_roll};
+                std::copy(table, table + keys.size(), last.begin());
+                std::copy(frame_basis.basis.begin(), frame_basis.basis.end(),
+                          head.begin() + static_cast<size_t>(frame) * 9);
+                valid[static_cast<size_t>(frame)] = 1;
+                have_last = true;
+                ++tracked;
+            }
+        }
+        if (valid[static_cast<size_t>(frame)] == 0 && have_last) {
+            // A gap repeats the last good sample instead of interpolating through it:
+            // a face that is briefly lost must not invent a new expression.
+            valid[static_cast<size_t>(frame)] = 2;
+            ++held;
+        }
+        for (size_t index = 0; index < keys.size(); ++index)
+            values[static_cast<size_t>(frame) * keys.size() + index] =
+                static_cast<float>(last[index]);
+    }
+
+    // Smooth each parameter across the take in capture order. The filter is causal, so
+    // seeking and looping never change a frame; a held frame repeats the last smoothed
+    // sample and a missing one stays neutral.
+    {
+        std::vector<one_euro::Filter> filters;
+        filters.reserve(keys.size());
+        for (const std::string& key : keys) filters.emplace_back(one_euro::settings_for(key));
+        std::array<double, 24> smoothed{};
+        const double dt = fps > 0.0 ? 1.0 / fps : 1.0 / 30.0;
+        for (int frame = 0; frame < frames; ++frame) {
+            const size_t base = static_cast<size_t>(frame) * keys.size();
+            for (size_t index = 0; index < keys.size(); ++index) {
+                if (valid[static_cast<size_t>(frame)] == 1)
+                    smoothed[index] = filters[index].update(values[base + index], dt);
+                values[base + index] = static_cast<float>(smoothed[index]);
+            }
+        }
+    }
+
+    artifacts::Archive archive;
+    {
+        artifacts::Array version = artifacts::Array::make_i64("version", {});
+        const int64_t one = 1;
+        std::memcpy(version.bytes.data(), &one, sizeof(one));
+        archive.add(std::move(version));
+    }
+    {
+        artifacts::Array rate = artifacts::Array::make_f32("fps", {});
+        rate.f32()[0] = static_cast<float>(fps);
+        archive.add(std::move(rate));
+    }
+    {
+        artifacts::Array count = artifacts::Array::make_i64("frames", {});
+        const int64_t total = frames;
+        std::memcpy(count.bytes.data(), &total, sizeof(total));
+        archive.add(std::move(count));
+    }
+    {
+        artifacts::Array table = artifacts::Array::make_f32(
+            "values", {frames, static_cast<int64_t>(keys.size())});
+        std::memcpy(table.bytes.data(), values.data(), values.size() * sizeof(float));
+        archive.add(std::move(table));
+    }
+    {
+        artifacts::Array mask = artifacts::Array::make_u8("valid", {frames});
+        std::memcpy(mask.bytes.data(), valid.data(), valid.size());
+        archive.add(std::move(mask));
+    }
+    {
+        artifacts::Array basis = artifacts::Array::make_f32("head", {frames, 3, 3});
+        std::memcpy(basis.bytes.data(), head.data(), head.size() * sizeof(float));
+        archive.add(std::move(basis));
+    }
+    if (!artifacts::save_npz(out_text, archive, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    if (!landmarks_text.empty()) {
+        artifacts::Array cloud = artifacts::Array::make_f32(
+            "landmarks", {frames, face::kLandmarks, 3});
+        std::memcpy(cloud.bytes.data(), landmark_store.data(),
+                    landmark_store.size() * sizeof(float));
+        if (!artifacts::save_npy(landmarks_text, cloud, error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    if (!squares_text.empty()) {
+        artifacts::Array table = artifacts::Array::make_f32("squares", {frames, 4});
+        std::memcpy(table.bytes.data(), square_store.data(),
+                    square_store.size() * sizeof(float));
+        if (!artifacts::save_npy(squares_text, table, error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    std::printf("face: %d frames, %d tracked, %d held, %d found by the detector, "
+                "best detection %.2f, best presence %.1f, %zu parameters, %s\n",
+                frames, tracked, held, detected, best_detection,
+                static_cast<double>(best_presence), keys.size(), out_text.c_str());
+    return 0;
+}

@@ -1041,6 +1041,18 @@
           symmetric.checked = Boolean(settings.symmetric);
           mesh.checked = Boolean(settings.mesh);
           scene.checked = Boolean(settings.scene);
+          // Reopen where it was left: the format last used, then the name that was typed.
+          // Format goes first because `syncFormat` rewrites the extension, and the name is
+          // only restored when one was actually saved — a fresh project keeps the take's.
+          const saved = settings.format;
+          if (saved && saved !== format.value) {
+            const option = Array.from(format.options).find((item) => item.value === saved);
+            if (option && !option.disabled) {
+              format.value = saved;
+              syncFormat();
+            }
+          }
+          if (typeof settings.name === "string" && settings.name) name.value = settings.name;
         }).catch(() => {});
       },
       buttons: [
@@ -1061,11 +1073,14 @@
     const settings = values || {format: "bvh", profile: "generic", tpose: false};
     const format = settings.format === "fbx" ? "fbx"
       : settings.format === "blend" ? "blend" : "bvh";
-    await api.post(`${api.projectPath(id)}/export`,
-                   {profile: settings.profile, tpose: settings.tpose,
-                    origin: Boolean(settings.origin),
-                    symmetric: Boolean(settings.symmetric), fbx: true,
-                    mesh: Boolean(settings.mesh), scene: Boolean(settings.scene)});
+    // The run remembers itself: format and name go with the other options, so the next
+    // `exportDialog` opens on the same choice. `name` is only sent when there is one.
+    const payload = {profile: settings.profile, tpose: settings.tpose,
+                     origin: Boolean(settings.origin),
+                     symmetric: Boolean(settings.symmetric), fbx: true,
+                     mesh: Boolean(settings.mesh), scene: Boolean(settings.scene), format};
+    if (settings.name) payload.name = settings.name;
+    await api.post(`${api.projectPath(id)}/export`, payload);
     if (format === "blend") {
       // Blender itself saves the project, so the bundle is a job; the zip follows.
       await startJob("blend", {
@@ -1787,6 +1802,111 @@
   // Headless check: the export dialog switches format, which retargets the file
   // name, greys out the profile that only applies to BVH and opens the two
   // Blender-only options only for the project format.
+  // Drives the assembly panel the way an operator does: arm a slot, pick a bone by
+  // name, flip the sides, then save and read the map back from the server.
+  async function assemblySelftest() {
+    // The panel loads through three requests (list, skeleton, map), so the test
+    // polls for what it needs instead of sleeping a fixed time and hoping.
+    const waitFor = async (probe, limit = 8000) => {
+      const start = Date.now();
+      while (Date.now() - start < limit) {
+        const value = probe();
+        if (value) return value;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      return null;
+    };
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    RGB.Assembly.open();
+    const ready = await waitFor(() => {
+      const found = document.querySelectorAll(".assembly-slot");
+      return found.length === 22 ? found : null;
+    });
+    const count = ready ? ready.length : document.querySelectorAll(".assembly-slot").length;
+    // Every read goes back to the live DOM: `refresh()` rebuilds the rows, so a
+    // captured node would report what the panel used to say.
+    const rowFor = (slot) => Array.from(document.querySelectorAll(".assembly-slot")).find(
+      (row) => row.querySelector(".assembly-slot-name").textContent === slot);
+    const valueOf = (slot) => {
+      const row = rowFor(slot);
+      const cell = row && row.querySelector(".assembly-slot-bone");
+      const text = cell ? cell.textContent : "";
+      return text && text !== "—" ? text : null;
+    };
+    const slots = ["Hips", "LeftUpLeg", "RightUpLeg", "Spine", "LeftLeg", "RightLeg",
+                   "Spine1", "LeftFoot", "RightFoot", "Spine2", "LeftToeBase",
+                   "RightToeBase", "Neck", "LeftShoulder", "RightShoulder", "Head",
+                   "LeftArm", "RightArm", "LeftForeArm", "RightForeArm", "LeftHand",
+                   "RightHand"];
+    const filled = slots.filter((slot) => valueOf(slot)).length;
+    const opened = count === 22 && filled >= 18;
+
+    // Arm the toe slot (usually empty on a rig without toes) and pick a bone for it.
+    let assigned = null;
+    const search = document.getElementById("assembly-search");
+    const save = document.getElementById("assembly-save");
+    const toeRow = rowFor("LeftToeBase");
+    if (toeRow && search) {
+      toeRow.click();
+      search.value = "jnt_";
+      search.dispatchEvent(new Event("input", {bubbles: true}));
+      const match = await waitFor(() => {
+        const found = document.querySelector(".assembly-match:not(.empty)");
+        return found || null;
+      });
+      if (match) {
+        match.click();
+        assigned = valueOf("LeftToeBase");
+      }
+    }
+    const dirty = Boolean(save && !save.disabled);
+
+    // The flip swaps a left slot with its right counterpart.
+    const beforeLeft = valueOf("LeftUpLeg");
+    const beforeRight = valueOf("RightUpLeg");
+    const flip = document.getElementById("assembly-flip");
+    if (flip) flip.click();
+    const flipped = valueOf("LeftUpLeg") === beforeRight &&
+                    valueOf("RightUpLeg") === beforeLeft;
+    if (flip) flip.click();   // back to what the inference said
+
+    let saved = false;
+    if (save && !save.disabled) {
+      save.click();
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      const project = typeof RGB.Shell.state.project === "string"
+        ? RGB.Shell.state.project
+        : RGB.Shell.state.project.id;
+      const map = await RGB.Api.get(
+        `${RGB.Api.projectPath(project)}/characters/` +
+        `${encodeURIComponent(RGB.Assembly.state().id)}/map`);
+      saved = Boolean(assigned) && map.body.LeftToeBase === assigned;
+    }
+
+    const ok = opened && Boolean(assigned) && dirty && flipped && saved;
+    const panel = RGB.Assembly.state();
+    // What the panel itself saw: the id it asked for and what the server answered.
+    // Shell state carries the id string itself.
+    const pid = typeof RGB.Shell.state.project === "string"
+      ? RGB.Shell.state.project
+      : (RGB.Shell.state.project && RGB.Shell.state.project.id);
+    let chars = "?";
+    try {
+      const probe = await RGB.Api.get(`${RGB.Api.projectPath(pid)}/characters`);
+      chars = (probe.characters || []).length;
+    } catch (problem) {
+      chars = "err:" + RGB.Api.localize(problem);
+    }
+    const label = `assembly-selftest: ${ok ? "ok" : "fail"} slots=${filled}/22 ` +
+                  `assigned=${assigned} dirty=${dirty} flip=${flipped} saved=${saved}` +
+                  ` container=${Boolean(document.getElementById("assembly-slots"))}` +
+                  ` skeleton=${Boolean(panel.skeleton)} map=${Boolean(panel.map)}` +
+                  ` id=${panel.id || "-"} status=${panel.status || "-"}` +
+                  ` pid=${pid} server=${chars}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
   async function exportSelftest() {
     await new Promise((resolve) => setTimeout(resolve, 500));
     exportDialog();
@@ -2199,6 +2319,11 @@
       shell.closeMenus();
       openProjectDialog();
     });
+    document.getElementById("action-import-character").addEventListener("click", () => {
+      shell.closeMenus();
+      // The panel imports, lists and maps a character rig; it needs an open project.
+      RGB.Assembly.open();
+    });
     document.getElementById("action-export").addEventListener("click", () => {
       shell.closeMenus();
       exportDialog();
@@ -2251,6 +2376,7 @@
     else if (initial && selftest === "footlock") await footLockSelftest();
     else if (initial && selftest === "lang") await languageSelftest(query);
     else if (initial && selftest === "export") await exportSelftest();
+    else if (initial && selftest === "assembly") await assemblySelftest();
     else if (initial && selftest === "timeline") await timelineSelftest();
     else if (initial && selftest === "upload") await uploadSelftest();
     else if (initial && selftest === "render") await renderSelftest();

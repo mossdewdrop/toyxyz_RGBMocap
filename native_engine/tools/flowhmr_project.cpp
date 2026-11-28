@@ -8,6 +8,7 @@
 // the tokens. That is what makes a 690-frame 1080p clip fit in the same box as an
 // 8 GiB card.
 #define NOMINMAX
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include "../src/gpu.h"
 #include "../src/placement.h"
 #include "../src/project.h"
+#include "../src/camera_refine.h"
 #include "../src/services.h"
 #include "../src/flow_decode.h"
 #include "../src/json.h"
@@ -48,6 +50,44 @@ bool flag(int argc, char** argv, const char* name) {
     for (int index = 1; index < argc; ++index)
         if (std::strcmp(argv[index], name) == 0) return true;
     return false;
+}
+
+// The intrinsics the token stage and the placement fit must both use.
+//
+// The reference takes the element-wise median of the frames whose calibration is
+// usable, and refuses a track with none of them: a focal guessed from the image
+// size is only correct for a locked camera. `np.isclose` at a value of 1 allows
+// about 1e-5, which is the tolerance the bottom row is compared with here.
+bool feature_intrinsics(const std::vector<float>& full, int frames, float out[9],
+                        std::string& error) {
+    constexpr float kRowTolerance = 1e-5f;
+    std::vector<float> valid;
+    for (int frame = 0; frame < frames; ++frame) {
+        const float* k = full.data() + static_cast<size_t>(frame) * 9;
+        bool usable = k[0] > 0.0f && k[4] > 0.0f;
+        for (int cell = 0; cell < 9 && usable; ++cell) usable = std::isfinite(k[cell]);
+        usable = usable && std::fabs(k[6]) <= kRowTolerance &&
+                 std::fabs(k[7]) <= kRowTolerance &&
+                 std::fabs(k[8] - 1.0f) <= kRowTolerance;
+        if (usable) valid.insert(valid.end(), k, k + 9);
+    }
+    if (valid.empty()) {
+        error = "the camera track has no valid original-frame intrinsics; run the camera "
+                "stage again";
+        return false;
+    }
+    const int count = static_cast<int>(valid.size() / 9);
+    std::vector<float> column(static_cast<size_t>(count));
+    for (int cell = 0; cell < 9; ++cell) {
+        for (int entry = 0; entry < count; ++entry)
+            column[static_cast<size_t>(entry)] = valid[static_cast<size_t>(entry) * 9 + cell];
+        std::sort(column.begin(), column.end());
+        out[cell] = count % 2 == 1
+                        ? column[static_cast<size_t>(count / 2)]
+                        : 0.5f * (column[static_cast<size_t>(count / 2 - 1)] +
+                                  column[static_cast<size_t>(count / 2)]);
+    }
+    return true;
 }
 
 std::string read_text(const fs::path& path) {
@@ -81,10 +121,12 @@ void report_free(const char* service) {
 
 int main(int argc, char** argv) {
     const std::string project_text = option(argc, argv, "--project");
-    if (project_text.empty()) {
+    if (project_text.empty() && option(argc, argv, "--intrinsics-probe").empty()) {
         std::fprintf(stderr, "usage: flowhmr_project --project <dir> [--root <dir>] [--gpu] "
                              "[--person 1] [--interval 1] [--resolution 512] [--steps 20] "
-                             "[--camera-only] [--plan-only] [--out-dir <dir>]\n");
+                             "[--camera-only] [--plan-only] [--out-dir <dir>]\n"
+                             "       flowhmr_project --intrinsics-probe <camera.npz> "
+                             "[--intrinsics-size WxH]\n");
         return 2;
     }
     const fs::path project(project_text);
@@ -106,6 +148,63 @@ int main(int argc, char** argv) {
                                                            : std::stoi(option(argc, argv, "--steps"));
     // A checked person's results can live beside the clip in their own folder.
     const std::string out_dir_text = option(argc, argv, "--out-dir");
+
+    // `--intrinsics-probe <camera.npz>` prints the median the token stage would feed,
+    // so the rule can be checked without loading a model — the way `--plan-only`
+    // checks the VRAM plan. `--intrinsics-size WxH` adds the shared-camera resolution
+    // check, which needs a take size the probe does not otherwise have.
+    const std::string probe_text = option(argc, argv, "--intrinsics-probe");
+    if (!probe_text.empty()) {
+        std::string probe_error;
+        artifacts::Archive camera_file;
+        if (!artifacts::load_any(probe_text, camera_file, probe_error)) {
+            std::fprintf(stderr, "error: %s\n", probe_error.c_str());
+            return 1;
+        }
+        if (const artifacts::Array* space = camera_file.find("k_space"))
+            if (space->text() != "original_frame") {
+                std::fprintf(stderr,
+                             "error: the camera intrinsics are not in the original frame "
+                             "(k_space = %s)\n",
+                             space->text().c_str());
+                return 1;
+            }
+        if (const std::string size_text = option(argc, argv, "--intrinsics-size");
+            !size_text.empty()) {
+            int want_width = 0;
+            int want_height = 0;
+            if (std::sscanf(size_text.c_str(), "%dx%d", &want_width, &want_height) != 2) {
+                std::fprintf(stderr, "error: --intrinsics-size wants WxH\n");
+                return 2;
+            }
+            if (const artifacts::Array* size = camera_file.find("image_size_hw"))
+                if (size->dtype != artifacts::Dtype::I64 || size->count() != 2 ||
+                    size->i64()[0] != want_height || size->i64()[1] != want_width) {
+                    std::fprintf(stderr,
+                                 "error: the camera was solved at a different resolution "
+                                 "than %dx%d\n",
+                                 want_width, want_height);
+                    return 1;
+                }
+        }
+        const artifacts::Array* k = camera_file.find("K");
+        if (k == nullptr || k->dtype != artifacts::Dtype::F32 || k->shape.size() != 3 ||
+            k->shape[1] != 3 || k->shape[2] != 3) {
+            std::fprintf(stderr, "error: the camera file has no (frames, 3, 3) intrinsics\n");
+            return 1;
+        }
+        const int count = static_cast<int>(k->shape[0]);
+        const std::vector<float> track(k->f32(), k->f32() + static_cast<size_t>(count) * 9);
+        float median[9] = {0};
+        if (!feature_intrinsics(track, count, median, probe_error)) {
+            std::fprintf(stderr, "error: %s\n", probe_error.c_str());
+            return 1;
+        }
+        std::printf("intrinsics:");
+        for (const float value : median) std::printf(" %.9g", value);
+        std::printf("\n");
+        return 0;
+    }
 
     std::string error;
     Value state;
@@ -266,6 +365,27 @@ int main(int argc, char** argv) {
                          frames);
             return 1;
         }
+        // The shared track has to describe this take, not just have the right shape:
+        // original-frame intrinsics at this take's resolution are what the reference
+        // refuses to build over.
+        if (const artifacts::Array* space = shared.find("k_space")) {
+            if (space->text() != "original_frame") {
+                std::fprintf(stderr,
+                             "error: the shared camera intrinsics are not in the original "
+                             "frame (k_space = %s)\n",
+                             space->text().c_str());
+                return 1;
+            }
+        }
+        if (const artifacts::Array* size = shared.find("image_size_hw")) {
+            if (size->dtype != artifacts::Dtype::I64 || size->count() != 2 ||
+                size->i64()[0] != height || size->i64()[1] != width) {
+                std::fprintf(stderr,
+                             "error: the shared camera was solved at a different resolution "
+                             "than this take\n");
+                return 1;
+            }
+        }
     } else if (requested_interval == -1) {
         // A locked camera: identity pose, one fixed focal, no VGGT at all.
         camera_rt.assign(static_cast<size_t>(frames) * 16, 0.0f);
@@ -386,6 +506,125 @@ int main(int argc, char** argv) {
         }
         vggt::to_yup(camera_rt.data(), frames, yup);
     }
+    // Refine Camera Rotation (upstream `mocap/camera_background.refine`): re-estimate the
+    // track's *rotations* from the background the actors do not cover, before anything is
+    // built against them. The camera centres and the intrinsics stay exactly as the solve
+    // left them — that is the promise the pass makes, and the reason it is safe to run on a
+    // take someone already looked at.
+    // The project's own switch drives it too, so the option the page stores is no longer a
+    // field nothing reads; `--refine-camera` stays for a one-off run on a take that never
+    // had it set.
+    bool refine_camera = flag(argc, argv, "--refine-camera");
+    if (!refine_camera)
+        if (const jsonlite::Value* options = state.find("flow_options"))
+            if (const jsonlite::Value* toggle = options->find("background"))
+                if (toggle->is_bool()) refine_camera = toggle->boolean();
+    if (refine_camera) {
+        camera_refine::RefineInput request;
+        request.width = 960;
+        request.height = std::max(
+            1, static_cast<int>(std::lround(960.0 * height / std::max(1, width))));
+        request.frames = frames;
+        request.fps = fps;
+        request.source_width = width;
+        const double preview = 960.0 / std::max(1, width);
+        for (int row = 0; row < 3; ++row)
+            for (int column = 0; column < 3; ++column)
+                request.intrinsics[static_cast<size_t>(row * 3 + column)] =
+                    full_intrinsic[static_cast<size_t>(row * 3 + column)] *
+                    (row < 2 ? preview : 1.0);
+        request.rotations.resize(static_cast<size_t>(frames));
+        for (int frame = 0; frame < frames; ++frame)
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    request.rotations[static_cast<size_t>(frame)]
+                                     [static_cast<size_t>(row * 3 + column)] =
+                        camera_rt[static_cast<size_t>(frame) * 16 +
+                                  static_cast<size_t>(row * 4 + column)];
+        if (const artifacts::Array* boxes = tracking.find("boxes")) {
+            if (boxes->dtype == artifacts::Dtype::F32 &&
+                boxes->count() >= static_cast<int64_t>(frames) * 4) {
+                camera_refine::BoxTrack entry;
+                entry.start = 0;
+                for (int frame = 0; frame < frames; ++frame)
+                    entry.boxes.push_back(
+                        {boxes->f32()[static_cast<size_t>(frame) * 4],
+                         boxes->f32()[static_cast<size_t>(frame) * 4 + 1],
+                         boxes->f32()[static_cast<size_t>(frame) * 4 + 2],
+                         boxes->f32()[static_cast<size_t>(frame) * 4 + 3]});
+                request.boxes.push_back(std::move(entry));
+            }
+        }
+        const auto preview_of = [&](int index, std::vector<uint8_t>& grey) {
+            std::vector<uint8_t> pixels;
+            if (!reader.read(index, 1, pixels, error)) return false;
+            camera_refine::grey_preview(pixels, reader.width(), reader.height(), request.width,
+                                        grey);
+            return true;
+        };
+        std::vector<camera_refine::Mat3> refined;
+        const camera_refine::RefineReport report =
+            camera_refine::refine(request, preview_of, refined);
+        if (report.accepted > 0 && refined.size() == static_cast<size_t>(frames)) {
+            // `vggt::to_yup` right-multiplies by diag(1, -1, -1, 1) — it negates columns 1
+            // and 2 — so the same correction applies on the left of the Y-up track as of the
+            // camera's own. No conjugation, and no second estimation to drift from this one.
+            const auto multiply = [](const camera_refine::Mat3& first,
+                                     const camera_refine::Mat3& second) {
+                camera_refine::Mat3 out{};
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column) {
+                        double sum = 0.0;
+                        for (int step = 0; step < 3; ++step)
+                            sum += first[static_cast<size_t>(row * 3 + step)] *
+                                   second[static_cast<size_t>(step * 3 + column)];
+                        out[static_cast<size_t>(row * 3 + column)] = sum;
+                    }
+                return out;
+            };
+            for (int frame = 0; frame < frames; ++frame) {
+                camera_refine::Mat3 before{};
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        before[static_cast<size_t>(row * 3 + column)] =
+                            camera_rt[static_cast<size_t>(frame) * 16 +
+                                      static_cast<size_t>(row * 4 + column)];
+                camera_refine::Mat3 inverse{};
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        inverse[static_cast<size_t>(row * 3 + column)] =
+                            before[static_cast<size_t>(column * 3 + row)];
+                const camera_refine::Mat3 correction =
+                    multiply(refined[static_cast<size_t>(frame)], inverse);
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        camera_rt[static_cast<size_t>(frame) * 16 +
+                                  static_cast<size_t>(row * 4 + column)] =
+                            static_cast<float>(refined[static_cast<size_t>(frame)]
+                                                       [static_cast<size_t>(row * 3 + column)]);
+                camera_refine::Mat3 lifted{};
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        lifted[static_cast<size_t>(row * 3 + column)] =
+                            yup[static_cast<size_t>(frame) * 16 +
+                                static_cast<size_t>(row * 4 + column)];
+                const camera_refine::Mat3 applied = multiply(correction, lifted);
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        yup[static_cast<size_t>(frame) * 16 +
+                            static_cast<size_t>(row * 4 + column)] =
+                            static_cast<float>(applied[static_cast<size_t>(row * 3 + column)]);
+            }
+        }
+        char message[256];
+        std::snprintf(message, sizeof(message),
+                      "refine camera: %d samples, %d accepted, held-out %.3f -> %.3f px, "
+                      "correction %.3f deg, %s",
+                      report.samples, report.accepted, report.before_px, report.after_px,
+                      report.correction_degrees, report.reason.c_str());
+        std::puts(message);
+    }
+
     {
         artifacts::Archive camera_file;
         const auto add = [&camera_file](const char* name, const std::vector<float>& values,
@@ -399,6 +638,15 @@ int main(int argc, char** argv) {
         add("RT_vggt", camera_rt, {frames, 4, 4});
         add("camera_RT_yup", yup, {frames, 4, 4});
         add("K", full_intrinsic, {frames, 3, 3});
+        // The two fields the reference's reader validates before it hands a focal to
+        // the features; written here so both implementations check the same things.
+        camera_file.add(artifacts::Array::make_text("k_space", "original_frame"));
+        {
+            artifacts::Array size = artifacts::Array::make_i64("image_size_hw", {2});
+            const int64_t resolution[2] = {height, width};
+            std::memcpy(size.bytes.data(), resolution, sizeof(resolution));
+            camera_file.add(std::move(size));
+        }
         if (!artifacts::save_npz((output / "flow_camera.npz").generic_string(), camera_file,
                                  error)) {
             std::fprintf(stderr, "error: write camera: %s\n", error.c_str());
@@ -426,9 +674,30 @@ int main(int argc, char** argv) {
         }
         sam_started = true;
     }
-    const float focal = std::hypot(static_cast<float>(width), static_cast<float>(height));
-    const float intrinsic_values[9] = {focal, 0.0f, width / 2.0f, 0.0f, focal, height / 2.0f,
-                                       0.0f, 0.0f, 1.0f};
+    // A locked camera has nothing solved to feed; every other mode uses the median of
+    // the camera track, which is what the reference passes to both the token stage and
+    // the placement fit. A focal derived from the image size only matches a synthetic
+    // view, so it is no longer the fallback for a solved camera.
+    float intrinsic_values[9] = {0.0f, 0.0f, static_cast<float>(width) / 2.0f,
+                                 0.0f, 0.0f, static_cast<float>(height) / 2.0f,
+                                 0.0f, 0.0f, 1.0f};
+    if (camera_from.empty() && requested_interval == -1) {
+        const float focal = std::hypot(static_cast<float>(width), static_cast<float>(height));
+        intrinsic_values[0] = focal;
+        intrinsic_values[4] = focal;
+    } else if (!feature_intrinsics(full_intrinsic, frames, intrinsic_values, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    if (intrinsic_values[0] != std::hypot(static_cast<float>(width), static_cast<float>(height))) {
+        char note[160];
+        std::snprintf(note, sizeof(note),
+                      "camera: features and placement use the solved intrinsics "
+                      "(fx %.1f, fy %.1f, cx %.1f, cy %.1f)",
+                      intrinsic_values[0], intrinsic_values[4], intrinsic_values[2],
+                      intrinsic_values[5]);
+        std::puts(note);
+    }
     std::vector<float> tokens(static_cast<size_t>(frames) * services::Sam::kTokenDim, 0.0f);
     // The SAM stage also proposes one box per hand; the HaMeR refinement pass
     // crops with them, so they are kept beside the project.

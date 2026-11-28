@@ -691,13 +691,35 @@ int run_contact_plan(const std::string& input_text, const std::string& out_text)
     }
     std::string plan_mode;
     if (const artifacts::Array* mode_array = input.find("mode")) plan_mode = mode_array->text();
+    // Optional saved timing (counts + ranges, the layout the contacts edit stores). An
+    // *empty* pair of tracks is not "no timing": it is an edit that says "lock nothing",
+    // and the plan has to come back with no stances rather than with the automatic ones
+    // (upstream 4a2e22f). `counts` therefore decides whether the timing is used at all.
+    std::vector<double> count_values, range_values;
+    read_values(input, "counts", count_values);
+    read_values(input, "ranges", range_values);
+    std::array<std::vector<std::array<int, 2>>, 2> timing;
+    const std::array<std::vector<std::array<int, 2>>, 2>* saved_timing = nullptr;
+    if (!count_values.empty()) {
+        size_t cursor = 0;
+        for (size_t track = 0; track < count_values.size() && track < 2; ++track) {
+            for (int index = 0; index < static_cast<int>(count_values[track]); ++index) {
+                if (cursor * 2 + 1 >= range_values.size()) break;
+                timing[track].push_back({static_cast<int>(range_values[cursor * 2]),
+                                         static_cast<int>(range_values[cursor * 2 + 1])});
+                ++cursor;
+            }
+        }
+        saved_timing = &timing;
+    }
     correction::Plan plan;
     const bool planned =
         (plan_mode == "multi_level")
             ? correction::prepare_levels(probes, probability_values, frames, fps, settings, plan)
             : correction::prepare(probes, probability_values, frames, fps, settings,
                                   !floor_values.empty(),
-                                  floor_values.empty() ? 0.0 : floor_values[0], plan);
+                                  floor_values.empty() ? 0.0 : floor_values[0], plan,
+                                  saved_timing);
     if (!planned) {
         std::fprintf(stderr, "error: contact plan rejected the input\n");
         return 1;

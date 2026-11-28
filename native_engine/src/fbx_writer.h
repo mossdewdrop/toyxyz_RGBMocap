@@ -24,6 +24,11 @@ struct Take {
     std::vector<double> display;                // 52 * 9, display basis, row-major
     std::vector<std::array<double, 3>> tip;     // 52 leaf tips in the display frames
     std::vector<double> frames;                 // count * 52 * 16
+    // Joints whose translation *animates* rather than holding a rigid offset — the face's
+    // expression bones, which are points rather than joints. Empty keeps the old contract
+    // (only the root translates); a 1 marks a joint that gets its own `Lcl Translation`
+    // curve, and whose offset invariant is therefore not enforced.
+    std::vector<uint8_t> translate;
     int count = 0;
     double fps = 30.0;
     std::array<double, 16> transform{{1.0, 0.0, 0.0, 0.0,
