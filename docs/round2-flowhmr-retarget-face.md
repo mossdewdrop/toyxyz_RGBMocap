@@ -1564,6 +1564,10 @@ The probe is `probe_retarget_soles.py` in this session's scratch, deliberately n
 
 ## Where the round stands (2026-11-28)
 
+For a successor starting cold, [handover.md](handover.md) carries the same state in the form
+you need on day one: paths, build/verify commands, the open items with their evidence, and the
+environment facts that cost time to learn.
+
 `check.cmd`: **100 checks, all passing**, on the source in this commit; `dist/` is installed
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
 the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
