@@ -1474,13 +1474,13 @@ New:
 | `check_export_floor_cpp.py` | exported root height matches the shared floor |
 | `check_rig_import.py` | Anna descriptor reproduces the fixture table |
 | `check_rig_infer_cpp.py` | ≥18/22 slots from geometry alone on Anna; stable across re-import |
-| `check_retarget_generic_cpp.py` | user-rig solve vs the 52-joint special case |
+| `check_retarget_generic_cpp.py` | **not written, and nothing is missing.** There is no second source path to compare: the source is always the 52-joint take, and the target side is already arbitrary — `check_retarget_rig_cpp.py` retargets onto a 149-bone character |
+| `check_retarget_soles_cpp.py` | **not written, and this is a real gap.** Nothing measures sole penetration on a retargeted character, so B4's "whole-body sole penetration ≤ 2 mm" is asserted only for the FBX bind (`check_fbx_export_cpp.py`). The measurement needs the per-frame mesh, which `export_mesh` already writes |
+| `check_vmd_export_cpp.py` | **not written, because there is no VMD exporter.** See the B5 note: a file that loads and animates wrongly is worse than no file, and correctness needs the PMX side first |
 | `check_retarget_rig_cpp.py` | source take → character BVH: hierarchy, rigid offsets, root scaling, motion |
 | `check_retarget_clavicle_cpp.py` | A-pose shoulder behaviour vs upstream reference |
 | `check_empty_contacts_cpp.py` | an empty saved contact set locks no frame, and differs from the automatic plan |
 | `check_retarget_fingers_cpp.py` | every mapped finger bone samples the source at its own place on the chain |
-| `check_retarget_soles_cpp.py` | rest pose contact, ≤2 mm penetration |
-| `check_vmd_export_cpp.py` (extended) | placement + root-motion tracks |
 | `check_face_params_cpp.py` | parameter layer vs vendored reference, three states |
 | `check_face_track_cpp.py` | recorded take: artifact shape, face found, three-state rule, determinism, crop knob |
 | `check_one_euro_cpp.py` | seed, noise reduction, wider band reaches a step sooner, reseed after a gap, determinism |
@@ -1521,7 +1521,7 @@ version.
 | Track | State |
 |---|---|
 | A. FlowHMR | A1 intrinsics, A3 background refine (estimator → pass → job chain), A4 export floor: **done**. A2 measured and closed as not-transferable |
-| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts, B5 FBX + VMD placement/root motion + remembered dialog, BVH↔FBX agree to 0.0000: **done** |
+| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts, B5 FBX + remembered dialog, BVH↔FBX agree to 0.0000: **done**. VMD is **not written** — its correctness needs the PMX side of the character path, see the B5 note |
 | C. Face | C1 stage, C2 expression bones (169-bone take), C3 driver points + Blender import: **done**. C4 morph targets and B6 presets: blocked, see below |
 | Reference | `_legacy_python` re-synced to upstream `5a9726c` for every torch-free module the checks use; the five that carry the torch eviction stay as this tree's own |
 
@@ -1530,5 +1530,6 @@ version.
 | Item | Needs |
 |---|---|
 | C1c landmarker/iris validation, C4 MMD morph | a real frontal close-up take (face ≥ ~200 px). The tree's only face clip is a screen recording of the app's own window, so MediaPipe finds no face and the landmarker confabulates |
-| B5 VMD's PMX path, B6 built-in character cards | a PMX character (Anna is the only rig) |
+| VMD export, B6 built-in character cards | a PMX character. For VMD that means the whole PMX side — import, MMD bone names, MMD Tools inside Blender — because the container is the easy part and the grants are what make a file animate correctly |
+| `check_retarget_soles_cpp.py` (a real coverage gap) | the character's skinned mesh per frame; `export_mesh` writes the SMPL one, so measuring a *character's* penetration needs the Blender skinning path |
 | Naming the SAM kernel behind the run-to-run drift | a GPU profiler; cuDNN plan, CUDA-graph capture and cuBLAS workspace are already ruled out by measurement |
