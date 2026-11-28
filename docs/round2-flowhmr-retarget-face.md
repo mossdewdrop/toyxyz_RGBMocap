@@ -1475,7 +1475,7 @@ New:
 | `check_rig_import.py` | Anna descriptor reproduces the fixture table |
 | `check_rig_infer_cpp.py` | ≥18/22 slots from geometry alone on Anna; stable across re-import |
 | `check_retarget_generic_cpp.py` | **not written, and nothing is missing.** There is no second source path to compare: the source is always the 52-joint take, and the target side is already arbitrary — `check_retarget_rig_cpp.py` retargets onto a 149-bone character |
-| `check_retarget_soles_cpp.py` | **not written, and this is a real gap.** Nothing measures sole penetration on a retargeted character, so B4's "whole-body sole penetration ≤ 2 mm" is asserted only for the FBX bind (`check_fbx_export_cpp.py`). The measurement needs the per-frame mesh, which `export_mesh` already writes |
+| `check_retarget_soles_cpp.py` | **not written, and this is a real gap.** B4's "≤ 2 mm" is asserted only for the FBX bind. A probe now measures it bone-relatively, and the measurement raised a question that has to be answered first — see the note under this table |
 | `check_vmd_export_cpp.py` | **not written, because there is no VMD exporter.** See the B5 note: a file that loads and animates wrongly is worse than no file, and correctness needs the PMX side first |
 | `check_retarget_rig_cpp.py` | source take → character BVH: hierarchy, rigid offsets, root scaling, motion |
 | `check_retarget_clavicle_cpp.py` | A-pose shoulder behaviour vs upstream reference |
@@ -1488,6 +1488,17 @@ New:
 | `check_face_points_cpp.py` | schema, frame alignment, LINEAR keys |
 | `check_face_points_import.py` | the shipped importer in Blender: 20 named empties, one key per frame, LINEAR, frame 0 on `rest × scale`, idempotent. **Run by `check.cmd` since 2026-11-28** — it used to exist and be documented while nothing ever executed it |
 | `check_blender_scripts_version.py` | **not written.** The promise was "every shipped script runs on Blender 4.5 *and* 5.1". What exists: two of them — `rig_import.py` through `check_rig_pipeline_cpp.py` and `face_points_import.py` through the check above — run on **one** newer Blender (5.0), not on two versions. The risk below therefore has a partial mitigation, not the stated one |
+
+**The sole gate is measured but not set, and the measurement is the interesting part.** With
+Anna retargeted from the fixture take, her ankles sit at **0.126 m** in the bind — and the
+lowest foot bone is at **0.2146 m on every one of the 12 frames**, 88 mm above the bind, while
+the source take has its right foot planted at 0.0461 m against a 0.0479 m rest. The retarget
+places the root at `root_rest + (source_root − source_root[0]) × scale`, so at frame 0 the
+character's root is its own rest root and the 88 mm comes from the mapped leg rotations, not
+from root placement. Whether that is a faithful mapping of the source's pose or a lift is
+**open**; a ≤ 2 mm threshold cannot be set before it is answered, so no check was added rather
+than one that fails for a reason nobody has established. The probe that produced these numbers
+is `probe_retarget_soles.py` in this session's scratch.
 
 ### Risks
 
