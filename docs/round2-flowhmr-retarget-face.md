@@ -1382,7 +1382,7 @@ older than 2026-11-09, while the state this round actually ported is `5a9726c` (
 That commit is reachable as git objects in the upstream clone even though the clone's *working
 tree* sits at 2026-11-07, so the sync reads `5a9726c` and never the checkout.
 
-The 99 checks import 31 reference modules. Four are this tree's own and have no upstream
+The 100 checks import 31 reference modules. Four are this tree's own and have no upstream
 counterpart — `native_cuda`, `native_hamer`, `smpl_numpy`, `tracker_numpy` — and stay as they
 are. Of the other 27, seventeen were already byte-identical to `5a9726c`. The ten that had
 moved split on one question: *does upstream's version still run without torch?*
