@@ -1316,10 +1316,17 @@ sorted the NMS candidates with `std::sort` under a comparator that saw **only th
 and the greedy suppression pass then suppressed whichever it met first — the *kept set itself*
 changed between two runs of the same build. The comparator is now a total order (score, then
 class, then the four box edges), which makes the result a function of the scores instead of the
-sort's internals. Two runs after the fix: worst **19.58** and **19.39 px**, median
-**0.02–0.06 px**, p90 **~0.9 px** — the 3.84 ↔ 19.47 flip is gone. What is left is smaller and
-different: a *stable* ~19 px difference against the numpy reference on one detection, and about
-0.2 px of jitter on the maximum between runs.
+sort's internals. Over the runs after the fix, the body of the comparison became exact —
+**median 0.000e+00 px, p90 ≤ 0.03 px**, and some runs match the numpy reference bit for bit — so
+the systematic difference the flip was producing is gone, not merely smaller.
+
+What remains is this engine's own jitter, and it sets the shape of the gate: two runs of the same
+build differ by **0.0–3.5 px** (four pairs measured), and that noise can flip a marginal detection,
+which then costs ~19 px on one box. A maximum-based parity assertion would therefore fail on the
+detector's own noise rather than on anything being wrong. `check_detect_cpp.py` asserts the median
+(0.5 px), the p90 (2 px) and a bounded tail (24 px), **and** that two runs agree within 4 px —
+the reproducibility property that nothing was guarding before, and the one whose absence turned a
+15 px flip into an unexplained red.
 
 **A finding the certification run turned up, and it is not a tolerance question:** the
 C++ detector is not reproducible across runs. The same build on the same frames produced a
