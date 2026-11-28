@@ -1,9 +1,15 @@
 """Check that the SAM stage keeps the hand boxes HaMeR crops with.
 
-`flowhmr_project` receives two hand boxes per frame from the SAM service and now
-writes them as `flow_hand_boxes.npy`. This runs the stage on a copy of the
-recorded project and compares the boxes with the reference's file: the same
-service, the same crops, so the boxes should agree to a fraction of a pixel.
+`flowhmr_project` receives two hand boxes per frame from the SAM service and writes them as
+`flow_hand_boxes.npy`. This runs the stage on a copy of the recorded project and compares the
+boxes with the reference's file.
+
+They do **not** agree to a fraction of a pixel, and the earlier version of this docstring was
+wrong to say so: the reference records its crops with adaptive batching and GPU hand crops,
+while this engine's SAM is fused and fixed-batch, and upstream documents that batching changes
+the features these boxes come from. The reference itself is stable (a fresh recording lands
+0.95 px from the stored one), so what this check asserts is a *shape*: most frames agree closely
+(median 3.3 px), and no frame is grossly wrong. See the constants below.
 
 usage: check.cmd check_hand_boxes_cpp.py
 """

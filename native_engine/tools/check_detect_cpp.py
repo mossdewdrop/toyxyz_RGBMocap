@@ -1,8 +1,11 @@
 """Diff the native detector stage against the Python client.
 
-Both sides run the same resident YOLO service on the same pixels: the clip is
-decoded once here and handed to ``detect_video --frames``, so a difference can
-only come from the framing or the C++ client, not from the decoder.
+Both sides run the same resident YOLO service on the same pixels: the clip is decoded once
+here and handed to ``detect_video --frames``, so a difference can only come from the framing or
+the C++ client, not from the decoder.
+
+The comparison is a *set* match (detections have no order), and it is asserted as a shape
+because this engine's own output moves between runs: see the constants.
 
 usage: python native_engine/tools/check_detect_cpp.py [--project <dir>]
 """
