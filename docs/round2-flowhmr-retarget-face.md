@@ -1506,3 +1506,24 @@ New:
   features.
 - **Second checkpoint / second model store** (if ViDiHand2 or torso composite is
   ever approved) is a licensing and size decision before it is a coding one.
+
+## Where the round stands (2026-11-28)
+
+`check.cmd`: **99 checks, all passing**, on the source in this commit; `dist/` is installed
+from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
+the front end is `dist/bin/mocap_server.exe`).
+
+| Track | State |
+|---|---|
+| A. FlowHMR | A1 intrinsics, A3 background refine (estimator → pass → job chain), A4 export floor: **done**. A2 measured and closed as not-transferable |
+| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts, B5 FBX + VMD placement/root motion + remembered dialog, BVH↔FBX agree to 0.0000: **done** |
+| C. Face | C1 stage, C2 expression bones (169-bone take), C3 driver points + Blender import: **done**. C4 morph targets and B6 presets: blocked, see below |
+| Reference | `_legacy_python` re-synced to upstream `5a9726c` for every torch-free module the checks use; the five that carry the torch eviction stay as this tree's own |
+
+**Blocked, and on what — nothing else is:**
+
+| Item | Needs |
+|---|---|
+| C1c landmarker/iris validation, C4 MMD morph | a real frontal close-up take (face ≥ ~200 px). The tree's only face clip is a screen recording of the app's own window, so MediaPipe finds no face and the landmarker confabulates |
+| B5 VMD's PMX path, B6 built-in character cards | a PMX character (Anna is the only rig) |
+| Naming the SAM kernel behind the run-to-run drift | a GPU profiler; cuDNN plan, CUDA-graph capture and cuBLAS workspace are already ruled out by measurement |
