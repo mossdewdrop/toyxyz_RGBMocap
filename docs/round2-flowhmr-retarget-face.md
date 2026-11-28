@@ -1510,10 +1510,21 @@ height had been read off the wrong axis).
 
 The retarget scale is 0.8168 and the root is anchored to `root_rest + (source_root −
 source_root[0]) × scale`, so the feet cannot be following the source's vertical path: the
-character's legs progressively fold instead. **The retarget's leg mapping is therefore suspect
-and no sole gate can be set until it is understood** — a ≤ 2 mm threshold against a take that
-floats a third of a metre would be measuring nothing. The probe is `probe_retarget_soles.py` in
-this session's scratch, deliberately not in the suite.
+character's legs progressively fold instead.
+
+**The inferred map is the first place to look, and it is not clean.** `rig_infer` on Anna
+reports 20/22 body slots and 20/30 finger bones, and what it produced has defects that are
+visible without any motion: **`Spine1` and `Spine2` map to the same bone** (`jnt_004`), both toe
+slots are unmapped at confidence 0, and several finger slots come in at 0.6 with duplicates —
+`LeftHandIndex2` points at the bone the finger debug calls `Index3`. The leg slots look plausible
+in isolation (`LeftUpLeg/LeftLeg/LeftFoot` on `jnt_007/009/011`, right on `008/010/012`, all at
+0.95), so the lift is not a simple left/right swap; but a chain that reuses one bone for two
+spine slots is exactly the class of error that shifts a body's height, and it should be settled
+before the leg transfer is blamed.
+
+**So the retarget's leg mapping is suspect and no sole gate can be set until it is understood**
+— a ≤ 2 mm threshold against a take that floats a third of a metre would be measuring nothing.
+The probe is `probe_retarget_soles.py` in this session's scratch, deliberately not in the suite.
 
 ### Risks
 
