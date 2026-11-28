@@ -1347,23 +1347,29 @@ its cuDNN selection is equally per-process — so paying that for bit-equality w
 port slower than the thing it replaces in exchange for a property the product never had. What
 the pipeline needs is a stable *gate*, and the seam gives that without taxing a run.
 
-**The drift is SAM, and it is not the plan.** `sam_tokens` on *identical* frames and boxes, run
-twice: `tokens` differ by **0.54**, `hand_boxes` by **0.026 px**, `hips` by 6.1e-5 and `cam_t` by
-1.9e-4. The input is not the variable — three `video_probe` decodes of the clip are bit-identical,
-0 of 74,649,600 samples differing — so the inference is. It is not the cuDNN plan either: pinning
-it in the denoise service, and then in SAM's CUDA provider as well, left the spread unchanged
-(4.8e-3 with the denoise step pinned, 8.5e-3 with all three), so those two knobs were reverted
-rather than shipped as a fix that fixes nothing. Nor is it a backend fallback: `backbone.onnx` is
-the one SAM graph that cannot be captured, and it says so identically on every run.
+**The drift is SAM, and it is none of the three knobs one would reach for.** `sam_tokens` on
+*identical* frames and boxes, run twice: `tokens` differ by 0.22–0.54 across pairs, `hand_boxes`
+by **0.026 px**, `hips` by 6.1e-5 and `cam_t` by 1.9e-4. The input is not the variable — three
+`video_probe` decodes of the clip are bit-identical, 0 of 74,649,600 samples differing — so the
+inference is. What was ruled out, each by measurement rather than argument:
+
+| Knob | Result |
+|---|---|
+| cuDNN plan, pinned in the denoise service and in SAM's CUDA provider | spread unchanged (4.8e-3, then 8.5e-3); both knobs reverted |
+| CUDA-graph capture, disabled with `SAM_CUDA_GRAPH=""` | tokens still moved, 0.43 against 0.22 with capture on |
+| cuBLAS split-k workspace, `CUBLAS_WORKSPACE_CONFIG=:4096:8` | unchanged, token spread 0.22 |
+
+Nor is it a fallback quietly taken in one run and not another: `backbone.onnx` is the one SAM
+graph that cannot be captured, and it reports that identically every time.
 
 What carries the drift downstream is the tokens: the FlowHMR prediction moves by 5.8e-3 in
 `rot6d` (about 0.33°) and 1.2 mm in `trans`, on every joint rather than only the hands. So this
 pipeline reproduces exactly at the decode and at the camera — three `vggt_camera` runs give
-0.000e+00 on every field — and drifts from SAM onwards, at a scale that changes no crop and no
-contact but does mean the same clip does not give the same animation twice. Which kernel
-accumulates in a varying order is **open**; the three runs of the stage it was measured through
-move the hand boxes by 0.016–0.029 px, two orders of magnitude below a pixel and a hundred times
-below the 3.3 px median this tree already carries against the reference recording.
+0.000e+00 on every field — and drifts from SAM onwards, in a kernel that accumulates in a
+varying order and that none of the standard switches controls. **That is the open question**, and
+answering it needs a profiler rather than another env var. The scale it costs today: hand boxes
+moving 0.016–0.029 px, two orders of magnitude below a pixel and a hundred times below the 3.3 px
+median this tree already carries against the reference recording.
 
 What this leaves open, and it is the honest part: our hand crops genuinely differ from the
 reference's on some frames, and HaMeR crops with them. Nothing today establishes which of the
