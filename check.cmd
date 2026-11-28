@@ -71,7 +71,7 @@ for %%F in ("%HERE%\native_engine\tools\check_*_cpp.py") do (
 )
 rem The checks that drive Blender to read back what the export wrote. They skip when no
 rem Blender is configured, so a machine without one still runs the suite; where one is
-rem present they are the only thing that runs the shipped scripts at all.
+rem present this is the only place the driver-point importer is exercised.
 for %%F in ("%HERE%\native_engine\tools\check_*_import.py") do (
     set /a RAN+=1
     echo === %%~nxF

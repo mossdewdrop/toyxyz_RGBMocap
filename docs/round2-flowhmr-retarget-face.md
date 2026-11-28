@@ -1486,8 +1486,8 @@ New:
 | `check_one_euro_cpp.py` | seed, noise reduction, wider band reaches a step sooner, reseed after a gap, determinism |
 | `check_face_bones_cpp.py` | 169-bone hierarchy, neutral rest, FK round-trip (bone table + drives already gated) |
 | `check_face_points_cpp.py` | schema, frame alignment, LINEAR keys |
-| `check_face_points_import.py` | the shipped importer in Blender: 20 named empties, one key per frame, LINEAR, frame 0 on `rest × scale`, idempotent. **Run by `check.cmd` since 2026-11-28** — it used to exist and be documented while nothing ever executed it. Verified on Blender 5.0, which is the newer-than-shipped case the version risk is about |
-| `check_blender_scripts_version.py` | **not written.** The promise was "every shipped script runs on Blender 4.5 *and* 5.1"; what exists is one importer verified on one newer Blender (5.0). The risk below therefore has a partial mitigation, not the stated one |
+| `check_face_points_import.py` | the shipped importer in Blender: 20 named empties, one key per frame, LINEAR, frame 0 on `rest × scale`, idempotent. **Run by `check.cmd` since 2026-11-28** — it used to exist and be documented while nothing ever executed it |
+| `check_blender_scripts_version.py` | **not written.** The promise was "every shipped script runs on Blender 4.5 *and* 5.1". What exists: two of them — `rig_import.py` through `check_rig_pipeline_cpp.py` and `face_points_import.py` through the check above — run on **one** newer Blender (5.0), not on two versions. The risk below therefore has a partial mitigation, not the stated one |
 
 ### Risks
 
@@ -1514,7 +1514,9 @@ New:
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
 the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
 existed and was documented but had never been executed by anything until it was wired in on
-2026-11-28 — it passes on Blender 5.0 and skips cleanly where no Blender is configured.
+2026-11-28. Blender is not new to the suite — `check_rig_pipeline_cpp.py` already imports Anna
+through `rig_import.py` — but two shipped scripts are now exercised on 5.0 and none on a second
+version.
 
 | Track | State |
 |---|---|

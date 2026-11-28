@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import struct
 import subprocess
 import sys
@@ -26,19 +25,19 @@ SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 
 
 def blender_executable(explicit: str | None) -> Path | None:
-    for candidate in (explicit, os.environ.get("RGB_MOCAP_BLENDER"),
-                      os.environ.get("RGBMOCAP_BLENDER")):
-        if candidate:
-            path = Path(candidate)
-            if path.is_dir():
-                path = path / "blender.exe"
-            if path.is_file():
-                return path
-    for relative in ("tools/blender/blender.exe", "blender/blender.exe"):
-        path = ROOT / relative
-        if path.is_file():
-            return path
-    return None
+    """The same rule the application uses, so a green run here means something elsewhere.
+
+    This used to search only the environment and two folders under the tree, so a machine
+    with Blender installed anywhere else reported "Blender is not configured" and skipped —
+    which is a claim about the machine that this check is not in a position to make.
+    """
+    if explicit:
+        path = Path(explicit)
+        if path.is_dir():
+            path = path / "blender.exe"
+        return path if path.is_file() else None
+    from blender_path import locate
+    return locate(ROOT)
 
 
 def import_rig(blender: Path, source: Path, out: Path) -> tuple[int, str]:
