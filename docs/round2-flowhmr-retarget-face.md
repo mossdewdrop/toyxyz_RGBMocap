@@ -1489,16 +1489,31 @@ New:
 | `check_face_points_import.py` | the shipped importer in Blender: 20 named empties, one key per frame, LINEAR, frame 0 on `rest × scale`, idempotent. **Run by `check.cmd` since 2026-11-28** — it used to exist and be documented while nothing ever executed it |
 | `check_blender_scripts_version.py` | **not written.** The promise was "every shipped script runs on Blender 4.5 *and* 5.1". What exists: two of them — `rig_import.py` through `check_rig_pipeline_cpp.py` and `face_points_import.py` through the check above — run on **one** newer Blender (5.0), not on two versions. The risk below therefore has a partial mitigation, not the stated one |
 
-**The sole gate is measured but not set, and the measurement is the interesting part.** With
-Anna retargeted from the fixture take, her ankles sit at **0.126 m** in the bind — and the
-lowest foot bone is at **0.2146 m on every one of the 12 frames**, 88 mm above the bind, while
-the source take has its right foot planted at 0.0461 m against a 0.0479 m rest. The retarget
-places the root at `root_rest + (source_root − source_root[0]) × scale`, so at frame 0 the
-character's root is its own rest root and the 88 mm comes from the mapped leg rotations, not
-from root placement. Whether that is a faithful mapping of the source's pose or a lift is
-**open**; a ≤ 2 mm threshold cannot be set before it is answered, so no check was added rather
-than one that fails for a reason nobody has established. The probe that produced these numbers
-is `probe_retarget_soles.py` in this session's scratch.
+**The sole gate found a defect rather than a threshold (2026-11-28).** B4 accepts "whole-body
+sole penetration ≤ 2 mm" and nothing asserted it. A bone-relative probe measures it without
+skinning — the feet are the lowest bones at rest — and the answer is not a small penetration:
+
+| frame | source lowest foot | Anna's lowest non-root bone |
+|---:|---:|---:|
+| 0 | 0.0215 m | **0.2146 m** |
+| 4 | 0.1369 m | 0.2407 m |
+| 8 | 0.0147 m | **0.3842 m** |
+| 11 | 0.0001 m | 0.3792 m |
+
+Anna's ankles are at **0.126 m** in her bind, so the take starts with the feet **88 mm** above
+their bind and lifts them to **384 mm**, where they stay — while the source's feet leave the
+floor by at most 137 mm and come back to it. Both readers agree exactly, which is what makes
+this a finding rather than a measurement artifact: the probe's forward kinematics and a
+Blender import of the same BVH report 0.2146 → 0.3842 to the digit (an earlier read said they
+disagreed; that was this note's own mistake — Blender's BVH importer maps Y-up into Z, and the
+height had been read off the wrong axis).
+
+The retarget scale is 0.8168 and the root is anchored to `root_rest + (source_root −
+source_root[0]) × scale`, so the feet cannot be following the source's vertical path: the
+character's legs progressively fold instead. **The retarget's leg mapping is therefore suspect
+and no sole gate can be set until it is understood** — a ≤ 2 mm threshold against a take that
+floats a third of a metre would be measuring nothing. The probe is `probe_retarget_soles.py` in
+this session's scratch, deliberately not in the suite.
 
 ### Risks
 
