@@ -222,7 +222,8 @@ bool write_body_rig(const std::string& path, const smpl::Model& model,
 // bone frames match the rest pose an importer rebuilds.
 bool write_fbx(const std::string& path, const mixamo::Skeleton& rig,
                const std::vector<double>& roots, const std::vector<double>& locals, int frames,
-               double fps, bool tpose, bool origin, double sole_gap, std::string& error) {
+               double fps, bool tpose, bool origin, bool symmetric, double sole_gap,
+               std::string& error) {
     export_bvh::Binding binding;
     if (!export_bvh::bind_pose(rig.rig, rig.alignment, binding, error)) return false;
     const std::vector<int>& parents = binding.rig.parents;
@@ -234,7 +235,45 @@ bool write_fbx(const std::string& path, const mixamo::Skeleton& rig,
     // or the display frames and the bind table keep the old anchor.
     std::vector<Vec3> rest = binding.rig.rest;
     for (Vec3& position : rest) position[1] += sole_gap;
-    const std::vector<Vec3>& ends = binding.rig.ends;
+    std::vector<Vec3> ends = binding.rig.ends;
+    if (symmetric) {
+        // The reference mirrors the bind and then lifts it by where the toe joints sit in
+        // the prepared rest, so the mirrored feet keep the standing height they had.
+        const std::vector<std::string>& names = binding.rig.names;
+        const auto find_bone = [&](const std::string& name) {
+            const auto found = std::find(names.begin(), names.end(), name);
+            return found == names.end() ? -1 : static_cast<int>(found - names.begin());
+        };
+        const int left_toe = find_bone("LeftToeBase");
+        const int right_toe = find_bone("RightToeBase");
+        if (left_toe < 0 || right_toe < 0) {
+            error = "symmetric: the export skeleton has no toe joints";
+            return false;
+        }
+        const double sole_offset = std::min(rest[static_cast<size_t>(left_toe)][1],
+                                           rest[static_cast<size_t>(right_toe)][1]);
+        std::vector<bvh_symmetric::Position> local(rest.size());
+        for (size_t joint = 0; joint < rest.size(); ++joint) {
+            const int parent = parents[joint];
+            if (parent < 0) {
+                local[joint] = rest[joint];
+            } else {
+                const Vec3& offset = rest[static_cast<size_t>(parent)];
+                local[joint] = {rest[joint][0] - offset[0], rest[joint][1] - offset[1],
+                                rest[joint][2] - offset[2]};
+            }
+        }
+        std::vector<bvh_symmetric::Position> mirrored;
+        std::vector<bvh_symmetric::Position> tips;
+        std::string reason;
+        if (!bvh_symmetric::rest_pose(names, parents, local, ends, mirrored, tips, reason)) {
+            error = "symmetric: " + reason;
+            return false;
+        }
+        for (bvh_symmetric::Position& position : mirrored) position[1] += sole_offset;
+        rest = mirrored;
+        ends = tips;
+    }
 
     fbx_writer::Take take;
     take.names = binding.rig.names;
@@ -678,7 +717,8 @@ int main(int argc, char** argv) {
         const double toe_low = std::min(source_rest[10 * 3 + 1], source_rest[11 * 3 + 1]);
         const double sole_gap = surface_low < 1e17 ? std::max(0.0, toe_low - surface_low) : 0.0;
         if (!write_fbx(fbx_path, rig, roots, locals, frames, fps, flag(argc, argv, "--tpose"),
-                       flag(argc, argv, "--origin"), sole_gap, error)) {
+                       flag(argc, argv, "--origin"), flag(argc, argv, "--symmetric"), sole_gap,
+                       error)) {
             std::fprintf(stderr, "error: fbx: %s\n", error.c_str());
             return 1;
         }

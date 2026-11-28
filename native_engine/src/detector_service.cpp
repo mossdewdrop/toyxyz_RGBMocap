@@ -149,6 +149,30 @@ void preprocess(const uint8_t* bgr, int width, int height, const LetterBox& plan
     }
 }
 
+// ONNX Runtime picks the cuDNN convolution plan per process — `Exhaustive` benchmarks the
+// convolutions when the session is created and `Heuristic` re-queries cuDNN — so two runs can
+// use different kernels and return scores that differ in their last bits. On the fixture that
+// moved detections: every frame of every pair of runs differed, by up to 2.8e-2 in score.
+//
+// It costs about half this stage's throughput to forbid, and the reference application is not
+// reproducible either, so the product keeps ORT's choice. `RGB_MOCAP_CUDNN_ALGO=DEFAULT` pins
+// it, which is what the parity check sets: with a fixed plan two runs are bit-identical and the
+// two entry points of this service agree exactly.
+struct ConvPlan {
+    bool set = false;
+    OrtCudnnConvAlgoSearch search = OrtCudnnConvAlgoSearchExhaustive;
+    const char* text = "EXHAUSTIVE";
+};
+
+ConvPlan conv_plan() {
+    ConvPlan plan;
+    const std::string value = platform::env("RGB_MOCAP_CUDNN_ALGO");
+    if (value == "DEFAULT") plan = {true, OrtCudnnConvAlgoSearchDefault, "DEFAULT"};
+    else if (value == "HEURISTIC") plan = {true, OrtCudnnConvAlgoSearchHeuristic, "HEURISTIC"};
+    else if (value == "EXHAUSTIVE") plan = {true, OrtCudnnConvAlgoSearchExhaustive, "EXHAUSTIVE"};
+    return plan;
+}
+
 float box_iou(const Detection& a, const Detection& b) {
     const float x1 = std::max(a.x1, b.x1);
     const float y1 = std::max(a.y1, b.y1);
@@ -224,24 +248,31 @@ private:
             OrtCUDAProviderOptions cuda{};
             cuda.device_id = 0;
             cuda.gpu_mem_limit = gpu_limit::from_environment();
+            const ConvPlan plan = conv_plan();
+            if (plan.set) cuda.cudnn_conv_algo_search = plan.search;
             if (gpu_limit::low_memory()) cuda.arena_extend_strategy = 1;
             session_options.AppendExecutionProvider_CUDA(cuda);
         } else if (options_.gpu) {
             if (capture) {
                 OrtCUDAProviderOptionsV2* cuda = nullptr;
                 Ort::ThrowOnError(Ort::GetApi().CreateCUDAProviderOptions(&cuda));
+                // The plan travels in the same option list; see `conv_plan`.
+                const ConvPlan plan = conv_plan();
+                const int count = plan.set ? 5 : 4;
                 const char* keys[] = {"device_id", "enable_cuda_graph", "arena_extend_strategy",
-                                      "gpu_mem_limit"};
+                                      "gpu_mem_limit", "cudnn_conv_algo_search"};
                 const std::string limit = std::to_string(gpu_limit::from_environment());
-                const char* texts[] = {"0", "1", "kSameAsRequested", limit.c_str()};
+                const char* texts[] = {"0", "1", "kSameAsRequested", limit.c_str(), plan.text};
                 Ort::ThrowOnError(
-                    Ort::GetApi().UpdateCUDAProviderOptions(cuda, keys, texts, 4));
+                    Ort::GetApi().UpdateCUDAProviderOptions(cuda, keys, texts, count));
                 session_options.AppendExecutionProvider_CUDA_V2(*cuda);
                 Ort::GetApi().ReleaseCUDAProviderOptions(cuda);
             } else {
                 OrtCUDAProviderOptions cuda{};
                 cuda.device_id = 0;
                 cuda.gpu_mem_limit = gpu_limit::from_environment();
+                const ConvPlan plan = conv_plan();
+                if (plan.set) cuda.cudnn_conv_algo_search = plan.search;
                 if (gpu_limit::low_memory()) cuda.arena_extend_strategy = 1;
                 session_options.AppendExecutionProvider_CUDA(cuda);
             }

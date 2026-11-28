@@ -4,14 +4,16 @@ Both sides run the same resident YOLO service on the same pixels: the clip is de
 here and handed to ``detect_video --frames``, so a difference can only come from the framing or
 the C++ client, not from the decoder.
 
-The comparison is a *set* match (detections have no order), and it is asserted as a shape
-because this engine's own output moves between runs: see the constants.
+The comparison is a *set* match (detections have no order) and it is now exact: both sides
+are entry points of the same deterministic service. It was not exact until the CUDA provider's
+convolution plan was pinned — see the constants.
 
 usage: python native_engine/tools/check_detect_cpp.py [--project <dir>]
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -25,20 +27,25 @@ sys.path.insert(0, str(ROOT))
 from mocap import native_cuda, native_detector  # noqa: E402
 
 EXE = ROOT / "native_engine" / "build_gpu" / "Release" / "detect_video.exe"
-# Pixels. The median and p90 are the assertions: most boxes are bit-identical to the numpy
-# reference (median measured 0.000e+00, p90 <= 0.03 over every run since the NMS ordering was
-# made total). The maximum is not a parity measure — this engine's own run-to-run jitter
-# (0.0-3.5 px over four pairs) occasionally flips a marginal detection, which costs ~19 px on
-# one box without anything being wrong with the decode. A tight maximum would therefore fail on
-# the detector's own noise, which is why the tail is bounded instead of pinned.
-MEDIAN_LIMIT = 0.5
-P90_LIMIT = 2.0
-BOX_LIMIT = 24.0
-SCORE_LIMIT = 6e-2
-# The same build compared with itself, which is the tighter constraint here: measured
-# 0.00 / 0.51 / 1.67 / 3.47 px over four pairs, while the reference comparison stayed under
-# 0.61 px. The bound is therefore set by this engine's own run-to-run jitter, not by parity.
-REPEAT_LIMIT = 4.0
+# Pixels, and now zero: the two sides are two entry points of one deterministic service.
+#
+# These limits were a *shape* until 2026-11-28 (median 0.5 / p90 2 / tail 24 px, 4 px for the
+# same build twice) because this engine's own output moved between runs. The cause was not the
+# decode and not the NMS: ONNX Runtime leaves the cuDNN convolution plan to a per-process
+# choice, so two runs of the same build could use different kernels, which moved the scores in
+# their last bits and flipped marginal detections. Measured on the fixture: every frame of
+# every pair differed, by up to 2.8e-2 in score, and the same build twice reached 14.4 px.
+#
+# `RGB_MOCAP_CUDNN_ALGO` fixes the plan, and this check sets it for its own process, so both
+# sides run the same kernels and the comparison is exact. The product does not set it: a fixed
+# plan costs about half the detector's throughput, which a whole-clip run cannot pay.
+MEDIAN_LIMIT = 0.0
+P90_LIMIT = 0.0
+BOX_LIMIT = 0.0
+SCORE_LIMIT = 0.0
+# The same build compared with itself. This is the property whose absence turned a 15 px flip
+# into an unexplained red, and with the plan fixed it must be exact.
+REPEAT_LIMIT = 0.0
 
 
 def main() -> int:
@@ -46,6 +53,8 @@ def main() -> int:
     parser.add_argument("--project", default=str(ROOT / "projects" / "_native_sam_test" /
                                                  "person_001"))
     options = parser.parse_args()
+    # The service inherits this, so both entry points and both runs use one fixed cuDNN plan.
+    os.environ.setdefault("RGB_MOCAP_CUDNN_ALGO", "DEFAULT")
     clip = Path(options.project) / "input.mp4"
     located = native_detector.resolve()
     if located is None:

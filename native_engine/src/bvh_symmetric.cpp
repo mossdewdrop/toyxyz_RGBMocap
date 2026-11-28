@@ -41,11 +41,8 @@ std::string format(double value) {
     return field;
 }
 
-struct Vec3 {
-    double v[3] = {0.0, 0.0, 0.0};
-    double& operator[](int index) { return v[index]; }
-    double operator[](int index) const { return v[index]; }
-};
+// `Position` from the header, so the mirroring rules can be shared with the FBX writer.
+using Vec3 = Position;
 
 Vec3 subtract(const Vec3& left, const Vec3& right) {
     Vec3 out;
@@ -70,6 +67,101 @@ double length(const Vec3& value) {
 }
 
 }  // namespace
+
+bool rest_pose(const std::vector<std::string>& names, const std::vector<int>& parents,
+               const std::vector<Position>& local, const std::vector<Position>& ends,
+               std::vector<Position>& rest, std::vector<Position>& tips, std::string& error) {
+    error.clear();
+    const auto fail = [&](const std::string& message) {
+        error = message;
+        return false;
+    };
+    const size_t count = names.size();
+    if (count != static_cast<size_t>(kBones) || parents.size() != count || local.size() != count ||
+        ends.size() != count)
+        return fail("Expected the complete 52-bone skeleton");
+    if (names[0] != "Hips" || parents[0] != -1) return fail("Invalid export hierarchy");
+    for (size_t joint = 1; joint < count; ++joint)
+        if (parents[joint] < 0 || static_cast<size_t>(parents[joint]) >= joint)
+            return fail("Invalid export hierarchy");
+    for (size_t joint = 0; joint < count; ++joint) {
+        for (int axis = 0; axis < 3; ++axis) {
+            if (!std::isfinite(local[joint][static_cast<size_t>(axis)]))
+                return fail("Non-finite rest pose");
+            if (!std::isfinite(ends[joint][static_cast<size_t>(axis)]))
+                return fail("Non-finite rest pose");
+        }
+    }
+
+    std::array<Vec3, kBones> offsets;
+    std::array<Vec3, kBones> leaf;
+    for (size_t joint = 0; joint < count; ++joint) {
+        offsets[joint] = local[joint];
+        leaf[joint] = ends[joint];
+    }
+    std::map<std::string, int> lookup;
+    for (size_t joint = 0; joint < count; ++joint) lookup[names[joint]] = static_cast<int>(joint);
+    const std::array<std::string, 6> central{{"Hips", "Spine", "Spine1", "Spine2", "Neck",
+                                             "Head"}};
+    for (size_t joint = 0; joint < count; ++joint) {
+        const std::string& name = names[joint];
+        if (std::find(central.begin(), central.end(), name) != central.end()) {
+            // The central chain is laid onto the vertical axis; the length has to
+            // be measured before the sideways components are dropped.
+            for (auto* values : {&offsets, &leaf}) {
+                Vec3& value = (*values)[joint];
+                const double size = length(value);
+                value = Vec3{};
+                value[1] = size;
+            }
+        } else if (name.rfind("Left", 0) == 0) {
+            const std::string other = "Right" + name.substr(4);
+            const auto found = lookup.find(other);
+            if (found == lookup.end()) return fail("Missing paired bone: " + other);
+            const size_t paired = static_cast<size_t>(found->second);
+            std::string expected = names[static_cast<size_t>(parents[joint])];
+            if (expected.rfind("Left", 0) == 0) expected = "Right" + expected.substr(4);
+            const int paired_parent = parents[paired];
+            if (paired_parent < 0 || names[static_cast<size_t>(paired_parent)] != expected)
+                return fail("Mismatched paired hierarchy");
+            // The mirror flips X only, exactly like the reference's [-1, 1, 1].
+            for (auto* values : {&offsets, &leaf}) {
+                const Vec3 left = (*values)[joint];
+                Vec3 right = (*values)[paired];
+                right[0] = -right[0];
+                const double size = (length(left) + length(right)) * 0.5;
+                const Vec3 direction = add(left, right);
+                const double norm = length(direction);
+                if (size > 1e-10 && norm < 1e-10)
+                    return fail("Opposed paired rest directions");
+                const Vec3 mirrored = norm > 1e-10 ? scale(direction, size / norm) : Vec3{};
+                (*values)[joint] = mirrored;
+                Vec3 flipped = mirrored;
+                flipped[0] = -flipped[0];
+                (*values)[paired] = flipped;
+            }
+        } else if (name.rfind("Right", 0) == 0) {
+            if (lookup.find("Left" + name.substr(5)) == lookup.end())
+                return fail("Missing paired bone: " + name);
+        } else {
+            return fail("Unsupported anatomical bone: " + name);
+        }
+    }
+
+    std::array<Vec3, kBones> result;
+    for (size_t joint = 0; joint < count; ++joint) {
+        const int parent = parents[joint];
+        result[joint] = parent < 0 ? offsets[joint]
+                                   : add(result[static_cast<size_t>(parent)], offsets[joint]);
+    }
+    const double floor = std::min(result[static_cast<size_t>(lookup["LeftToeBase"])][1],
+                                  result[static_cast<size_t>(lookup["RightToeBase"])][1]);
+    for (size_t joint = 0; joint < count; ++joint) result[joint][1] -= floor;
+
+    rest.assign(result.begin(), result.end());
+    tips.assign(leaf.begin(), leaf.end());
+    return true;
+}
 
 bool apply(const std::string& path, std::string& error) {
     error.clear();
@@ -185,68 +277,19 @@ bool apply(const std::string& path, std::string& error) {
     for (int joint = 0; joint < kBones; ++joint)
         if (!has_offset[static_cast<size_t>(joint)]) return fail("Expected the complete 52-bone BVH");
 
-    // The reference's mirroring rules, applied to the local offsets.
-    std::map<std::string, int> lookup;
-    for (int joint = 0; joint < kBones; ++joint)
-        lookup[names[static_cast<size_t>(joint)]] = joint;
-    const std::array<std::string, 6> central{{"Hips", "Spine", "Spine1", "Spine2", "Neck",
-                                             "Head"}};
-    std::array<Vec3, kBones> local = offsets;
-    std::array<Vec3, kBones> tips = ends;
-    for (int joint = 0; joint < kBones; ++joint) {
-        const std::string& name = names[static_cast<size_t>(joint)];
-        if (std::find(central.begin(), central.end(), name) != central.end()) {
-            // The central chain is laid onto the vertical axis; the length has to
-            // be measured before the sideways components are dropped.
-            for (auto* values : {&local, &tips}) {
-                Vec3& value = (*values)[static_cast<size_t>(joint)];
-                const double size = length(value);
-                value = Vec3{};
-                value[1] = size;
-            }
-        } else if (name.rfind("Left", 0) == 0) {
-            const std::string other = "Right" + name.substr(4);
-            const auto found = lookup.find(other);
-            if (found == lookup.end()) return fail("Missing paired bone: " + other);
-            const int paired = found->second;
-            std::string expected = names[static_cast<size_t>(parents[static_cast<size_t>(joint)])];
-            if (expected.rfind("Left", 0) == 0) expected = "Right" + expected.substr(4);
-            const int paired_parent = parents[static_cast<size_t>(paired)];
-            if (paired_parent < 0 || names[static_cast<size_t>(paired_parent)] != expected)
-                return fail("Mismatched paired hierarchy");
-            // The mirror flips X only, exactly like the reference's [-1, 1, 1].
-            for (auto* values : {&local, &tips}) {
-                const Vec3 left = (*values)[static_cast<size_t>(joint)];
-                Vec3 right = (*values)[static_cast<size_t>(paired)];
-                right[0] = -right[0];
-                const double size = (length(left) + length(right)) * 0.5;
-                const Vec3 direction = add(left, right);
-                const double norm = length(direction);
-                if (size > 1e-10 && norm < 1e-10)
-                    return fail("Opposed paired rest directions");
-                const Vec3 mirrored = norm > 1e-10 ? scale(direction, size / norm) : Vec3{};
-                (*values)[static_cast<size_t>(joint)] = mirrored;
-                Vec3 flipped = mirrored;
-                flipped[0] = -flipped[0];
-                (*values)[static_cast<size_t>(paired)] = flipped;
-            }
-        } else if (name.rfind("Right", 0) == 0) {
-            if (lookup.find("Left" + name.substr(5)) == lookup.end())
-                return fail("Missing paired bone: " + name);
-        } else {
-            return fail("Unsupported anatomical bone: " + name);
-        }
-    }
+    // The reference's mirroring rules; the FBX writer calls the same function.
+    std::vector<Vec3> local_positions(offsets.begin(), offsets.end());
+    std::vector<Vec3> end_positions(ends.begin(), ends.end());
+    std::vector<Vec3> rest_positions;
+    std::vector<Vec3> tip_positions;
+    std::string reason;
+    if (!rest_pose(names, parents, local_positions, end_positions, rest_positions, tip_positions,
+                   reason))
+        return fail(reason);
     std::array<Vec3, kBones> rest;
-    for (int joint = 0; joint < kBones; ++joint) {
-        const int parent = parents[static_cast<size_t>(joint)];
-        rest[static_cast<size_t>(joint)] =
-            parent < 0 ? local[static_cast<size_t>(joint)]
-                       : add(rest[static_cast<size_t>(parent)], local[static_cast<size_t>(joint)]);
-    }
-    const double floor = std::min(rest[static_cast<size_t>(lookup["LeftToeBase"])][1],
-                                  rest[static_cast<size_t>(lookup["RightToeBase"])][1]);
-    for (int joint = 0; joint < kBones; ++joint) rest[static_cast<size_t>(joint)][1] -= floor;
+    std::array<Vec3, kBones> tips;
+    std::copy(rest_positions.begin(), rest_positions.end(), rest.begin());
+    std::copy(tip_positions.begin(), tip_positions.end(), tips.begin());
 
     // Rewrite only the offset lines; every other line, including the motion, is
     // copied through untouched.

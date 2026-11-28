@@ -7,6 +7,11 @@ PreRotation and keyed curves - and compares the 52 joint positions frame by
 frame. Two separate encodings agreeing on the world pose is what makes the FBX
 export trustworthy; the writer format itself is covered by check_fbx_cpp.py.
 
+It runs the same comparison twice, with and without `--symmetric`, because that flag
+has to reach both files: the export dialog sends one `symmetric` for the pair, and the
+FBX kept the unsymmetric bind for a while after the BVH learned to mirror. The two
+files then described poses 46 mm apart, which this comparison is what notices.
+
 usage: check.cmd check_fbx_export_cpp.py [--project <dir>]
 """
 from __future__ import annotations
@@ -205,32 +210,34 @@ def fbx_positions(nodes):
     return world[:, :, :3, 3], [models[identifier]["name"] for identifier in bones]
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--project", default=str(ROOT / "projects" / "_native_sam_test" /
-                                                 "person_001"))
-    options = parser.parse_args()
-    project = Path(options.project)
-    prediction = project / "flow_prediction.npz"
-    if not prediction.is_file() or not MODEL.is_file():
-        print(f"  skipped: {project} has no prediction or the SMPL-H model is absent")
-        return 0
-    work = Path(tempfile.mkdtemp(prefix="fbx_export_"))
-    bvh_path, fbx_path = work / "motion.bvh", work / "motion.fbx"
-    result = subprocess.run([str(EXE), "--model", str(MODEL), "--prediction", str(prediction),
-                             "--project", str(project), "--out", str(bvh_path),
-                             "--fbx", str(fbx_path)], capture_output=True, text=True)
+def run_case(project: Path, work: Path, symmetric: bool) -> list[str]:
+    """Export one take and compare the two deliverables it writes.
+
+    The symmetric case matters as much as the plain one: the dialog's checkbox reaches
+    `export_flow` for both files, and until 2026-11-28 the BVH was rewritten while the FBX
+    kept the unsymmetric bind. Because the FBX's animated positions are built from its own
+    rest offsets, that showed up here as the two files describing different poses.
+    """
+    label = "symmetric rest" if symmetric else "plain take"
+    suffix = "_symmetric" if symmetric else ""
+    bvh_path, fbx_path = work / f"motion{suffix}.bvh", work / f"motion{suffix}.fbx"
+    arguments = [str(EXE), "--model", str(MODEL),
+                 "--prediction", str(project / "flow_prediction.npz"),
+                 "--project", str(project), "--out", str(bvh_path), "--fbx", str(fbx_path)]
+    if symmetric:
+        arguments += ["--symmetric", "1"]
+    result = subprocess.run(arguments, capture_output=True, text=True)
     if result.returncode != 0:
-        raise SystemExit(f"export_flow failed:\n{result.stderr}")
+        raise SystemExit(f"export_flow failed ({label}):\n{result.stderr}")
     tail = [line for line in result.stdout.strip().splitlines() if line.startswith("frames=")]
-    print("  " + (tail[-1] if tail else "exported"))
+    print(f"  [{label}] " + (tail[-1] if tail else "exported"))
 
     joints, motion, frames = read_bvh(bvh_path)
     bvh_points = bvh_positions(joints, motion)
     module = load_parser()
     version, nodes, raw = module.parse(fbx_path)
     fbx_points, bones = fbx_positions(nodes)
-    print(f"  bvh: {len(joints)} joints, {frames} frames; fbx: {len(bones)} nodes, "
+    print(f"  [{label}] bvh: {len(joints)} joints, {frames} frames; fbx: {len(bones)} nodes, "
           f"{len(raw)} bytes")
 
     problems = []
@@ -255,14 +262,14 @@ def main() -> int:
         import re
         match = re.search(r"rest_sole_gap=([0-9.]+)", result.stdout or "")
         sole_gap = float(match.group(1)) if match else 0.0
-        print(f"  rest sole gap: {sole_gap:.4f} m")
+        print(f"  [{label}] rest sole gap: {sole_gap:.4f} m")
         if not 0.005 <= sole_gap <= 0.05:
             problems.append(f"the sole gap is {sole_gap:.4f} m, outside the 5-50 mm a "
                             f"body's foot joint sits above its soles")
         aligned = bvh_points[:shared][:, order]
         difference = np.abs(aligned - reordered[:shared])
         worst = float(difference.max())
-        print(f"  world positions: max|diff|={worst:.3e} m (limit {LIMIT}), "
+        print(f"  [{label}] world positions: max|diff|={worst:.3e} m (limit {LIMIT}), "
               f"mean={difference.mean():.3e} m")
         per_joint = difference.max(axis=(0, 2))
         for index in np.argsort(-per_joint)[:3]:
@@ -270,13 +277,36 @@ def main() -> int:
         if worst > LIMIT:
             problems.append(f"the two files disagree by {worst:.3e} m")
         root_gap = float(difference[:, names.index("Hips")].max())
-        print(f"  root track: max|diff|={root_gap:.3e} m")
+        print(f"  [{label}] root track: max|diff|={root_gap:.3e} m")
         if root_gap > 1e-6:
             problems.append(f"the root tracks differ by {root_gap:.3e} m")
     for problem in problems:
-        print("  " + problem)
-    print("OK" if not problems else "FAIL")
-    return 0 if not problems else 1
+        print(f"  [{label}] " + problem)
+    return problems
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project", default=str(ROOT / "projects" / "_native_sam_test" /
+                                                 "person_001"))
+    options = parser.parse_args()
+    project = Path(options.project)
+    prediction = project / "flow_prediction.npz"
+    if not prediction.is_file() or not MODEL.is_file():
+        print(f"  skipped: {project} has no prediction or the SMPL-H model is absent")
+        return 0
+    work = Path(tempfile.mkdtemp(prefix="fbx_export_"))
+    plain = run_case(project, work, symmetric=False)
+    symmetric = run_case(project, work, symmetric=True)
+
+    # The flag has to change the file, or the checkbox is decoration.
+    same = (work / "motion.fbx").read_bytes() == (work / "motion_symmetric.fbx").read_bytes()
+    print(f"  the flag changes the FBX: {'no -> FAIL' if same else 'yes -> OK'}")
+    if same:
+        symmetric.append("--symmetric wrote byte-identical FBX output")
+    ok = not plain and not symmetric
+    print("OK" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

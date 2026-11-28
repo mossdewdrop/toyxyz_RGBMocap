@@ -1266,7 +1266,7 @@ the five were real.
 | `check_i18n_cpp` | the assembly panel's 16 strings existed only in English (`assembly.*` and `dialog.assembly`) | **fixed** — translated into the other seven languages; all eight now carry 253 keys |
 | `check_deploy_cpp` | `dist/engine` was missing `camera_refine_probe`, `face_points_probe` and `refine_camera` | **fixed** — reinstalled, and `refine_camera` moved from the dev probes into the engine targets, where a shipped stage belongs |
 | `check_browser_flow_cpp` | the job died at `stage face`: *"the tracking file has no boxes for 1760 frames"* | **fixed** — see below; the failure it exposed is the interesting one |
-| `check_detect_cpp` | worst box 2.43 px in the suite run, but 819.9 px on a single re-run, on a different frame each time | **fixed twice over.** First the check: it compared row 0 of ours to row 0 of the reference, so two equally-scored detections emitted in the other order read as an image-wide difference; the boxes are a set, so it now pairs each of ours with the closest of theirs. Then the limit: **this engine's detector does not return the same boxes twice** — two back-to-back runs of the same build gave 3.84 px and 19.47 px against a deterministic numpy reference. No 1 px parity is reachable, so the check asserts a median and a p90 with the tail bounded (4 / 12 / 24 px), measured at median **7.8e-03 px**, p90 **1.0 px** |
+| `check_detect_cpp` | worst box 2.43 px in the suite run, but 819.9 px on a single re-run, on a different frame each time | **fixed twice over.** First the check: it compared row 0 of ours to row 0 of the reference, so two equally-scored detections emitted in the other order read as an image-wide difference; the boxes are a set, so it now pairs each of ours with the closest of theirs. Then the limit: **this engine's detector does not return the same boxes twice** — two back-to-back runs of the same build gave 3.84 px and 19.47 px against a deterministic numpy reference, so the check was widened to a median/p90 shape (4 / 12 / 24 px), measured at median **7.8e-03 px**, p90 **1.0 px**. **Superseded the same day:** the cause was ORT's per-process cuDNN plan choice, and once it was pinned the comparison became exact, so the gate now asserts zero on every axis — see "Re-syncing the parity reference" and the note after this section |
 | `check_hand_boxes_cpp` | 35.137 px, then 35.158 px on a re-run, against 3 px | **red on purpose, and explained** — see below |
 
 **The browser-flow failure was a contract gap, not a flake.** A take covers one window of a
@@ -1320,26 +1320,99 @@ sort's internals. Over the runs after the fix, the body of the comparison became
 **median 0.000e+00 px, p90 ≤ 0.03 px**, and some runs match the numpy reference bit for bit — so
 the systematic difference the flip was producing is gone, not merely smaller.
 
-What remains is this engine's own jitter, and it sets the shape of the gate: two runs of the same
-build differ by **0.0–3.5 px** (four pairs measured), and that noise can flip a marginal detection,
-which then costs ~19 px on one box. A maximum-based parity assertion would therefore fail on the
-detector's own noise rather than on anything being wrong. `check_detect_cpp.py` asserts the median
-(0.5 px), the p90 (2 px) and a bounded tail (24 px), **and** that two runs agree within 4 px —
-the reproducibility property that nothing was guarding before, and the one whose absence turned a
-15 px flip into an unexplained red.
+**The remaining jitter had a cause, and it is now a choice (2026-11-28).** Two runs of the same
+build still differed by 0.0–3.5 px over the four pairs first measured, and the certification run
+reached 14.4 px, so the gate was written as a shape: median 0.5 px, p90 2 px, a bounded tail at
+24 px, and "two runs agree within 4 px". Then the cause surfaced. ONNX Runtime's CUDA provider
+leaves the convolution plan to a **per-process** choice, and this build left it at ORT's
+default, `OrtCudnnConvAlgoSearchExhaustive` — every session benchmarks the convolutions with
+`cudnnFindConvolutionForwardAlgorithmEx` when it is created, so two processes can settle on
+different kernels and the scores move in their last bits. Over eight consecutive runs of the
+same build on the fixture's twelve frames, **every frame of every pair differed**, by up to
+2.8e-2 in score. That is a plan difference, not tie-breaking, which is why making the NMS
+ordering total had not closed it.
 
-**A finding the certification run turned up, and it is not a tolerance question:** the
-C++ detector is not reproducible across runs. The same build on the same frames produced a
-worst-case box difference of 3.84 px on one run and 19.47 px on the next, against a numpy
-reference that is deterministic. Most boxes agree to a hundredth of a pixel (median 7.8e-03),
-so this is a tail effect — a near-threshold detection landing differently — but "the same
-input twice gives the same boxes" is a property a reconstruction pipeline should have, and it
-is now recorded rather than absorbed into a tolerance. Nothing this round touched the
-detector (`detector_service`, `detect_video` and the graph are unchanged).
+`detector_service.cpp` can now pin it on request — `RGB_MOCAP_CUDNN_ALGO` — and
+`check_detect_cpp.py` sets it, so the gate compares the two entry points of one deterministic
+service: **the CLI and the resident service agree to 0.000e+00 on every axis, and eight
+consecutive runs are bit-identical.** Choosing a plan at compile time would not be better:
+`Heuristic` moves as well, because it re-queries cuDNN in each process, and only a *fixed* plan
+(`Default`, i.e. `IMPLICIT_PRECOMP_GEMM`) is reproducible.
+
+**The pin is not the shipped default, and that is a measured decision.** A fixed plan costs
+about half this stage's throughput: 120 frames take **13.3–13.9 s against 8.8–9.1 s** measured
+alternately with the plan unpinned, and on a 1760-frame clip the browser flow's person stage
+went from **128 s to 231 s**. The reference PyTorch application is not reproducible either —
+its cuDNN selection is equally per-process — so paying that for bit-equality would make this
+port slower than the thing it replaces in exchange for a property the product never had. What
+the pipeline needs is a stable *gate*, and the seam gives that without taxing a run.
+
+**The other services are in the same position and are not pinned.** SAM runs at about a second
+a frame, and VGGT, HaMeR, the denoise step and ReID are heavier still, so a parity check that
+wants their exactness needs a per-stage measurement before anyone pays it; none of them reads
+the seam yet. Their run-to-run variation is therefore a known open item, not an assumption that
+they are stable.
 
 What this leaves open, and it is the honest part: our hand crops genuinely differ from the
 reference's on some frames, and HaMeR crops with them. Nothing today establishes which of the
 two is *better* — only that they are different for a documented reason.
+
+## Re-syncing the parity reference (2026-11-28)
+
+The last row of the plan. Every check compares C++ against `_legacy_python/mocap`, a snapshot
+older than 2026-11-09, while the state this round actually ported is `5a9726c` (2026-11-28).
+That commit is reachable as git objects in the upstream clone even though the clone's *working
+tree* sits at 2026-11-07, so the sync reads `5a9726c` and never the checkout.
+
+The 99 checks import 31 reference modules. Four are this tree's own and have no upstream
+counterpart — `native_cuda`, `native_hamer`, `smpl_numpy`, `tracker_numpy` — and stay as they
+are. Of the other 27, seventeen were already byte-identical to `5a9726c`. The ten that had
+moved split on one question: *does upstream's version still run without torch?*
+
+**Five could not be taken.** `flow_correction`, `flow_export`, `flow_placement`, `models` and
+`person_tracking` **are** the torch eviction: upstream's versions call `torch`, `SMPLMesh` and
+`hmr4d_results.pt`, while these call `smpl_numpy`, `flow_artifacts` and the native clients
+(`models.native_cover`, and `person_tracking.NativeAppearanceEncoder`, which `check_track_cpp`
+imports by name and upstream does not have at all). Adopting them would have un-ported the
+premise the whole tree rests on.
+
+**Six took upstream's version.**
+
+| Module | What moving it bought |
+|---|---|
+| `export_options` | `FBX_A_POSE_DEGREES`, `recorded_auto_floor`, `align_auto_floor` — the floor rule A4 ported, now stated somewhere the checks can see it |
+| `fbx_writer` | `expected_bones` and `animated_joint_positions`: the reference can finally express the 169-bone take with per-joint translation that B5 and C2b produce. The defaults keep the 52-bone path byte-identical — `check_fbx_cpp` still reports `differences=0` |
+| `bone_overlay` | `count`, `rest_axes` and `segment_geometry`, so the overlay is no longer 52-only |
+| `source_bvh` | `write_channels` extracted and an `exclusive` flag; a refactor that leaves `write`'s behaviour alone |
+| `storage` | Windows long-path diagnostics |
+| `bone_stream` (new) | the module `bone_overlay.load` now imports |
+
+The gate is the checks that consume these — `check_fbx`, `check_project`, `check_bvh`,
+`check_export`, `check_fbx_export`, `check_export_settings`, `check_export_flow`,
+`check_mixamo_export` — and then the whole suite.
+
+`_legacy_python/` is gitignored, so the pre-adoption files have no git history to go back to.
+They are kept at `.tmp/resync/legacy_backup/`, with upstream's full `mocap/` tree beside them in
+`.tmp/resync/mocap/`, for as long as that scratch directory survives.
+
+**Two divergences the sweep exposed, and what they are.** Upstream's FBX writer grows an A-pose
+*bind* (`_arm_bind`, the 54° MetaHuman DNA-calibration bind) and its `bone_overlay` accepts any
+bone count; neither has a C++ counterpart, and both serve the UE5/MetaHuman surface, which is
+outside this round's three tracks. The third was closer to home: the export dialog sends one
+`symmetric` for both files (`web/workspace.js`), the server forwards it (`server.cpp:2020`), and
+`export_flow` applied it to the **BVH only** (`bvh_symmetric::apply` runs on `generic_path`) —
+the FBX was written from the unsymmetric rest. Upstream does not split them: `fbx_export.py`
+passes `symmetric_bind` into `fbx_writer.write`, which mirrors the bind and lifts it by the toe
+joints' height.
+
+**That one is fixed.** `mocap/export_options.symmetric_rest` now has one C++ home,
+`bvh_symmetric::rest_pose`, which `apply` and the FBX writer both call, so the rules are not
+written twice. `write_fbx` takes the flag, mirrors the bind and applies the same toe lift the
+reference does. `check_fbx_export_cpp.py` grew the case that would have caught it: it exports
+the take with and without `--symmetric` and forward-kinematics each file against the BVH.
+Before the fix the symmetric BVH and the plain FBX described poses **46 mm apart**; both cases
+now agree to **1.3e-07 m**, and the check also asserts that the flag changes the file at all,
+so a silently ignored option cannot pass again.
 
 ## Schedule, gates, risks
 
