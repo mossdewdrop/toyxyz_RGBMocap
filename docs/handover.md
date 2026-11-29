@@ -635,11 +635,21 @@ A card also carries a picture: saving a preset renders the rig in the page (noth
 mesh), uploads the PNG, and the panel shows what came back — gated on both sides, by the route
 (`POST/GET .../thumbnail`, PNG signature only) and by the panel selftest (`picture=true`).
 
-Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction
-and ±Z handedness are unverified; the PMX's grants are honoured by *not keying* granted bones
-rather than by solving them; there is no morph/camera/light track; and **no built-in card can
-ship** — a card carries a path and a skeleton picture, not a mesh, and every character fixture in
-this tree is user data on a network drive.
+**The expression track exists too.** `vmd_export --face <face_params.npz>` writes MMD morph keys
+from `face_track`'s channels, using the model's own morph names — まばたき for the blink, the
+vowels あ/い/う for the mouth shapes, ジト目 for a squint, 笑い for the cheeks, びっくり for the
+brows, and 左/右嘴角上 for the mouth corners; a side pair takes the larger of the two so a
+one-sided blink still shows, and a weight above 1 clamps to 1. A morph the model does not have is
+skipped and counted rather than written, because a name MMD unknown is a track that loads and
+animates nothing. Measured on the supplied PMX: 9 of 9 morphs present, 203 frames of `face_track`
+output written as 1827 keys.
+
+Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction,
+±Z handedness and whether the expressions read as intended are unverified; the PMX's grants are
+honoured by *not keying* granted bones rather than by solving them; there is no camera or light
+track (an expression track exists, above); and **no built-in card can ship** — a card carries a
+path and a skeleton picture, not a mesh, and every character fixture in this tree is user data on
+a network drive.
 
 ### 5. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
 

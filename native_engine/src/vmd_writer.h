@@ -1,8 +1,8 @@
 // VMD ("Vocaloid Motion Data") bone animation writer.
 //
 // The container only: a fixed 30-byte signature, a 20-byte model name, a bone-frame
-// block, three empty blocks (morph, camera, light), an empty self-shadow block, and
-// the IK on/off block. Every name in the file is CP932 (Shift-JIS), not the UTF-16
+// block, a morph block, two empty blocks (camera, light), an empty self-shadow block,
+// and the IK on/off block. Every name in the file is CP932 (Shift-JIS), not the UTF-16
 // a PMX model stores; a name the codec cannot represent, or one longer than its
 // fixed field, is refused rather than truncated or '?'-substituted.
 //
@@ -24,6 +24,15 @@ struct BoneFrame {
     double rotation[4] = {0.0, 0.0, 0.0, 1.0};  // (x, y, z, w), unit
 };
 
+// One expression key. The name is a PMX *morph* name — a bone name here would be
+// silently ignored by MMD, which is why the caller maps channels to morphs the model
+// actually has rather than inventing names.
+struct MorphFrame {
+    std::string name;              // PMX local morph name, CP932 on write (15-byte field)
+    uint32_t frame = 0;
+    double weight = 0.0;           // 0..1
+};
+
 struct IkState {
     std::string name;              // IK bone name, CP932 on write (20-byte field)
     bool enabled = false;
@@ -38,6 +47,7 @@ struct IkFrame {
 struct File {
     std::string model_name;        // CP932, at most 20 bytes (the header field)
     std::vector<BoneFrame> bone_frames;
+    std::vector<MorphFrame> morph_frames;
     std::vector<IkFrame> ik_frames;
 };
 

@@ -158,6 +158,15 @@ def read_pmx(path: Path):
 
 
 # --- VMD reader --------------------------------------------------------------
+# channel index -> (morph, second channel or -1); the exporter's own table, restated so this
+# check fails if either side changes. Channel indices are `face::names()` order.
+MORPHS = (
+    ("まばたき", 3, 4), ("あ", 0, -1), ("い", 13, -1), ("う", 14, -1),
+    ("左嘴角上", 11, -1), ("右嘴角上", 12, -1), ("ジト目", 5, 6),
+    ("笑い", 17, 18), ("びっくり", 7, 8),
+)
+
+
 def read_vmd(path: Path):
     data = path.read_bytes()
     offset = 0
@@ -183,6 +192,12 @@ def read_vmd(path: Path):
         bones.setdefault(raw, []).append({"frame": frame, "position": position,
                                           "rotation": rotation, "interp": interpolation})
     (morphs,) = struct.unpack("<I", take(4))
+    morph_keys = []
+    for _ in range(morphs):
+        raw = take(15)
+        (frame,) = struct.unpack("<I", take(4))
+        (weight,) = struct.unpack("<f", take(4))
+        morph_keys.append({"name": raw, "frame": frame, "weight": weight})
     (cameras,) = struct.unpack("<I", take(4))
     (lights,) = struct.unpack("<I", take(4))
     (shadows,) = struct.unpack("<I", take(4))
@@ -201,8 +216,8 @@ def read_vmd(path: Path):
     if offset != len(data):
         raise SystemExit(f"{path.name}: {len(data) - offset} trailing bytes")
     return {"signature": signature, "model": model, "bones": bones,
-            "morphs": morphs, "cameras": cameras, "lights": lights,
-            "shadows": shadows, "ik": ik}
+            "morphs": morphs, "morph_keys": morph_keys, "cameras": cameras,
+            "lights": lights, "shadows": shadows, "ik": ik}
 
 
 # --- takes -------------------------------------------------------------------
@@ -560,6 +575,71 @@ def main() -> int:
     if ik_names:
         negative("IK bone", minimal_take(take_frames, sorted(ik_names)[0]))
     negative("non-30fps", minimal_take(take_frames).replace("0.0333333333", "0.0166666667"))
+
+    # --- expressions: face parameters become morph keys ----------------------
+    #
+    # The mapping is restated at the top of this file, so a change on either side of it fails
+    # here. The parameters are synthesised rather than measured: what this gates is the mapping
+    # and the container, and the measured path — `face_track` on real footage — belongs to
+    # `check_face_c1c_cpp.py`.
+    import numpy as np
+
+    face_frames = 4
+    values = np.zeros((face_frames, 24), np.float32)
+    series = {
+        3: [0.0, 0.25, 1.0, 0.5],      # blink_left
+        4: [0.0, 0.75, 0.0, 0.5],      # blink_right
+        0: [0.4, 0.4, 0.4, 1.4],       # jaw_open, past 1 on the last frame
+        13: [0.2] * face_frames,
+        14: [0.3] * face_frames,
+        11: [0.6] * face_frames,
+        12: [0.1] * face_frames,
+        5: [0.2] * face_frames,
+        6: [0.35] * face_frames,
+        17: [0.5] * face_frames,
+        18: [0.0] * face_frames,
+        7: [0.0] * face_frames,
+        8: [0.8] * face_frames,
+    }
+    for index, row in series.items():
+        values[:, index] = row
+    params = work / "face_params.npz"
+    np.savez(params, values=values, fps=np.float32(30.0), frames=np.int64(face_frames))
+    faced = work / "faced.vmd"
+    result = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(take_path),
+                             "--out", str(faced), "--face", str(params)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        fail("the face track failed: " + (result.stderr or "").strip()[-200:])
+    else:
+        with_face = read_vmd(faced)
+        keys = with_face["morph_keys"]
+        expected = {}
+        for morph, first, second in MORPHS:
+            expected[morph] = [
+                min(1.0, max(values[frame, first],
+                             values[frame, second] if second >= 0 else values[frame, first]))
+                for frame in range(face_frames)]
+        total = sum(len(row) for row in expected.values())
+        if len(keys) != total:
+            fail(f"{len(keys)} morph keys for {total} expected")
+        seen = set()
+        for key in keys:
+            name = key["name"].split(b"\0")[0].decode("cp932")
+            seen.add(name)
+            if name not in expected:
+                fail(f"a morph key names {name}, which the mapping does not produce")
+                continue
+            want = expected[name][key["frame"]]
+            if abs(key["weight"] - want) > 1e-5:
+                fail(f"morph {name} frame {key['frame']} is {key['weight']:.4f}, "
+                     f"expected {want:.4f}")
+        if seen != set(expected):
+            fail(f"morphs written {sorted(seen)} vs {sorted(expected)}")
+        if len(with_face["bones"]) != len(parsed["bones"]):
+            fail("the face track changed the bone track")
+        note(f"expressions: {len(keys)} morph keys over {len(seen)} morphs, "
+             f"weights are the mapped channels (a pair takes the larger, and 1.4 clamps to 1)")
 
     report()
     return 1 if problems else 0

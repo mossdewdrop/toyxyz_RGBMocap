@@ -36,6 +36,8 @@
 #include <utility>
 #include <vector>
 
+#include "../src/artifacts.h"
+#include "../src/face_params.h"
 #include "../src/mixamo.h"
 #include "../src/mmd_map.h"
 #include "../src/pmx.h"
@@ -248,10 +250,13 @@ int main(int argc, char** argv) {
     const std::string take_path = option(argc, argv, "--take");
     const std::string out_path = option(argc, argv, "--out");
     const std::string label = option(argc, argv, "--label");
+    // `--face` adds the expression track: the morph names are the PMX's own, so a model
+    // without them writes none rather than a track MMD would ignore in silence.
+    const std::string face_path = option(argc, argv, "--face");
     if (pmx_path.empty() || take_path.empty() || out_path.empty()) {
         std::fprintf(stderr,
                      "usage: vmd_export --pmx <model.pmx> --take <take.bvh> --out <out.vmd> "
-                     "[--label <name>]\n");
+                     "[--label <name>] [--face <face_params.npz>]\n");
         return 2;
     }
 
@@ -509,6 +514,71 @@ int main(int argc, char** argv) {
         frame.visible = true;
         for (const std::string& name : ik_names) frame.states.push_back({name, false});
         file.ik_frames.push_back(std::move(frame));
+    }
+
+    // --- expressions: the face parameters as morph keys -----------------------
+    //
+    // One key per frame per mapped morph, on the face track's own clock. A morph the model
+    // does not have is skipped and counted: writing a name the PMX lacks is a track that
+    // loads and animates nothing, which is the failure mode this mapping exists to avoid.
+    if (!face_path.empty()) {
+        artifacts::Archive face;
+        if (!artifacts::load_any(face_path, face, error)) {
+            std::fprintf(stderr, "vmd_export: face: %s", error.c_str());
+            std::fprintf(stderr, "\n");
+            return 1;
+        }
+        const artifacts::Array* values = face.find("values");
+        if (values == nullptr || values->dtype != artifacts::Dtype::F32) {
+            std::fprintf(stderr, "vmd_export: the face file has no values");
+            std::fprintf(stderr, "\n");
+            return 1;
+        }
+        struct MorphMap {
+            const char* morph;
+            int first;      // channel index; a second when the morph is a side pair
+            int second;
+        };
+        // まばたき is the blink, the vowels are the mouth shapes MMD animates, ジト目 narrows
+        // the eyes, 笑い raises the cheeks, びっくり lifts the brows. A side pair takes the
+        // larger of the two, so a one-sided blink still shows.
+        const MorphMap mapping[] = {
+            {"まばたき", 3, 4},  {"あ", 0, -1},        {"い", 13, -1},
+            {"う", 14, -1},      {"左嘴角上", 11, -1}, {"右嘴角上", 12, -1},
+            {"ジト目", 5, 6},    {"笑い", 17, 18},     {"びっくり", 7, 8},
+        };
+        const int64_t count = static_cast<int64_t>(face::names().size());
+        const int64_t frames = values->shape.empty() ? 0 : values->shape[0];
+        std::vector<std::string> known;
+        for (const pmx::Morph& morph : model.morphs) known.push_back(morph.name);
+        const auto present = [&known](const std::string& name) {
+            return std::find(known.begin(), known.end(), name) != known.end();
+        };
+        int written = 0;
+        int skipped = 0;
+        for (const MorphMap& entry : mapping) {
+            const std::string name(entry.morph);
+            if (!present(name)) {
+                ++skipped;
+                continue;
+            }
+            for (int64_t frame = 0; frame < frames; ++frame) {
+                const float* row = values->f32() + frame * count;
+                double weight = row[entry.first];
+                if (entry.second >= 0)
+                    weight = std::max(weight, static_cast<double>(row[entry.second]));
+                vmd::MorphFrame key;
+                key.name = name;
+                key.frame = static_cast<uint32_t>(frame);
+                key.weight = std::clamp(weight, 0.0, 1.0);
+                file.morph_frames.push_back(std::move(key));
+                ++written;
+            }
+        }
+        std::printf("faces: %lld frames, %d morph keys over %d morphs (%d not in this model)",
+                    static_cast<long long>(frames), written,
+                    static_cast<int>(sizeof(mapping) / sizeof(mapping[0])) - skipped, skipped);
+        std::printf("\n");
     }
 
     if (!vmd::write(out_path, file, error)) {

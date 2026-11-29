@@ -82,6 +82,14 @@ int main(int argc, char** argv) {
     std::printf("materials       %d\n", static_cast<int>(model.materials.size()));
     std::printf("bones           %d\n", static_cast<int>(model.bones.size()));
     std::printf("morphs          %d\n", static_cast<int>(model.morphs.size()));
+    // `--morphs` lists them: a morph track has to name morphs the model actually has, and
+    // guessing the names is how an expression track silently does nothing in MMD.
+    for (int index = 1; index < argc; ++index) {
+        if (std::strcmp(argv[index], "--morphs") != 0) continue;
+        for (const pmx::Morph& morph : model.morphs)
+            std::printf("  morph %-24s panel=%d type=%d en=%s\n",
+                        morph.name.c_str(), morph.panel, morph.type, morph.name_en.c_str());
+    }
     std::printf("display frames  %d\n", model.display_frames);
     std::printf("rigid bodies    %d\n", model.rigid_bodies);
     std::printf("joints          %d\n", model.joints);

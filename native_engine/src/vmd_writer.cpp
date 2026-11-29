@@ -108,8 +108,32 @@ bool write(const std::string& path, const File& file, std::string& error) {
         out.raw(std::string(reinterpret_cast<const char*>(kLinearInterpolation), 64));
     }
 
-    // Morph, camera and light keys, then self-shadow: none.
-    out.u32(0);
+    // Morph keys: name[15] | frame | weight. Weights outside 0..1 are refused rather than
+    // clamped: a channel that went wrong should stop the export, not animate oddly.
+    out.u32(static_cast<uint32_t>(file.morph_frames.size()));
+    for (const MorphFrame& key : file.morph_frames) {
+        std::string name;
+        if (!cp932::encode(key.name, name, error)) {
+            error = "morph '" + key.name + "': " + error;
+            return false;
+        }
+        if (name.size() > kBoneNameBytes) {
+            error = "morph '" + key.name + "' encodes to " + std::to_string(name.size()) +
+                    " CP932 bytes; the VMD field holds " + std::to_string(kBoneNameBytes);
+            return false;
+        }
+        if (!(key.weight >= 0.0 && key.weight <= 1.0)) {
+            error = "morph '" + key.name + "' has a weight of " + std::to_string(key.weight) +
+                    " at frame " + std::to_string(key.frame) + ", outside 0..1";
+            return false;
+        }
+        out.raw(name);
+        out.zeros(kBoneNameBytes - name.size());
+        out.u32(key.frame);
+        out.f32(static_cast<float>(key.weight));
+    }
+
+    // Camera, light and self-shadow: none.
     out.u32(0);
     out.u32(0);
     out.u32(0);
