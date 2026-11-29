@@ -116,7 +116,8 @@ def main() -> int:
                                 "--out", str(calibrated), "--debug-offsets"],
                                capture_output=True, text=True)
         if debug.returncode != 0:
-            print("  retarget failed: " + (debug.stderr or "").strip()[-400:])
+            print(f"  retarget failed (exit {debug.returncode}): " +
+                  ((debug.stderr or debug.stdout or "").strip()[-400:] or "no output"))
             return 1
         subprocess.run([str(TOOL), "--source", str(rest_take), "--rig", str(rig_folder),
                         "--map", str(rig_folder / "map.json"), "--out", str(plain),

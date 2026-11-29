@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 
 
@@ -185,15 +186,19 @@ def main() -> int:
                 print(f"  missing descriptor: {descriptor_path}")
                 return 1
         else:
+            # With no argument, read the local fixture: a descriptor validator that never
+            # sees a descriptor validates nothing, and the fixture is what every other rig
+            # check uses. Absent, it still skips cleanly.
+            source = Path(options.source) if options.source else FIXTURE / "Anna - Regular.FBX"
             blender = blender_executable(options.blender)
             if blender is None:
                 print("  skipped: Blender is not configured (set RGB_MOCAP_BLENDER)")
                 return 0
-            if not options.source:
-                print("  skipped: give --descriptor or --source")
+            if not source.is_file():
+                print(f"  skipped: no descriptor given and no fixture at {source}")
                 return 0
             out = folder / "rig"
-            code, text = import_rig(blender, Path(options.source), out)
+            code, text = import_rig(blender, source, out)
             if code != 0:
                 print("  import failed:")
                 print("   " + "\n   ".join(text.strip().splitlines()[-6:]))
@@ -203,7 +208,7 @@ def main() -> int:
             # The same file twice must produce the same bytes; a timestamp or a
             # set-ordered list would break this and make caches unusable.
             again = folder / "rig2"
-            import_rig(blender, Path(options.source), again)
+            import_rig(blender, source, again)
             same = ((out / "rig.json").read_bytes() == (again / "rig.json").read_bytes()
                     and (out / "rig.bin").read_bytes() == (again / "rig.bin").read_bytes())
             print(f"  deterministic import: {'identical' if same else 'DIFFERS'} -> "

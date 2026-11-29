@@ -20,12 +20,15 @@ Usage: check.cmd check_retarget_fingers_cpp.py
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
@@ -36,6 +39,11 @@ SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
+# Degrees between consecutive segments, so no frame convention and no scale enters. Measured
+# 2026-11-29 on the recorded take: the distal knuckle reproduces to 10.1 deg at its worst frame
+# over both complete three-bone chains, so 12 is that measurement with a fifth of headroom. The
+# proximal knuckle is *not* asserted — see the note printed beside it.
+DISTAL_LIMIT = 12.0
 
 
 def expected_bindings(fingers: dict) -> dict[str, tuple[str, int]]:
@@ -90,7 +98,8 @@ def main() -> int:
                                  "--out", str(room / "motion.bvh"), "--debug-offsets"],
                                 capture_output=True, text=True)
         if result.returncode != 0:
-            print("  retarget failed: " + (result.stderr or "").strip()[-400:])
+            print(f"  retarget failed (exit {result.returncode}): " +
+                  ((result.stderr or result.stdout or "").strip()[-400:] or "no output"))
             return 1
         reported = dict(re.findall(r"debug: finger (\S+) <- (\S+)", result.stdout))
         summary = re.search(r"fingers: (\d+) bones driven, (\d+) slots unmapped", result.stdout)
@@ -138,6 +147,52 @@ def main() -> int:
               f"{'OK' if not ends else 'FAIL'}")
         for line in ends[:4]:
             print("    " + line)
+
+        # The assertions above are the binding — the rule. This is the outcome a rigger sees: the
+        # angle between consecutive segments, which is the part of B3's "the fingers do the same
+        # gesture" that two different binds can be compared on at all.
+        spec = importlib.util.spec_from_file_location(
+            "check_retarget_rig", ROOT / "native_engine" / "tools" / "check_retarget_rig_cpp.py")
+        helpers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helpers)
+        joints, _, _, values = helpers.read_bvh(room / "motion.bvh")
+        source_joints, _, _, source_values = helpers.read_bvh(TAKE)
+        character = helpers.forward(joints, values)
+        source = helpers.forward(source_joints, source_values)
+        ci = {joint["name"]: index for index, joint in enumerate(joints)}
+        si = {joint["name"]: index for index, joint in enumerate(source_joints)}
+
+        def bend(first, middle, last):
+            u = middle - first
+            v = last - middle
+            cosine = (u * v).sum(axis=-1) / (np.linalg.norm(u, axis=-1) * np.linalg.norm(v, axis=-1))
+            return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+        worst_distal = 0.0
+        worst_proximal = 0.0
+        for side in ("Left", "Right"):
+            for finger in FINGERS:
+                bones = [fingers.get(f"{side}Hand{finger}{p}") for p in (1, 2, 3)]
+                bones = [bone for bone in bones if bone]
+                if len(bones) < 2:
+                    continue
+                wanted = [source[:, si[f"{side}Hand{finger}{p}"]] for p in (1, 2, 3)]
+                have = [character[:, ci[bone]] for bone in bones]
+                for joint in range(len(bones) - 1):
+                    want = bend(source[:, si[f"{side}Hand"]], wanted[joint], wanted[joint + 1])
+                    got = bend(character[:, ci[mapped["body"][f"{side}Hand"]]],
+                               have[joint], have[joint + 1])
+                    gap = float(np.abs(want - got).max())
+                    if joint == 0:
+                        worst_proximal = max(worst_proximal, gap)
+                    else:
+                        worst_distal = max(worst_distal, gap)
+        within = worst_distal <= DISTAL_LIMIT
+        ok &= within
+        print(f"  distal knuckle bends, source vs character: worst {worst_distal:.1f} deg "
+              f"(limit {DISTAL_LIMIT:g}) -> {'OK' if within else 'FAIL'}")
+        print(f"  proximal knuckle, finger root against the hand: worst {worst_proximal:.1f} deg — "
+              f"NOT gated, known not reproduced (handover open item 1)")
 
     print("OK" if ok else "FAIL")
     return 0 if ok else 1

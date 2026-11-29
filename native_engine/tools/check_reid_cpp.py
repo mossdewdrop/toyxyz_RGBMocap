@@ -7,11 +7,20 @@ one matches `INTER_LINEAR_EXACT` bit for bit) and is not reproducible across
 OpenCV builds. Both sides run the same OSNet service, so the feature comparison
 isolates the crop and resize code.
 
+The **boxes are pinned**, because they are this check's input and the detector's cuDNN plan is
+not reproducible per process: with the default plan the box set moved between runs, the crops
+with it, and the feature difference came out at 3.1e-3 on one run and 6.3e-3 on another —
+over the 5e-3 bound, so the suite failed roughly one run in ten for a reason that had nothing
+to do with the code under test. `RGB_MOCAP_CUDNN_ALGO` is the same knob
+`check_detect_cpp.py` sets, and the product deliberately does not set it (a fixed plan costs
+about half the detector's throughput).
+
 usage: python native_engine/tools/check_reid_cpp.py [--project <dir>] [--gpu]
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,6 +45,8 @@ def main() -> int:
                                                  "person_001"))
     parser.add_argument("--gpu", action="store_true")
     options = parser.parse_args()
+    # The detector inherits this, so the boxes this check crops are the same on every run.
+    os.environ.setdefault("RGB_MOCAP_CUDNN_ALGO", "DEFAULT")
     clip = Path(options.project) / "input.mp4"
     located = native_reid.resolve()
     if located is None:

@@ -30,22 +30,21 @@ PAIRS = [("LeftUpLeg", "RightUpLeg"), ("LeftLeg", "RightLeg"), ("LeftFoot", "Rig
 
 
 def import_fixture(folder: Path) -> bool:
-    """Import Anna if a descriptor is not already there. Blender is optional."""
+    """Import Anna if a descriptor is not already there. Blender is optional.
+
+    Blender is found with `blender_path.locate`, the function the application itself
+    uses. This check used to search the environment and two folders under the tree, so on
+    a machine whose Blender lives anywhere else it printed "no descriptor and the fixture
+    import is unavailable" and skipped — every run of the suite, on this machine, while
+    the checks beside it imported the same fixture through the same script.
+    """
     import_script = ROOT / "native_engine" / "tools" / "rig_import.py"
-    import os
-    blender = None
-    for env in ("RGB_MOCAP_BLENDER", "RGBMOCAP_BLENDER"):
-        value = os.environ.get(env)
-        if value:
-            blender = Path(value)
-    if blender is None:
-        for relative in ("tools/blender/blender.exe", "blender/blender.exe"):
-            if (ROOT / relative).is_file():
-                blender = ROOT / relative
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from blender_path import locate
+
+    blender = locate(ROOT)
     if blender is None or not FIXTURE.is_dir() or not import_script.is_file():
         return False
-    if blender.is_dir():
-        blender = blender / "blender.exe"
     source = next(iter(sorted(FIXTURE.glob("*.FBX"))), None)
     if source is None:
         return False

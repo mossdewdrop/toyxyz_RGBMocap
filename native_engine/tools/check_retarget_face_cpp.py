@@ -138,7 +138,8 @@ def main() -> int:
                                      "--out", str(out), "--out-fbx", str(fbx)],
                                     capture_output=True, text=True)
             if result.returncode != 0:
-                print("  retarget failed: " + (result.stderr or "").strip()[-400:])
+                print(f"  retarget failed (exit {result.returncode}): " +
+                      ((result.stderr or result.stdout or "").strip()[-400:] or "no output"))
                 return 1
             takes.append((out, fbx))
 

@@ -117,6 +117,13 @@ def main() -> int:
     print(f"  tight VRAM budget: "
           f"{[line for line in text.splitlines() if 'fit this card' in line][:1] or ['no output']}"
           f" -> {'OK' if budget_ok else 'FAIL'}")
+    if not fits:
+        # The stage exited nonzero, which is not a policy verdict: a 6 GiB simulated budget on an
+        # 8 GiB card that already has the desktop's ~2 GiB on it leaves too little to allocate.
+        # Measured 2026-11-29: the same check passes alone and failed in a suite run with 2065 MiB
+        # held by other processes. Say which it was instead of leaving a bare FAIL.
+        print("    the stage did not run: " +
+              (" | ".join(text.strip().splitlines()[-3:]) or "no output"))
 
     # The project's saved choice is what a run without a flag uses.
     folder = prepare("saved")
