@@ -27,6 +27,15 @@ RGB.Assembly = (function () {
     id: null,
     skeleton: null,
     map: null,
+    // The character's own take, once one exists: `{parsed, frame, receipt}`. With it the
+    // panel draws the character posed instead of at rest, which is the only way a choice
+    // about the hands can be *seen* rather than read about.
+    take: null,
+    // `align_hands` is a request option on the retarget: the source's hand-bone rotations
+    // are applied to the character's hand rest directions as-is, or its rest directions are
+    // first turned onto the source's. Both are kept, because the second straightens the
+    // fingers but turns the palm.
+    alignHands: false,
     armed: GUIDE[0],
     yaw: -0.35,
     zoom: 1,
@@ -65,6 +74,10 @@ RGB.Assembly = (function () {
       status: document.getElementById("assembly-status"),
       matches: document.getElementById("assembly-matches"),
       save: document.getElementById("assembly-save"),
+      align: document.getElementById("assembly-align"),
+      take: document.getElementById("assembly-take"),
+      frame: document.getElementById("assembly-frame"),
+      takeStatus: document.getElementById("assembly-take-status"),
     };
   }
 
@@ -88,8 +101,12 @@ RGB.Assembly = (function () {
     // A front view turned by the drag angle: x stays across, y turns into depth.
     const cos = Math.cos(state.yaw);
     const sin = Math.sin(state.yaw);
+    // Posed when a take is on disk, at rest otherwise. The two are the same space — the
+    // take's Y-up is turned back to the descriptor's Z-up where it is read — so the
+    // projection below does not change.
+    const posed = posedPositions();
     const flat = bones.map((bone) => {
-      const [x, y, z] = bone.rest;
+      const [x, y, z] = posed.get(bone.name) || bone.rest;
       return {x: x * cos - y * sin, y: z, depth: x * sin + y * cos, name: bone.name,
               parent: bone.parent};
     });
@@ -232,6 +249,13 @@ RGB.Assembly = (function () {
       live.slots.appendChild(row);
     }
     if (live.status) live.status.textContent = state.status;
+    if (live.takeStatus)
+      live.takeStatus.textContent = state.take
+        ? t("assembly.takeReady", {frames: state.take.parsed.frames.length,
+                                   bones: state.take.parsed.joints.length}) +
+          (state.take.receipt && state.take.receipt.align_hands ? " · " + t("assembly.aligned")
+                                                                : "")
+        : t("assembly.takeMissing");
     if (live.arm) live.arm.textContent = t("assembly.armed", {slot: state.armed});
     if (live.save) live.save.disabled = !state.dirty;
     if (live.matches) live.matches.replaceChildren();
@@ -256,6 +280,69 @@ RGB.Assembly = (function () {
       }
     }
     draw();
+  }
+
+  // -- the take ---------------------------------------------------------------
+  // The character posed by the project's delivered motion. `retarget_rig` writes Y-up (the
+  // BVH convention its source take uses) while the descriptor's rest positions are Z-up, so
+  // a point comes back as (x, -z, y) — the inverse of the change of basis the writer applies.
+  function posedPositions() {
+    const out = new Map();
+    if (!state.take || !state.take.parsed || !window.BvhView) return out;
+    const world = window.BvhView.poseAt(state.take.parsed, state.take.frame || 0);
+    state.take.parsed.joints.forEach((joint, index) => {
+      const [x, y, z] = window.BvhView.position(world[index]);
+      out.set(joint.name, [x, -z, y]);
+    });
+    return out;
+  }
+
+  function takeUrl(project, id) {
+    return `${base(project)}/${encodeURIComponent(id)}/take`;
+  }
+
+  async function loadTake() {
+    const project = currentProject();
+    state.take = null;
+    if (!project || !state.id) return;
+    try {
+      const receipt = await RGB.Api.get(takeUrl(project, state.id));
+      state.alignHands = Boolean(receipt.align_hands);
+      const reply = await fetch(takeUrl(project, state.id) + ".bvh");
+      if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+      const text = await reply.text();
+      state.take = {parsed: window.BvhView.parseBvh(text),
+                    frame: Number(receipt.frame) || 0, receipt};
+    } catch (problem) {
+      // No take yet is the normal state of a freshly imported character, not an error.
+      state.take = null;
+    }
+    if (view && view.align) view.align.checked = state.alignHands;
+    if (view && view.frame) {
+      const frames = state.take ? state.take.parsed.frames.length : 1;
+      view.frame.max = String(Math.max(0, frames - 1));
+      view.frame.value = String(state.take ? state.take.frame : 0);
+      view.frame.disabled = !state.take || frames < 2;
+    }
+    if (view && view.take) view.take.disabled = !state.id;
+  }
+
+  async function exportTake() {
+    const project = currentProject();
+    if (!project || !state.id) return;
+    state.status = t("assembly.takeRunning");
+    refresh();
+    try {
+      await RGB.Api.post(takeUrl(project, state.id), {align_hands: state.alignHands});
+      await loadTake();
+      state.status = state.take
+        ? t("assembly.takeReady", {frames: state.take.parsed.frames.length,
+                                   bones: state.take.parsed.joints.length})
+        : t("assembly.takeMissing");
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    refresh();
   }
 
   // -- loading ---------------------------------------------------------------
@@ -307,6 +394,7 @@ RGB.Assembly = (function () {
     } catch (problem) {
       state.status = RGB.Api.localize(problem);
     }
+    await loadTake();
     refresh();
   }
 
@@ -387,7 +475,51 @@ RGB.Assembly = (function () {
         saveButton.id = "assembly-save";
         saveButton.textContent = t("assembly.save");
         saveButton.addEventListener("click", save);
+
+        // The take row: the character posed by the project's motion, with the one retarget
+        // choice an operator can see for themselves.
+        const takeRow = document.createElement("div");
+        takeRow.className = "assembly-take-row";
+        const takeButton = document.createElement("button");
+        takeButton.type = "button";
+        takeButton.className = "button";
+        takeButton.id = "assembly-take";
+        takeButton.textContent = t("assembly.take");
+        takeButton.title = t("assembly.takeNote");
+        takeButton.addEventListener("click", exportTake);
+        const alignBox = document.createElement("input");
+        alignBox.type = "checkbox";
+        alignBox.id = "assembly-align";
+        alignBox.checked = state.alignHands;
+        alignBox.title = t("assembly.alignHandsNote");
+        const alignLabel = document.createElement("label");
+        alignLabel.className = "assembly-align";
+        alignLabel.htmlFor = "assembly-align";
+        alignLabel.append(alignBox, document.createTextNode(" " + t("assembly.alignHands")));
+        // Turning the box re-targets at once when a take already exists, so the drawing
+        // below is the answer rather than a promise of one.
+        alignBox.addEventListener("change", () => {
+          state.alignHands = alignBox.checked;
+          if (state.take) exportTake();
+        });
+        const frame = document.createElement("input");
+        frame.type = "range";
+        frame.id = "assembly-frame";
+        frame.className = "assembly-frame";
+        frame.min = "0";
+        frame.max = "0";
+        frame.value = "0";
+        frame.disabled = true;
+        frame.addEventListener("input", () => {
+          if (!state.take) return;
+          state.take.frame = Number(frame.value) || 0;
+          draw();
+        });
+        const takeStatus = document.createElement("span");
+        takeStatus.className = "assembly-take-status";
+        takeStatus.id = "assembly-take-status";
         top.append(choose, flipButton, reload, saveButton);
+        takeRow.append(takeButton, alignLabel, frame, takeStatus);
 
         const middle = document.createElement("div");
         middle.className = "assembly-middle";
@@ -439,11 +571,12 @@ RGB.Assembly = (function () {
         importButton.addEventListener("click", importCharacter);
         bottom.append(source, importButton);
 
-        wrap.append(top, middle, bottom);
+        wrap.append(top, takeRow, middle, bottom);
         body.appendChild(wrap);
 
         Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
-                             source, hover: -1, screen: null});
+                             source, align: alignBox, take: takeButton, frame,
+                             takeStatus, hover: -1, screen: null});
 
         // Drag turns the rig; a click without movement picks the bone under it.
         let downAt = null;

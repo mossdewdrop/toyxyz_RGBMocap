@@ -850,6 +850,21 @@ the choice is cleanly *placement against pose*, and that 12° bound was tied to 
 than being a fact about the retarget. Whoever takes the decision has the four rows above and two
 probes (`probe_fingertips.py`, `probe_finger_bends.py`) to re-measure with.
 
+**2026-11-29, evening: the scoped variant is shipped as an option, and the criterion is still
+unmet.** `retarget_rig --align-hands` had nowhere to be chosen from — nothing in the app retargeted
+a take onto a character at all — so there is now a take route and a panel button behind it
+(`check_character_take_cpp.py`; "The character take exists" in `handover.md`). Built correctly the
+alignment is three things: the rotation belongs to the *parent* of the segment it fixes (a bone's
+own rotation moves its children), a palm's rotation comes from two of its children's segments
+rather than an average of five fingers', and a partial chain compares against the source segment
+its two ends stand for. Measured through the route on the recorded take: fingertip **15.2 → 6.8
+cm**, distal knuckle **21.3° → 0.0°**, proximal **40.1° → 22.5°**, and 28 of 149 bones move, all
+inside the hands. The 1.5 cm acceptance is still not reached, so the reference's
+`characterize`/`refine` stages above remain the way to it; what is gone is the argument over
+whether the scoped variant is worth shipping — and the distal-bend gate that decided it was itself
+pairing the wrong segments (character bone i against source phalanx i), which is why it read 10.1°
+and passed.
+
 And "mirroring fills empty opposite slots only" is still open, but not on this fixture:
 measured 2026-11-28, Anna's `jnt_024` (right index 1) and `jnt_023` (left pinky 1) have no
 children at all — the rig itself is asymmetric, so those phalanges cannot be filled on

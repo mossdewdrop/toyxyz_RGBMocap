@@ -262,4 +262,12 @@ window.RGB.I18n.register("it", {
   "assembly.importing": "Importazione con Blender…",
   "assembly.imported": "Importate {bones} ossa",
   "assembly.source": "Percorso di un file personaggio su questo computer (FBX)",
+  "assembly.take": "Genera take",
+  "assembly.takeNote": "Ritargetta il movimento esportato su questo rig e scrivi take.bvh",
+  "assembly.takeRunning": "Ritarget…",
+  "assembly.takeReady": "{frames} fotogrammi · {bones} ossa",
+  "assembly.takeMissing": "Ancora nessun take",
+  "assembly.alignHands": "Allinea le direzioni di riposo delle dita",
+  "assembly.alignHandsNote": "Ruota le direzioni di riposo di mano e dita su quelle della ripresa prima del trasferimento: le punte cadono più vicine, l'orientamento del palmo cambia",
+  "assembly.aligned": "allineato",
 });

@@ -3475,6 +3475,113 @@ Response route(const fs::path& root, const std::string& method,
             document.set("bones", std::move(list));
             return json_response(std::move(document));
         }
+        // The character's own take: the delivered motion retargeted onto this rig, for whoever
+        // wants to look at or hand off the character rather than the measurement skeleton.
+        // `align_hands` is the one choice that visibly changes how the hands land, so the
+        // request carries it and the receipt records which one produced the file on disk — a
+        // receipt that did not would make the toggle look ignored.
+        if (tail.size() > 5 && tail.compare(tail.size() - 5, 5, "/take") == 0) {
+            tail.resize(tail.size() - 5);
+            if (tail.size() < 2 || tail[0] != '/')
+                return error_response(404, "unknown character route");
+            const std::string id = tail.substr(1);
+            if (id.empty() || id == "." || id == ".." ||
+                fs::path(id).filename().generic_string() != id)
+                return error_response(403, "forbidden path");
+            const fs::path one = characters / id;
+            if (!fs::is_regular_file(one / "rig.json", code))
+                return error_response(404, "no such character");
+            const fs::path receipt_path = one / "take.json";
+            if (method == "GET") {
+                bool stored = false;
+                Value receipt;
+                if (!project::read_json(receipt_path.generic_string(), stored, receipt, error) ||
+                    !stored || !receipt.is_object())
+                    return error_response(404, "no take yet");
+                receipt.set("exists", Value(fs::is_regular_file(one / "take.bvh", code)));
+                return json_response(std::move(receipt));
+            }
+            if (method != "POST") return error_response(405, "GET or POST");
+            const fs::path source = folder / "motion.bvh";
+            if (!fs::is_regular_file(source, code))
+                return error_response(400, "no delivered motion at " + source.generic_string());
+            Value request;
+            std::string parse_error;
+            if (!Value::parse(body, request, parse_error) || !request.is_object())
+                return error_response(400, "invalid json");
+            bool align_hands = false;
+            bool fbx = false;
+            for (const auto& member : request.members()) {
+                if (member.first != "align_hands" && member.first != "fbx")
+                    return error_response(400, "unknown option " + member.first);
+                if (!member.second.is_bool())
+                    return error_response(400, member.first + " must be true or false");
+                (member.first == "align_hands" ? align_hands : fbx) = member.second.boolean();
+            }
+            // A character nobody assembled still has the inferred map the panel opens on;
+            // writing it out is what keeps the two from disagreeing.
+            const fs::path map_path = one / "map.json";
+            if (!fs::is_regular_file(map_path, code)) {
+                rig_map::Rig rig;
+                if (!rig_map::load(one.generic_string(), rig, error))
+                    return error_response(500, error);
+                if (!project::atomic_json(map_path.generic_string(),
+                                          rig_map::document(rig_map::infer(rig),
+                                                            one.generic_string()),
+                                          error))
+                    return error_response(500, error);
+            }
+            const fs::path take = one / "take.bvh";
+            std::vector<std::string> arguments{"--source", source.generic_string(),
+                                               "--rig", one.generic_string(),
+                                               "--map", map_path.generic_string(),
+                                               "--out", take.generic_string()};
+            if (align_hands) arguments.push_back("--align-hands");
+            if (fbx)
+                arguments.insert(arguments.end(),
+                                 {"--out-fbx", (one / "take.fbx").generic_string()});
+            const fs::path log = folder / "log" / "retarget_rig.log";
+            fs::create_directories(log.parent_path(), code);
+            void* process = nullptr;
+            if (!spawn_logged((root / "engine" / platform::exe("retarget_rig")).generic_string(),
+                              arguments, log, false, process, error))
+                return error_response(500, error);
+            platform::wait(process, -1);
+            const int status = platform::exit_code(process);
+            platform::close_handle(process);
+            if (status != 0)
+                return error_response(500, "the retarget failed; see " + log.generic_string());
+            Value receipt = Value::object();
+            receipt.set("align_hands", Value(align_hands));
+            receipt.set("fbx", Value(fbx));
+            Value written = Value::array();
+            project::Stat stat;
+            if (project::file_stat(take.generic_string(), stat)) {
+                written.push(Value(stat.size));
+                written.push(Value(stat.modified));
+            }
+            receipt.set("take_stat", std::move(written));
+            if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
+                return error_response(500, error);
+            receipt.set("exists", Value(true));
+            return json_response(std::move(receipt));
+        }
+
+        // The take as a file, for the panel that draws it: the receipt only says what is on
+        // disk, and the page has its own BVH reader.
+        if (tail.size() > 9 && tail.compare(tail.size() - 9, 9, "/take.bvh") == 0) {
+            tail.resize(tail.size() - 9);
+            if (tail.size() < 2 || tail[0] != '/')
+                return error_response(404, "unknown character route");
+            const std::string id = tail.substr(1);
+            if (id.empty() || id == "." || id == ".." ||
+                fs::path(id).filename().generic_string() != id)
+                return error_response(403, "forbidden path");
+            const fs::path file = characters / id / "take.bvh";
+            if (!fs::is_regular_file(file, code)) return error_response(404, "no take yet");
+            return file_response(file, "application/octet-stream", asked);
+        }
+
         bool wants_map = false;
         if (tail.size() > 4 && tail.compare(tail.size() - 4, 4, "/map") == 0) {
             wants_map = true;

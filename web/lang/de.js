@@ -262,4 +262,12 @@ window.RGB.I18n.register("de", {
   "assembly.importing": "Import mit Blender…",
   "assembly.imported": "{bones} Knochen importiert",
   "assembly.source": "Pfad einer Charakterdatei auf diesem Computer (FBX)",
+  "assembly.take": "Take berechnen",
+  "assembly.takeNote": "Die exportierte Bewegung auf dieses Rig übertragen und take.bvh schreiben",
+  "assembly.takeRunning": "Retargeting…",
+  "assembly.takeReady": "{frames} Frames · {bones} Knochen",
+  "assembly.takeMissing": "Noch kein Take",
+  "assembly.alignHands": "Ruhe-Richtungen der Finger ausrichten",
+  "assembly.alignHandsNote": "Hand- und Finger-Ruhe-Richtungen vor der Übertragung auf die der Aufnahme drehen: die Fingerspitzen treffen genauer, die Handfläche dreht sich",
+  "assembly.aligned": "ausgerichtet",
 });

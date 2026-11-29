@@ -499,5 +499,9 @@ body.viewer #stage:active { cursor: grabbing; }
 .assembly-slot-bone.empty { color: var(--warn); }
 .assembly-slot-confidence { width: 8px; height: 8px; border-radius: 50%; }
 .assembly-status { min-height: 16px; font-size: 12px; color: var(--muted); }
+.assembly-take-row { display: flex; gap: 8px; align-items: center; }
+.assembly-align { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.assembly-frame { flex: 1 1 auto; min-width: 80px; }
+.assembly-take-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .assembly-import { display: flex; gap: 8px; align-items: center; }
 .assembly-source { flex: 1 1 auto; min-width: 0; }

@@ -1883,7 +1883,33 @@
       saved = Boolean(assigned) && map.body.LeftToeBase === assigned;
     }
 
-    const ok = opened && Boolean(assigned) && dirty && flipped && saved;
+    // The character take: the panel poses the rig from the project's motion, and turning the
+    // hand-alignment box re-targets it. A user sees that on the drawing; the receipt is what
+    // the drawing is built from, so that is what this reads.
+    let takeOk = false;
+    let takeLabel = "missing";
+    const takeButton = document.getElementById("assembly-take");
+    const alignBox = document.getElementById("assembly-align");
+    if (takeButton && alignBox) {
+      const runs = [];
+      for (const want of [false, true]) {
+        alignBox.checked = want;
+        alignBox.dispatchEvent(new Event("change", {bubbles: true}));
+        // With no take on disk the box only records the choice, so the first pass must ask.
+        if (want === false) takeButton.click();
+        const take = await waitFor(() => {
+          const state = RGB.Assembly.state();
+          return state.take && state.take.receipt && state.take.receipt.align_hands === want
+            ? state.take : null;
+        }, 30000);
+        runs.push(take ? `${want}:${take.parsed.frames.length}f` : `${want}:-`);
+      }
+      const drawn = (document.getElementById("assembly-take-status") || {}).textContent || "";
+      takeOk = runs.every((text) => !text.endsWith(":-")) && drawn.trim().length > 0;
+      takeLabel = `${runs.join(",")} status=${drawn.trim() || "-"}`;
+    }
+
+    const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk;
     const panel = RGB.Assembly.state();
     // What the panel itself saw: the id it asked for and what the server answered.
     // Shell state carries the id string itself.
@@ -1899,6 +1925,7 @@
     }
     const label = `assembly-selftest: ${ok ? "ok" : "fail"} slots=${filled}/22 ` +
                   `assigned=${assigned} dirty=${dirty} flip=${flipped} saved=${saved}` +
+                  ` take=${takeLabel}` +
                   ` container=${Boolean(document.getElementById("assembly-slots"))}` +
                   ` skeleton=${Boolean(panel.skeleton)} map=${Boolean(panel.map)}` +
                   ` id=${panel.id || "-"} status=${panel.status || "-"}` +

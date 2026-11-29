@@ -45,7 +45,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **103 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **104 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote).
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
@@ -230,20 +230,64 @@ It was blocked on the float; with the float gone it measures. The metric is bone
 (lowest six bones at rest, i.e. ankles and toes), which is what makes it measurable
 without skinning the character — so it is a lower bound on sole penetration, not a mesh
 measurement. It fails if the feet never come back to the floor, so a floating take
-cannot pass it vacuously. Suite is **103 checks**.
+cannot pass it vacuously. Suite is **104 checks**.
+
+### The character take exists, and the hands are the user's choice
+
+`retarget_rig --align-hands` existed and nothing called it: the app could import a character and
+edit its slot map, but never retargeted a take onto it, so B3's subject could not be looked at in
+the product at all. There is now `POST /api/projects/<id>/characters/<name>/take`, which retargets
+the project's delivered `motion.bvh` onto the character and writes `characters/<name>/take.bvh`
+(`take.fbx` on request) with a receipt naming the mode that produced it; `GET .../take` reads the
+receipt back and `GET .../take.bvh` serves the file. In the assembly panel that is one button and
+one checkbox — "Bake take" and "Align finger rest directions" — plus a frame slider, and the panel
+draws the character *posed* from the take instead of at rest, so turning the checkbox changes the
+picture immediately (it re-targets on change once a take exists).
+
+Three things went right and one was wrong on the way:
+
+- **The alignment was off by one level.** A bone's own rotation moves its children, not itself, and
+  the first version built each bone's rotation from its *own* segment. Measured, that made the
+  fingertips better and the knuckles worse (distal 10.1° → 25.8°). The rotation belongs to the
+  *parent* of the segment it fixes; built that way the distal knuckle reproduces exactly (0.0°).
+- **A palm has no direction of its own**, so its rotation is built from two of its children's
+  segments — the pair furthest apart — rather than from an average of five fingers' directions.
+- **A partial chain needs the source segment its two ends stand for**, not that source joint's
+  parent: Anna maps 20 of its 30 phalanx slots, and the two rules disagree by up to 180°.
+- **The distal-bend gate was comparing the wrong segments**, which is why it read 10.1° and passed.
+  Re-paired it reads 21.3° on the shipped behaviour; that number, not 12, is where the limit now
+  comes from (25°), and the gate also runs `--align-hands` and requires ≤ 2°.
+
+Measured 2026-11-29 on the recorded take through the new route, both modes
+(`check_character_take_cpp.py`, `.tmp/resync/probe_align_hands.py`):
+
+| | shipped | `--align-hands` |
+|---|---|---|
+| worst fingertip (B3 asks 1.5 cm) | 15.2 cm | **6.8 cm** |
+| distal knuckle | 21.3° | **0.0°** |
+| proximal knuckle | 40.1° | **22.5°** |
+
+The option is scoped: 28 of 149 bones move, all inside the two forearms' subtrees and nothing
+outside them. `check_character_take_cpp.py` drives the real server for that, and then drives the
+real page (`?selftest=assembly`) to bake a take, turn the box and see the receipt come back with
+the other mode — it is the first check to run `selftest=assembly` at all, and that selftest was
+vacuous until it was: with no project loaded it reported `flip=true` from comparing two nulls.
+
+**B3's acceptance is still unmet** (6.8 cm against 1.5 cm), so it stays open below; what changed is
+that the trade-off is now the user's to make and its cost is measured, instead of being a knob
+nobody could reach.
 
 ## Open work, in priority order
 
 ### 1. B3's fingertip acceptance is unmet, and it is measurable now
 
-**Status, and read this before the rest: the analysis was corrected twice.** The acceptance is
-unmet at 9.6-15.2 cm; the cause is that `retarget_rig` never aligns the two rigs' rest directions,
-which the reference does for every bone (`solver.py`'s `baseline`); applying that alignment cuts the
-error to **3.3-7.3 cm** but breaks three gates on its own, because alignment is only the
-| alignment on the **hand and its fingers only** | **3.5-7.3 cm** | distal 15.1°, proximal 82.4° | only the distal-bend assertion fails |
-reference's *first* stage. **Current conclusion: "The missing piece is identified" below**, with
-the porting cost itemised after it. The two earlier attempts — conjugation and the palm-frame
-form — are recorded because they were measured, and both were wrong for instructive reasons.
+**Status, 2026-11-29 evening: the scoped alignment is shipped as an option; the acceptance is
+still unmet.** The acceptance is 1.5 cm and the best measured is 6.8 cm with `--align-hands`, 15.2
+without — see "The character take exists" above for the implementation, the numbers and the UI. The
+analysis below was corrected twice and is kept because it is what narrowed the defect; where it
+says the scoped variant "fails only the distal-bend assertion", that assertion was pairing the
+wrong segments and has been rewritten. What remains open here is the reference's repair pipeline,
+itemised after the tables.
 
 "Fingertip positions stay within 1.5 cm of the source fingertip" was never gated because the BVH
 and FBX disagreed at the time. Measured on 2026-11-29 (`probe_fingertips.py`): **9.6-15.2 cm**, and
@@ -267,8 +311,8 @@ Tried, measured, reverted — the numbers say the rule is right and that it cann
 
 | Variation | Fingertip error | Knuckle bends | Gates |
 |---|---|---|---|
-| shipped | 9.6-15.2 cm | distal 10.1°, proximal 46.6° | all pass |
-| alignment on fingers only | 6.5-13.6 cm | distal 33.4°, proximal 79.0° | the distal-bend gate fails |
+| shipped (on then) | 9.6-15.2 cm | distal 21.3°, proximal 46.6° | all pass |
+| alignment on the hand and fingers, done the way above | **6.8 cm** (15.2 without) | distal 0.0°, proximal 22.5° | all pass — **shipped as the option** |
 | alignment on **every** mapped bone, as the reference does | **3.3-7.3 cm** | distal 15.1°, proximal 82.4° | **three fail** |
 
 Aligning everything gives a three-to-four-fold better fingertip, and breaks the leg direction, sole
@@ -280,13 +324,14 @@ character retarget is a rotation transfer with a hinge solve and nothing after i
 So the criterion is **reachable in principle** — the best measured fingertip is 3.3 cm, and a
 hand-aware version could plausibly reach 1.5 — but only as part of the reference's pipeline, which
 is a piece of work rather than a knob. That is the choice to make: port the reference's align +
-repair stages, or accept 10-15 cm on a character whose bind differs, with the curl gated at 12°.
+repair stages, or accept 6.8-15 cm on a character whose bind differs, with the knuckle gated at 25°
+and 2°.
 
-The scoped variant is worth naming: aligning the hand and its fingers passes the rig, sole and
-clavicle gates and fails **only** the distal-bend assertion I set from the unaligned behaviour — so
-the choice is cleanly *placement against pose*, and that 12° bound was tied to one side of it rather
-than being a fact about the retarget. Whoever takes the decision has the four rows above and two
-probes (`probe_fingertips.py`, `probe_finger_bends.py`) to re-measure with.
+The scoped variant is no longer a question to be decided: it is shipped as `--align-hands` and as
+the panel's checkbox, and the gate now measures both modes rather than one. The trade it makes is
+placement against pose — the fingertips land 8.4 cm closer and the distal knuckle reproduces, at
+the cost of rotating the palm onto the source's bind — and that is exactly the trade a user is
+better placed to make per character than a default is.
 
 If that work is taken on, these are the stages `retarget_rig` does not have, in the order
 `pipeline.py` runs them — each is what makes the aligned baseline usable rather than a distortion:
@@ -310,7 +355,9 @@ knuckle* — an angle between consecutive segments, so it needs no frame convent
 the distal knuckle already reproduces (46.2° source against 46.0° character; 39.5 against 39.8,
 worst frame 6.8-10.1°), while the **proximal knuckle at the palm does not** (10.5-36.7° off). So
 the curl down a finger is right and the finger's *root angle relative to the hand* is what is
-wrong — a much narrower defect than "the fingers are 60° out".
+wrong — a much narrower defect than "the fingers are 60° out". (Those per-chain numbers paired the
+character's bone i with the source's phalanx i, which is only right for a complete chain; the
+aggregate re-paired figures are 21.3° distal and 40.1° proximal, and 0.0/22.5 with the alignment.)
 
 Second, the natural fix for that is closed on this rig: transferring in the palm's frame,
 `R_target = target_world(hand) * R_src(hand)^T * R_src(finger) * R_rest`, is **algebraically

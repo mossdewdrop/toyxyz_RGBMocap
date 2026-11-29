@@ -262,4 +262,12 @@ window.RGB.I18n.register("ja", {
   "assembly.importing": "Blender で読み込み中…",
   "assembly.imported": "{bones} 本のボーンを読み込みました",
   "assembly.source": "このコンピューター上のキャラクターファイルのパス（FBX）",
+  "assembly.take": "テイクを生成",
+  "assembly.takeNote": "書き出したモーションをこのリグに再ターゲットして take.bvh を書き出します",
+  "assembly.takeRunning": "再ターゲット中…",
+  "assembly.takeReady": "{frames} フレーム · {bones} ボーン",
+  "assembly.takeMissing": "テイクはまだありません",
+  "assembly.alignHands": "指の初期方向を合わせる",
+  "assembly.alignHandsNote": "転送の前に手と指の初期方向をキャプチャ側へ回します。指先は近くなり、手のひらの向きは変わります",
+  "assembly.aligned": "整列済み",
 });

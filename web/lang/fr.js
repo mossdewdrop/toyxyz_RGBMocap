@@ -262,4 +262,12 @@ window.RGB.I18n.register("fr", {
   "assembly.importing": "Import avec Blender…",
   "assembly.imported": "{bones} os importés",
   "assembly.source": "Chemin d'un fichier de personnage sur cet ordinateur (FBX)",
+  "assembly.take": "Générer le take",
+  "assembly.takeNote": "Réorienter le mouvement exporté sur ce rig et écrire take.bvh",
+  "assembly.takeRunning": "Réorientation…",
+  "assembly.takeReady": "{frames} images · {bones} os",
+  "assembly.takeMissing": "Pas encore de take",
+  "assembly.alignHands": "Aligner les directions de repos des doigts",
+  "assembly.alignHandsNote": "Tourner les directions de repos de la main et des doigts vers celles de la capture avant le transfert : les bouts de doigts tombent mieux, l'orientation de la paume change",
+  "assembly.aligned": "aligné",
 });

@@ -262,4 +262,12 @@ window.RGB.I18n.register("ko", {
   "assembly.importing": "Blender로 가져오는 중…",
   "assembly.imported": "본 {bones}개를 가져왔습니다",
   "assembly.source": "이 컴퓨터의 캐릭터 파일 경로(FBX)",
+  "assembly.take": "테이크 생성",
+  "assembly.takeNote": "내보낸 모션을 이 리그에 리타기팅해 take.bvh를 씁니다",
+  "assembly.takeRunning": "리타기팅 중…",
+  "assembly.takeReady": "{frames} 프레임 · {bones} 본",
+  "assembly.takeMissing": "아직 테이크가 없습니다",
+  "assembly.alignHands": "손가락 초기 방향 정렬",
+  "assembly.alignHandsNote": "전달 전에 손과 손가락의 초기 방향을 캡처 쪽으로 돌립니다. 손끝은 더 정확해지고 손바닥 방향은 달라집니다",
+  "assembly.aligned": "정렬됨",
 });

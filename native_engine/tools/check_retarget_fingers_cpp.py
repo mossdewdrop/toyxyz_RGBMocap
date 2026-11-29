@@ -40,10 +40,12 @@ FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 # Degrees between consecutive segments, so no frame convention and no scale enters. Measured
-# 2026-11-29 on the recorded take: the distal knuckle reproduces to 10.1 deg at its worst frame
-# over both complete three-bone chains, so 12 is that measurement with a fifth of headroom. The
-# proximal knuckle is *not* asserted — see the note printed beside it.
-DISTAL_LIMIT = 12.0
+# 2026-11-29 on the recorded take, pairing each character segment with the source segment its two
+# ends actually took: the distal knuckle reads 21.3 deg without the hand alignment and 0.0 with
+# it, so 25 and 2 are those measurements with headroom. The proximal knuckle is *not* asserted
+# either way — one palm rotation has to serve five fingers, and it stays far from exact.
+DISTAL_LIMIT = 25.0
+ALIGNED_DISTAL_LIMIT = 2.0
 
 
 def expected_bindings(fingers: dict) -> dict[str, tuple[str, int]]:
@@ -59,6 +61,51 @@ def expected_bindings(fingers: dict) -> dict[str, tuple[str, int]]:
                 pick = 2 if count == 1 else round(2.0 * index / (count - 1))
                 out[name] = (f"{side}Hand{finger}{pick + 1}", pick)
     return out
+
+
+def bend(first, middle, last):
+    """The angle at `middle`, per frame, in degrees."""
+    u = middle - first
+    v = last - middle
+    cosine = (u * v).sum(axis=-1) / (np.linalg.norm(u, axis=-1) * np.linalg.norm(v, axis=-1))
+    return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
+def knuckle_gaps(character, joints, source, source_joints, fingers, reported, body):
+    """Worst proximal and distal gap, each char segment against the one it took.
+
+    The character's chains are partial on most rigs — Anna maps 20 of its 30 phalanx slots — so
+    the char bone at position i is not the source's phalanx i. The tool reports which source
+    joint each bone took, and a char segment is compared against the source segment between the
+    two joints its own two ends stand for. Pairing by position instead compared the wrong
+    segments and read 10.1 deg on a take whose real gap is 21.3.
+    """
+    ci = {joint["name"]: index for index, joint in enumerate(joints)}
+    si = {joint["name"]: index for index, joint in enumerate(source_joints)}
+    proximal = 0.0
+    distal = 0.0
+    for side in ("Left", "Right"):
+        wrist = body.get(f"{side}Hand")
+        if wrist not in ci or f"{side}Hand" not in si:
+            continue
+        for finger in FINGERS:
+            bones = [fingers.get(f"{side}Hand{finger}{p}") for p in (1, 2, 3)]
+            chain = [(bone, reported[bone]) for bone in bones if bone and bone in reported]
+            if len(chain) < 2:
+                continue
+            char_points = [ci[wrist]] + [ci[bone] for bone, _ in chain]
+            src_points = [si[f"{side}Hand"]] + [si[slot] for _, slot in chain]
+            for joint in range(len(chain) - 1):
+                want = bend(source[:, src_points[joint]], source[:, src_points[joint + 1]],
+                            source[:, src_points[joint + 2]])
+                got = bend(character[:, char_points[joint]], character[:, char_points[joint + 1]],
+                           character[:, char_points[joint + 2]])
+                gap = float(np.abs(want - got).max())
+                if joint == 0:
+                    proximal = max(proximal, gap)
+                else:
+                    distal = max(distal, gap)
+    return proximal, distal
 
 
 def main() -> int:
@@ -159,39 +206,37 @@ def main() -> int:
         source_joints, _, _, source_values = helpers.read_bvh(TAKE)
         character = helpers.forward(joints, values)
         source = helpers.forward(source_joints, source_values)
-        ci = {joint["name"]: index for index, joint in enumerate(joints)}
-        si = {joint["name"]: index for index, joint in enumerate(source_joints)}
+        body = mapped["body"]
 
-        def bend(first, middle, last):
-            u = middle - first
-            v = last - middle
-            cosine = (u * v).sum(axis=-1) / (np.linalg.norm(u, axis=-1) * np.linalg.norm(v, axis=-1))
-            return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+        # The same take with the hand rest alignment, which is the option the panel offers.
+        aligned_out = room / "motion_aligned.bvh"
+        aligned_run = subprocess.run([str(TOOL), "--source", str(TAKE), "--rig", str(rig_folder),
+                                      "--map", str(rig_folder / "map.json"),
+                                      "--out", str(aligned_out), "--align-hands"],
+                                     capture_output=True, text=True)
+        aligned = None
+        if aligned_run.returncode == 0:
+            aligned_joints, _, _, aligned_values = helpers.read_bvh(aligned_out)
+            aligned = helpers.forward(aligned_joints, aligned_values)
 
-        worst_distal = 0.0
-        worst_proximal = 0.0
-        for side in ("Left", "Right"):
-            for finger in FINGERS:
-                bones = [fingers.get(f"{side}Hand{finger}{p}") for p in (1, 2, 3)]
-                bones = [bone for bone in bones if bone]
-                if len(bones) < 2:
-                    continue
-                wanted = [source[:, si[f"{side}Hand{finger}{p}"]] for p in (1, 2, 3)]
-                have = [character[:, ci[bone]] for bone in bones]
-                for joint in range(len(bones) - 1):
-                    want = bend(source[:, si[f"{side}Hand"]], wanted[joint], wanted[joint + 1])
-                    got = bend(character[:, ci[mapped["body"][f"{side}Hand"]]],
-                               have[joint], have[joint + 1])
-                    gap = float(np.abs(want - got).max())
-                    if joint == 0:
-                        worst_proximal = max(worst_proximal, gap)
-                    else:
-                        worst_distal = max(worst_distal, gap)
-        within = worst_distal <= DISTAL_LIMIT
+        proximal, distal = knuckle_gaps(character, joints, source, source_joints, fingers,
+                                        reported, body)
+        within = distal <= DISTAL_LIMIT
         ok &= within
-        print(f"  distal knuckle bends, source vs character: worst {worst_distal:.1f} deg "
+        print(f"  distal knuckle bends, source vs character: worst {distal:.1f} deg "
               f"(limit {DISTAL_LIMIT:g}) -> {'OK' if within else 'FAIL'}")
-        print(f"  proximal knuckle, finger root against the hand: worst {worst_proximal:.1f} deg — "
+        if aligned is None:
+            print("  --align-hands did not run -> FAIL")
+            ok = False
+        else:
+            aligned_proximal, aligned_distal = knuckle_gaps(
+                aligned, aligned_joints, source, source_joints, fingers, reported, body)
+            straight = aligned_distal <= ALIGNED_DISTAL_LIMIT
+            ok &= straight
+            print(f"  with --align-hands: distal {aligned_distal:.1f} deg "
+                  f"(limit {ALIGNED_DISTAL_LIMIT:g}), proximal {aligned_proximal:.1f} deg -> "
+                  f"{'OK' if straight else 'FAIL'}")
+        print(f"  proximal knuckle, finger root against the hand: worst {proximal:.1f} deg — "
               f"NOT gated, known not reproduced (handover open item 1)")
 
     print("OK" if ok else "FAIL")

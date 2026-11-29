@@ -262,4 +262,12 @@ window.RGB.I18n.register("zh", {
   "assembly.importing": "正在用 Blender 导入…",
   "assembly.imported": "已导入 {bones} 根骨骼",
   "assembly.source": "本机上角色文件的路径（FBX）",
+  "assembly.take": "生成角色动作",
+  "assembly.takeNote": "把已导出的动作重定向到这套骨架上，写出 take.bvh",
+  "assembly.takeRunning": "正在重定向…",
+  "assembly.takeReady": "{frames} 帧 · {bones} 根骨骼",
+  "assembly.takeMissing": "还没有角色动作",
+  "assembly.alignHands": "对齐手指静息方向",
+  "assembly.alignHandsNote": "转移动前先把手和手指的静息方向转到捕获的方向：指尖更准，手掌朝向会变",
+  "assembly.aligned": "已对齐",
 });

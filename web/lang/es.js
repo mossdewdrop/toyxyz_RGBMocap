@@ -262,4 +262,12 @@ window.RGB.I18n.register("es", {
   "assembly.importing": "Importando con Blender…",
   "assembly.imported": "Se importaron {bones} huesos",
   "assembly.source": "Ruta de un archivo de personaje en este equipo (FBX)",
+  "assembly.take": "Generar take",
+  "assembly.takeNote": "Reorientar el movimiento exportado a este rig y escribir take.bvh",
+  "assembly.takeRunning": "Reorientando…",
+  "assembly.takeReady": "{frames} fotogramas · {bones} huesos",
+  "assembly.takeMissing": "Todavía no hay take",
+  "assembly.alignHands": "Alinear las direcciones de reposo de los dedos",
+  "assembly.alignHandsNote": "Girar las direcciones de reposo de mano y dedos hacia las de la captura antes de transferir: las puntas aciertan mejor, la palma cambia de orientación",
+  "assembly.aligned": "alineado",
 });

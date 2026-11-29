@@ -1,7 +1,7 @@
 // Retarget a source take onto an imported character, as a BVH for its own rig.
 //
 // usage: retarget_rig --source <motion.bvh> --rig <characters/<name>>
-//                     [--map <map.json>] --out <motion.bvh>
+//                     [--map <map.json>] [--align-hands] --out <motion.bvh>
 //
 // The rotation a source bone carries is a delta from the source's rest pose, so it
 // is applied to the *target* bone's rest frame: that is what keeps a hand or a foot
@@ -39,6 +39,7 @@
 namespace {
 
 using Mat3 = std::array<double, 9>;
+constexpr int kMostChildren = 8;  // five fingers per palm, and room to spare
 constexpr Mat3 kIdentity{{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}};
 
 std::string option(int argc, char** argv, const char* name) {
@@ -93,6 +94,35 @@ int axis_of(char letter) {
     if (letter == 'X') return 0;
     if (letter == 'Y') return 1;
     return 2;
+}
+
+double length_of_cross(const std::array<double, 3>& first, const std::array<double, 3>& second) {
+    const double x = first[1] * second[2] - first[2] * second[1];
+    const double y = first[2] * second[0] - first[0] * second[2];
+    const double z = first[0] * second[1] - first[1] * second[0];
+    return std::sqrt(x * x + y * y + z * z);
+}
+
+// A right-handed frame from two directions, as columns: `first`, `second` squared up against it,
+// and their cross product. False when the two are (nearly) parallel, which leaves no plane.
+bool frame(const std::array<double, 3>& first, const std::array<double, 3>& second, Mat3& out) {
+    const double along = first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
+    std::array<double, 3> upright{second[0] - along * first[0], second[1] - along * first[1],
+                                  second[2] - along * first[2]};
+    const double length =
+        std::sqrt(upright[0] * upright[0] + upright[1] * upright[1] + upright[2] * upright[2]);
+    if (length < 1e-6) return false;
+    for (double& value : upright) value /= length;
+    const std::array<double, 3> across{
+        first[1] * upright[2] - first[2] * upright[1],
+        first[2] * upright[0] - first[0] * upright[2],
+        first[0] * upright[1] - first[1] * upright[0]};
+    for (int row = 0; row < 3; ++row) {
+        out[static_cast<size_t>(row * 3 + 0)] = first[static_cast<size_t>(row)];
+        out[static_cast<size_t>(row * 3 + 1)] = upright[static_cast<size_t>(row)];
+        out[static_cast<size_t>(row * 3 + 2)] = across[static_cast<size_t>(row)];
+    }
+    return true;
 }
 
 // The channels list an intrinsic order: the first letter's rotation is applied in
@@ -480,8 +510,15 @@ int main(int argc, char** argv) {
     // rotation to the target's rest frame", so an A/B on the same take is how its effect
     // is measured rather than argued about.
     bool clavicle_calibration = true;
+    // Align the hand's and fingers' rest directions before transferring, as the reference's
+    // baseline does for every bone. Off by default: it trades hand *pose* fidelity for fingertip
+    // *placement* (measured on the recorded take: 15.1 deg at the distal knuckle against 10.1,
+    // for 3.5-7.3 cm of fingertip error against 9.6-15.2), and which is wanted is the exporter's
+    // choice, so both are kept.
+    bool align_hands = false;
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--debug-offsets") == 0) debug_offsets = true;
+        else if (std::strcmp(argv[index], "--align-hands") == 0) align_hands = true;
         if (std::strcmp(argv[index], "--no-clavicle-calibration") == 0)
             clavicle_calibration = false;
     }
@@ -551,6 +588,7 @@ int main(int argc, char** argv) {
     // silently, which is what the design asks for.
     int finger_bones = 0;
     int finger_unmapped = 0;
+    std::vector<uint8_t> aligned_bone(static_cast<size_t>(target_count), 0);
     for (int side = 0; side < 2; ++side) {
         for (int chain = 0; chain < 5; ++chain) {
             const int base = side * 15 + chain * 3;
@@ -589,6 +627,7 @@ int main(int argc, char** argv) {
                 }
                 if (source < 0) continue;
                 source_of_target[static_cast<size_t>(bones[static_cast<size_t>(index)])] = source;
+                aligned_bone[static_cast<size_t>(bones[static_cast<size_t>(index)])] = 1;
                 ++finger_bones;
                 if (debug_offsets)
                     std::printf("debug: finger %s <- %s\n",
@@ -601,6 +640,9 @@ int main(int argc, char** argv) {
     if (finger_bones > 0)
         std::printf("retarget fingers: %d bones driven, %d slots unmapped\n", finger_bones,
                     finger_unmapped);
+    for (int slot = 20; slot <= 21; ++slot)
+        if (bone_of_slot[static_cast<size_t>(slot)] >= 0)
+            aligned_bone[static_cast<size_t>(bone_of_slot[static_cast<size_t>(slot)])] = 1;
 
     // --- expression bones ---------------------------------------------------------
     //
@@ -843,6 +885,91 @@ int main(int argc, char** argv) {
 
     // Source world rotation per joint, per frame, plus the source root path.
     const int source_count = static_cast<int>(take.joints.size());
+    // With `--align-hands`, the hand chain's rest directions are moved onto the source's before
+    // the transfer, which is what the reference's baseline does
+    // (`offsets[j] = align(trest[k]-trest[j], srest[k]-srest[j])`). Scoped to the hand and its
+    // fingers: the body's rest directions either already agree or are the clavicle
+    // calibration's.
+    //
+    // The rotation belongs to the *parent* of the segment it fixes. A bone's own rotation moves
+    // its children, not itself — forward kinematics adds `world[parent] * offset[bone]` — so
+    // aligning the segment `parent -> bone` means turning the parent. Built the other way round,
+    // one rotation per bone from that bone's own segment, every level of the chain gets its
+    // neighbour's correction: measured, that made the fingertips better and the knuckles worse.
+    // A palm has five children and no direction of its own, so several aligned children are
+    // averaged.
+    std::vector<Mat3> rest_align(static_cast<size_t>(target_count), kIdentity);
+    int rest_aligned = 0;
+    if (align_hands) {
+        const auto direction = [](const std::array<double, 3>& to, const std::array<double, 3>& from) {
+            std::array<double, 3> out{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+            const double length = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+            if (length < 1e-9) return std::array<double, 3>{0.0, -1.0, 0.0};
+            return std::array<double, 3>{out[0] / length, out[1] / length, out[2] / length};
+        };
+        for (int bone = 0; bone < target_count; ++bone) {
+            std::array<std::array<double, 3>, kMostChildren> mine{};
+            std::array<std::array<double, 3>, kMostChildren> theirs{};
+            int counted = 0;
+            // The segment is the one between a bone and its child, so both of its endpoints
+            // have to be mapped: a partial finger chain maps its bones onto phalanges it does
+            // not sit next to on the source, and the source segment to compare against is the
+            // one between the two joints those bones stand for.
+            const int source_here = source_of_target[static_cast<size_t>(bone)];
+            if (source_here < 0) continue;
+            for (const int child : rig.children[static_cast<size_t>(bone)]) {
+                if (!aligned_bone[static_cast<size_t>(child)]) continue;
+                const int source = source_of_target[static_cast<size_t>(child)];
+                if (source < 0 || source == source_here) continue;
+                if (counted == kMostChildren) break;
+                mine[static_cast<size_t>(counted)] =
+                    direction(rest[static_cast<size_t>(child)], rest[static_cast<size_t>(bone)]);
+                theirs[static_cast<size_t>(counted)] =
+                    direction(source_rest[static_cast<size_t>(source)],
+                              source_rest[static_cast<size_t>(source_here)]);
+                ++counted;
+            }
+            if (counted == 0) continue;
+            if (counted == 1) {
+                mixamo::align(mine[0], theirs[0], rest_align[static_cast<size_t>(bone)].data());
+            } else {
+                // Five fingers fan out of a palm, so a palm has no direction of its own and
+                // averaging the fan throws the angle away. Two of its children give a full
+                // frame: the pair furthest apart conditions it best.
+                int first = 0;
+                int second = 1;
+                double widest = -1.0;
+                for (int a = 0; a < counted; ++a)
+                    for (int b = a + 1; b < counted; ++b) {
+                        const double spread = length_of_cross(mine[static_cast<size_t>(a)],
+                                                             mine[static_cast<size_t>(b)]);
+                        if (spread > widest) {
+                            widest = spread;
+                            first = a;
+                            second = b;
+                        }
+                    }
+                Mat3 from{};
+                Mat3 onto{};
+                if (frame(mine[static_cast<size_t>(first)], mine[static_cast<size_t>(second)], from) &&
+                    frame(theirs[static_cast<size_t>(first)], theirs[static_cast<size_t>(second)],
+                          onto)) {
+                    rest_align[static_cast<size_t>(bone)] = multiply(onto, transpose(from));
+                }
+                else
+                    mixamo::align(mine[static_cast<size_t>(first)],
+                                  theirs[static_cast<size_t>(first)],
+                                  rest_align[static_cast<size_t>(bone)].data());
+            }
+            ++rest_aligned;
+            if (debug_offsets)
+                std::printf("debug: rest-aligned %s over %d child(ren)\n",
+                            rig.bones[static_cast<size_t>(bone)].name.c_str(), counted);
+        }
+    }
+    if (align_hands)
+        std::printf("retarget hands: %d bones rest-aligned to the source\n", rest_aligned);
+
     std::vector<Mat3> source_world(static_cast<size_t>(source_count), kIdentity);
     std::vector<std::array<double, 3>> root_path(static_cast<size_t>(take.frames));
     std::vector<int> value_at(static_cast<size_t>(source_count), -1);
@@ -1006,9 +1133,11 @@ int main(int argc, char** argv) {
                     target_world[static_cast<size_t>(bone)] =
                         multiply(moved, rest_world[static_cast<size_t>(bone)]);
                 } else {
-                    // The delta the source bone carries, applied to the target's rest frame.
+                    // The delta the source bone carries, applied to the target's rest frame —
+                    // through the rest alignment when `--align-hands` asked for it.
                     target_world[static_cast<size_t>(bone)] =
-                        multiply(source_world[static_cast<size_t>(source)],
+                        multiply(multiply(source_world[static_cast<size_t>(source)],
+                                          rest_align[static_cast<size_t>(bone)]),
                                  rest_world[static_cast<size_t>(bone)]);
                 }
             } else if (entry.parent < 0) {
