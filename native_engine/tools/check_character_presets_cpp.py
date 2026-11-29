@@ -287,6 +287,19 @@ def main() -> int:
                   f"take turns stale ({survived}/{told}) -> "
                   f"{'OK' if survived and told else 'FAIL'}")
 
+            # Re-saving the same character keeps its map, so that is allowed; a bare file under
+            # the same id would replace a card that has one, which is refused rather than done.
+            status, again = call("POST", "/api/presets",
+                                 {"from_project": "demo", "from_character": character})
+            replaced_ok = status == 200
+            status, refused_replace = call("POST", "/api/presets",
+                                           {"source": str(source_fbx), "id": character})
+            kept = status == 409 and "map" in refused_replace.get("error", "").lower()
+            ok.append(replaced_ok and kept)
+            print(f"  re-saving a card keeps its map ({replaced_ok}), a bare file may not "
+                  f"replace one that has a map ({status}) -> "
+                  f"{'OK' if replaced_ok and kept else 'FAIL'}")
+
             # A card whose file has moved says so instead of failing at import time.
             card_path = room / "presets" / character / "card.json"
             saved = json.loads(card_path.read_text(encoding="utf-8"))

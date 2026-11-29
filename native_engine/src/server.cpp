@@ -5157,6 +5157,22 @@ Response route(const fs::path& root, const std::string& method,
                                           "this character did not record the file it came from; "
                                           "pass the source path");
                 const fs::path folder = presets / id;
+                // Re-saving the same character keeps its map, so a card carrying one may replace
+                // a card; a bare file replacing a card *with* a map would lose it, and that is
+                // refused rather than done silently.
+                if (!has_map) {
+                    bool stored = false;
+                    Value existing;
+                    if (project::read_json((folder / "card.json").generic_string(), stored,
+                                           existing, error) &&
+                        stored && existing.is_object()) {
+                        const Value* old_map = existing.find("map");
+                        if (old_map != nullptr && old_map->is_object())
+                            return error_response(409, "a card named " + id + " already exists "
+                                                       "with a slot map; saving it without one "
+                                                       "would lose that map");
+                    }
+                }
                 fs::create_directories(folder, code);
                 if (code) return error_response(500, "cannot create the presets folder");
                 std::string extension = fs::path(source).extension().generic_string();

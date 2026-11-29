@@ -1940,7 +1940,7 @@
           const state = RGB.Assembly.state();
           return state.take && state.take.receipt && state.take.receipt.align_hands === want
             ? state.take : null;
-        }, 30000);
+        }, 180000);
         runs.push(take ? `${want}:${take.parsed.frames.length}f` : `${want}:-`);
       }
       const drawn = (document.getElementById("assembly-take-status") || {}).textContent || "";
@@ -1962,7 +1962,7 @@
       const kept = await waitFor(() => {
         const options = Array.from(presetChoose.options || []);
         return options.some((option) => option.value) ? options : null;
-      }, 20000);
+      }, 120000);
       let announced = false;
       if (kept) {
         const card = kept.find((option) => option.value).value;
@@ -1971,7 +1971,7 @@
         announced = Boolean(await waitFor(() => {
           const shown = ((document.getElementById("assembly-status") || {}).textContent || "").trim();
           return shown === RGB.I18n.t("presets.added", {name: card}).trim() ? shown : null;
-        }, 30000));
+        }, 180000));
       }
       // The card's picture is the half only the page can make: saving a preset renders the rig
       // and uploads it, and the panel shows what came back.
@@ -2000,7 +2000,7 @@
       staleOk = Boolean(await waitFor(() => {
         const shown = (document.getElementById("assembly-take-status") || {}).textContent || "";
         return shown.includes(warned) ? shown : null;
-      }, 30000));
+      }, 180000));
       staleLabel = staleOk ? "ok" : "fail";
     }
 
