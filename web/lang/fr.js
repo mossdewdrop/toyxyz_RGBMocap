@@ -297,4 +297,8 @@ window.RGB.I18n.register("fr", {
   "assembly.alignHandsNote": "Tourner les directions de repos de la main et des doigts vers celles de la capture avant le transfert : les bouts de doigts tombent mieux, l'orientation de la paume change",
   "assembly.aligned": "aligné",
   "assembly.takeStale": "périmé : la table ou le mouvement a changé",
+  "assembly.remove": "Supprimer le personnage",
+  "assembly.removeConfirm": "Supprimer ce personnage ?",
+  "assembly.removeNote": "Le déplace vers characters/.trash",
+  "assembly.removed": "Personnage {name} retiré",
 });

@@ -3292,6 +3292,46 @@ Response route(const fs::path& root, const std::string& method,
     }
     // `DELETE /api/projects/<id>` retires a project; it is moved into `.trash`
     // rather than destroyed, and a running job blocks it.
+    // `DELETE /api/projects/<id>/characters/<name>` retires one character. It is matched before
+    // the project route below, which reads everything after `/api/projects/` as an id and would
+    // refuse any path with a separator in it.
+    if (method == "DELETE" && path.rfind("/api/projects/", 0) == 0) {
+        const std::string marker = "/characters/";
+        const size_t at = path.find(marker, 14);
+        if (at != std::string::npos) {
+            const std::string id = path.substr(14, at - 14);
+            const std::string name = path.substr(at + marker.size());
+            const auto one_component = [](const std::string& text) {
+                return !text.empty() && text != "." && text != ".." &&
+                       text.find('/') == std::string::npos &&
+                       text.find('\\') == std::string::npos;
+            };
+            if (!one_component(id) || !one_component(name))
+                return error_response(403, "forbidden path");
+            const fs::path folder = project_folder(root, id);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            std::error_code code;
+            const fs::path one = folder / "characters" / name;
+            if (!fs::is_regular_file(one / "rig.json", code))
+                return error_response(404, "no such character");
+            // Retired, not unlinked: the project route already does this, and a character holds
+            // somebody's slot map and a baked take.
+            const fs::path trash = folder / "characters" / ".trash";
+            fs::create_directories(trash, code);
+            const std::string stamp = std::to_string(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+            const fs::path moved = trash / (name + "-" + stamp);
+            fs::rename(one, moved, code);
+            if (code) return error_response(500, "cannot retire the character");
+            log_line("character retired: " + name);
+            Value body = Value::object();
+            body.set("removed", Value(name));
+            body.set("trash", Value(moved.generic_string()));
+            return json_response(std::move(body));
+        }
+    }
     if (method == "DELETE" && path.rfind("/api/projects/", 0) == 0) {
         const std::string id = path.substr(14);
         if (id.empty() || id.find("..") != std::string::npos || id.find('/') != std::string::npos ||

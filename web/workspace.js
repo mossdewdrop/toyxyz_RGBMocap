@@ -2016,8 +2016,21 @@
       staleLabel = staleOk ? "ok" : "fail";
     }
 
+    // And a character can be retired from the panel, in two clicks, leaving the select empty.
+    let retiredOk = false;
+    const removeCharacter = document.getElementById("assembly-remove");
+    const chooseAgain = document.getElementById("assembly-choose");
+    if (removeCharacter && chooseAgain && !removeCharacter.disabled) {
+      removeCharacter.click();
+      removeCharacter.click();
+      retiredOk = Boolean(await waitFor(() => {
+        const options = Array.from(chooseAgain.options || []);
+        return options.length === 1 && options[0].value === "" ? options : null;
+      }, 60000));
+    }
+
     const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk && presetOk &&
-      staleOk;
+      staleOk && retiredOk;
     const panel = RGB.Assembly.state();
     // What the panel itself saw: the id it asked for and what the server answered.
     // Shell state carries the id string itself.
@@ -2033,7 +2046,8 @@
     }
     const label = `assembly-selftest: ${ok ? "ok" : "fail"} slots=${filled}/22 ` +
                   `assigned=${assigned} dirty=${dirty} flip=${flipped} saved=${saved}` +
-                  ` take=${takeLabel} preset=${presetLabel} stale=${staleLabel}` +
+                  ` take=${takeLabel} preset=${presetLabel} stale=${staleLabel} ` +
+                  `retired=${retiredOk}` +
                   ` container=${Boolean(document.getElementById("assembly-slots"))}` +
                   ` skeleton=${Boolean(panel.skeleton)} map=${Boolean(panel.map)}` +
                   ` id=${panel.id || "-"} status=${panel.status || "-"}` +

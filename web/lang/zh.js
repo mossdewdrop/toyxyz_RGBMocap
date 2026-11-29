@@ -297,4 +297,8 @@ window.RGB.I18n.register("zh", {
   "assembly.alignHandsNote": "转移动前先把手和手指的静息方向转到捕获的方向：指尖更准，手掌朝向会变",
   "assembly.aligned": "已对齐",
   "assembly.takeStale": "已过期——映射或动作已改动",
+  "assembly.remove": "删除角色",
+  "assembly.removeConfirm": "确认删除这个角色？",
+  "assembly.removeNote": "移到 characters/.trash 以便恢复",
+  "assembly.removed": "已删除角色 {name}",
 });

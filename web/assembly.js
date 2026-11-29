@@ -83,6 +83,7 @@ RGB.Assembly = (function () {
       presetChoose: document.getElementById("assembly-preset"),
       presetAdd: document.getElementById("assembly-preset-add"),
       presetDelete: document.getElementById("assembly-preset-delete"),
+      removeCharacter: document.getElementById("assembly-remove"),
       presetSave: document.getElementById("assembly-preset-save"),
     };
   }
@@ -271,6 +272,7 @@ RGB.Assembly = (function () {
     if (live.presetAdd)
       live.presetAdd.disabled = !state.presets.some((card) => card.source_exists);
     if (live.presetDelete) live.presetDelete.disabled = !state.presets.length;
+    if (live.removeCharacter) live.removeCharacter.disabled = !state.id;
     if (live.matches) live.matches.replaceChildren();
     const needle = state.filter.trim().toLowerCase();
     if (needle && state.skeleton) {
@@ -465,6 +467,25 @@ RGB.Assembly = (function () {
     }
   }
 
+  async function removeCharacter() {
+    const project = currentProject();
+    if (!project || !state.id) return;
+    const id = state.id;
+    try {
+      await RGB.Api.del(`${base(project)}/${encodeURIComponent(id)}`);
+      state.id = null;
+      state.skeleton = null;
+      state.map = null;
+      state.take = null;
+      state.status = t("assembly.removed", {name: id});
+      await loadList();
+      if (state.id) await loadCharacter(state.id);
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    refresh();
+  }
+
   async function removePreset(id) {
     if (!id) return;
     try {
@@ -615,6 +636,32 @@ RGB.Assembly = (function () {
           state.id = choose.value;
           loadCharacter(state.id);
         });
+        // Two steps, like the card's: a character holds a slot map and a baked take, and the
+        // route retires it to `characters/.trash/` rather than unlinking it.
+        const removeButton = document.createElement("button");
+        removeButton.type = "button";
+        removeButton.className = "button";
+        removeButton.id = "assembly-remove";
+        removeButton.textContent = t("assembly.remove");
+        removeButton.title = t("assembly.removeNote");
+        let removeArmed = false;
+        const disarmRemove = () => {
+          removeArmed = false;
+          removeButton.classList.remove("armed");
+          removeButton.textContent = t("assembly.remove");
+        };
+        removeButton.addEventListener("click", () => {
+          if (!state.id) return;
+          if (!removeArmed) {
+            removeArmed = true;
+            removeButton.classList.add("armed");
+            removeButton.textContent = t("assembly.removeConfirm");
+            return;
+          }
+          disarmRemove();
+          removeCharacter();
+        });
+        choose.addEventListener("change", disarmRemove);
         const flipButton = document.createElement("button");
         flipButton.type = "button";
         flipButton.className = "button";
@@ -677,7 +724,7 @@ RGB.Assembly = (function () {
         const takeStatus = document.createElement("span");
         takeStatus.className = "assembly-take-status";
         takeStatus.id = "assembly-take-status";
-        top.append(choose, flipButton, reload, saveButton);
+        top.append(choose, flipButton, reload, saveButton, removeButton);
         takeRow.append(takeButton, alignLabel, frame, takeStatus);
 
         const middle = document.createElement("div");
@@ -796,7 +843,7 @@ RGB.Assembly = (function () {
         Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
                              source, align: alignBox, take: takeButton, frame,
                              takeStatus, presets: presetChoose, presetAdd, presetSave,
-                             presetImage, presetDelete,
+                             presetImage, presetDelete, removeButton,
                              hover: -1, screen: null});
 
         // Drag turns the rig; a click without movement picks the bone under it.

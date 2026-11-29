@@ -297,4 +297,8 @@ window.RGB.I18n.register("ko", {
   "assembly.alignHandsNote": "전달 전에 손과 손가락의 초기 방향을 캡처 쪽으로 돌립니다. 손끝은 더 정확해지고 손바닥 방향은 달라집니다",
   "assembly.aligned": "정렬됨",
   "assembly.takeStale": "오래됨 — 매핑이나 모션이 바뀌었습니다",
+  "assembly.remove": "캐릭터 삭제",
+  "assembly.removeConfirm": "이 캐릭터를 삭제할까요?",
+  "assembly.removeNote": "characters/.trash로 옮깁니다",
+  "assembly.removed": "캐릭터 {name}을(를) 삭제했습니다",
 });

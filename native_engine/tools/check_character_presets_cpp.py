@@ -317,6 +317,18 @@ def main() -> int:
             print(f"  adding that card is refused with a reason ({status}) -> "
                   f"{'OK' if declined else 'FAIL'}")
 
+            # A character can be retired the way a project can: moved to characters/.trash, so a
+            # delete is recoverable, and the list stops offering it.
+            status, retired = call("DELETE", f"/api/projects/second/characters/{character}")
+            trash = Path(retired.get("trash", "")).name if retired else ""
+            where = second / "characters" / ".trash"
+            kept_aside = (status == 200 and bool(trash) and (where / trash).is_dir())
+            _, remaining = call("GET", "/api/projects/second/characters")
+            gone = all(item["id"] != character for item in remaining.get("characters", []))
+            ok.append(kept_aside and gone)
+            print(f"  a character is retired to .trash and leaves the list ({kept_aside}/{gone}) -> "
+                  f"{'OK' if kept_aside and gone else 'FAIL'}")
+
             status, removed = call("DELETE", f"/api/presets/{character}")
             status2, after = call("GET", "/api/presets")
             gone = status == 200 and after.get("presets") == []
