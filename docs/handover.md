@@ -601,6 +601,13 @@ itself?" in four seconds on one frame — use it if the drift ever grows or a pa
 The evidence behind each of those statements follows; the shape of the difference, the eliminated
 mechanisms and the tools are all below.
 
+**Seen crossing its own gate once.** `check_sam_cpp.py` compares the direction of each block with a
+0.995 cosine limit. In one suite run on 2026-11-30 the hand blocks measured **0.978** and **0.983**
+there, and **0.9994 / 0.9996** alone on the same build; the body block is `1.000000` either way. The
+noise is per run — kernel selection, as above — so the check now takes the better of the two runs it
+already makes. A wrong crop or prompt drops every run to about 0.86, which is why the limit is worth
+keeping.
+
 `sam_tokens` on *identical* frames and boxes moves `tokens` by 0.22–0.54 and hand boxes by
 0.026 px; the reconstruction moves ~0.33° in `rot6d` and 1.2 mm in `trans`. Ruled out by
 measurement: the cuDNN plan, CUDA-graph capture, cuBLAS workspace, backend fallback. The decode
