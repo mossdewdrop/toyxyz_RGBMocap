@@ -140,6 +140,8 @@ window.RGB.I18n.register("fr", {
   "sidebar.preparePreview": "Préparer l'aperçu",
   "sidebar.runFace": "Relancer le visage",
   "note.faceStage": "Relance l'étape visage sur la table de suivi ; le cache du mouvement reste intact",
+  "sidebar.runHands": "Relancer les mains",
+  "note.handsStage": "Relance l'affinage des doigts sur le cache du mouvement, puis re-livre le take",
   "sidebar.cancelJob": "Annuler la tâche",
 
   "footer.console": "Console",

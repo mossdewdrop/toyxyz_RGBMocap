@@ -360,6 +360,14 @@ button is clicked in a headless browser (`?selftest=face`) rather than only read
 the fixture there has no engine, so the selftest records the request the click makes — a renamed
 callback or a refusing `startJob` would fail it, where reading the file would not.
 
+"Re-run Hands" sits beside it for the same reason and with a difference worth knowing: the hand
+pass feeds placement, so `from: "hands"` carries correction and export with it, and what the action
+saves is the SAM pass a whole "Reconstruct 3D" would pay again. The reference keeps the hand pass as
+a result kind with a staleness check of its own (`handflow.result_is_current`) and no control for it
+either; the route existed here with no caller, which is the defect this tree's convention names, so
+it gets the button. Both buttons share one selftest (`stageButtonSelftest`), so neither can rot
+alone.
+
 ### The VMD row was talking to a project that does not exist
 
 `exportDialog()` closes over `state.project`, which is an object, and two lines handed it to

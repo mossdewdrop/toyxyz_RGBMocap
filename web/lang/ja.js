@@ -140,6 +140,8 @@ window.RGB.I18n.register("ja", {
   "sidebar.preparePreview": "プレビューを準備",
   "sidebar.runFace": "顔をもう一度",
   "note.faceStage": "トラッキング表に対して顔ステージだけを実行します。モーションのキャッシュはそのままです",
+  "sidebar.runHands": "手をもう一度",
+  "note.handsStage": "動作キャッシュに対して指の精緻化を実行し、テイクを再出力します",
   "sidebar.cancelJob": "ジョブを中止",
 
   "footer.console": "コンソール",

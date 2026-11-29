@@ -20,6 +20,10 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from check_workspace_cpp import browser, dump  # noqa: E402
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 PORT = 8871
 
@@ -110,6 +114,17 @@ def main() -> int:
         ok.append(status == 200 and "has_hands" in document)
         print(f"  project detail exposes has_hands: {document.get('has_hands')} -> "
               f"{'OK' if status == 200 and 'has_hands' in document else 'FAIL'}")
+
+        # The page's button, in a real browser: the pass cannot run without its model, so what
+        # the click posts is what gets asserted.
+        executable = browser()
+        if executable is None:
+            print("  no browser installed: the button was not clicked")
+        else:
+            page = dump(executable, f"http://127.0.0.1:{PORT}/?project=demo&selftest=hands")
+            clicked = "hands-selftest: ok" in page
+            ok.append(clicked)
+            print(f"  the sidebar button posts a hands job -> {'OK' if clicked else 'FAIL'}")
     finally:
         server.terminate()
         try:

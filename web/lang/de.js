@@ -140,6 +140,8 @@ window.RGB.I18n.register("de", {
   "sidebar.preparePreview": "Vorschau vorbereiten",
   "sidebar.runFace": "Gesicht erneut",
   "note.faceStage": "Führt die Gesichtsstufe über die Tracking-Tabelle aus; der Bewegungscache bleibt unberührt",
+  "sidebar.runHands": "Hände erneut",
+  "note.handsStage": "Führt die Finger-Verfeinerung über den Bewegungscache aus und liefert das Take neu aus",
   "sidebar.cancelJob": "Auftrag abbrechen",
 
   "footer.console": "Konsole",

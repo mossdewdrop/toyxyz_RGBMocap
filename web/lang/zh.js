@@ -140,6 +140,8 @@ window.RGB.I18n.register("zh", {
   "sidebar.preparePreview": "准备预览",
   "sidebar.runFace": "重跑人脸",
   "note.faceStage": "只针对跟踪表重跑人脸阶段，动作缓存不受影响",
+  "sidebar.runHands": "重跑手部",
+  "note.handsStage": "基于动作缓存重跑手指细化，然后重新交付 take",
   "sidebar.cancelJob": "取消任务",
 
   "footer.console": "控制台",

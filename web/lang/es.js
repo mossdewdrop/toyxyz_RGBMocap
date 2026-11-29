@@ -140,6 +140,8 @@ window.RGB.I18n.register("es", {
   "sidebar.preparePreview": "Preparar vista previa",
   "sidebar.runFace": "Repetir rostro",
   "note.faceStage": "Ejecuta la etapa facial sobre la tabla de seguimiento; la caché de movimiento no se toca",
+  "sidebar.runHands": "Repetir manos",
+  "note.handsStage": "Ejecuta el refinado de dedos sobre la caché de movimiento y vuelve a entregar el take",
   "sidebar.cancelJob": "Cancelar tarea",
 
   "footer.console": "Consola",

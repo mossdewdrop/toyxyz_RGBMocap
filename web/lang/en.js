@@ -140,6 +140,8 @@ window.RGB.I18n.register("en", {
   "sidebar.preparePreview": "Prepare Preview",
   "sidebar.runFace": "Re-run Face",
   "note.faceStage": "Runs the face stage over the tracking table; the motion cache is untouched",
+  "sidebar.runHands": "Re-run Hands",
+  "note.handsStage": "Runs the finger refinement over the motion cache, then re-delivers the take",
   "sidebar.cancelJob": "Cancel Job",
 
   "footer.console": "Console",

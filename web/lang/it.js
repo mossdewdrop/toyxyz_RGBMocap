@@ -140,6 +140,8 @@ window.RGB.I18n.register("it", {
   "sidebar.preparePreview": "Prepara anteprima",
   "sidebar.runFace": "Riesegui volto",
   "note.faceStage": "Esegue lo stadio volto sulla tabella di tracciamento; la cache del movimento resta intatta",
+  "sidebar.runHands": "Riesegui mani",
+  "note.handsStage": "Esegue il raffinamento delle dita sulla cache del movimento, poi riconsegna il take",
   "sidebar.cancelJob": "Annulla attività",
 
   "footer.console": "Console",

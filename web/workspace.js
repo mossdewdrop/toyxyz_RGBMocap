@@ -2506,11 +2506,11 @@
     });
   }
 
-  // Headless check: the sidebar button that asks for a face-only run. The stage needs
+  // Headless check: a sidebar button that asks for one stage on its own. The stages need
   // models this fixture does not carry, and nothing else proves the click reaches the route,
   // so the request it makes is what gets recorded.
-  async function faceSelftest() {
-    const button = document.getElementById("action-face");
+  async function stageButtonSelftest(buttonId, wanted) {
+    const button = document.getElementById(buttonId);
     const original = RGB.Api.post;
     let sent = null;
     RGB.Api.post = async (path, payload) => {
@@ -2529,10 +2529,18 @@
     const project = sent && sent.payload ? sent.payload.project : "none";
     const expected = state.project && state.project.id;
     const ok = Boolean(button) && Boolean(sent) && sent.path === "/api/jobs" &&
-               from === "face" && project === expected;
-    const label = `face-selftest: ${ok ? "ok" : "fail"} from=${from} project=${project}`;
+               from === wanted && project === expected;
+    const label = `${wanted}-selftest: ${ok ? "ok" : "fail"} from=${from} project=${project}`;
     document.getElementById("status").textContent = label;
     document.title = label;
+  }
+
+  async function faceSelftest() {
+    return stageButtonSelftest("action-face", "face");
+  }
+
+  async function handsSelftest() {
+    return stageButtonSelftest("action-hands", "hands");
   }
 
   async function boot() {
@@ -2566,6 +2574,9 @@
         // The face stage reads the tracking table and nothing else, so it can run on its own
         // without invalidating the motion cache.
         runFace: () => startJob("face"),
+        // The hand pass does feed placement and the delivery, so this one runs the rest of the
+        // chain — it is the SAM pass it saves, not the correction.
+        runHands: () => startJob("hands"),
         cancel: cancelJob,
         modelManager: modelManagerDialog,
       },
@@ -2653,6 +2664,7 @@
     else if (initial && selftest === "export") await exportSelftest();
     else if (initial && selftest === "assembly") await assemblySelftest();
     else if (initial && selftest === "face") await faceSelftest();
+    else if (initial && selftest === "hands") await handsSelftest();
     else if (initial && selftest === "vmd") await vmdSelftest();
     else if (initial && selftest === "timeline") await timelineSelftest();
     else if (initial && selftest === "upload") await uploadSelftest();

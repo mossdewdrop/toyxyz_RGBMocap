@@ -140,6 +140,8 @@ window.RGB.I18n.register("ko", {
   "sidebar.preparePreview": "미리보기 준비",
   "sidebar.runFace": "얼굴 다시 실행",
   "note.faceStage": "추적 표에 대해 얼굴 단계만 실행합니다. 모션 캐시는 그대로입니다",
+  "sidebar.runHands": "손 다시 실행",
+  "note.handsStage": "모션 캐시에 손가락 정밀화를 실행한 뒤 테이크를 다시 내보냅니다",
   "sidebar.cancelJob": "작업 취소",
 
   "footer.console": "콘솔",
