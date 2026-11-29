@@ -55,8 +55,10 @@ check.cmd check_fbx_cpp.py                   :: one check
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
 - The Round-2 port is complete: A1/A3/A4 (FlowHMR), B1–B5 (retarget), C1–C3 (face). A2 was
-  measured and closed as not transferable. "B5 complete" means the FBX half and the remembered
-  dialog — **VMD is not written**, which is open item 3 below.
+  measured and closed as not transferable. B5's FBX half, the remembered dialog, **VMD export**
+  (written, gated, and reachable from the export dialog) and **B6's cards** all landed on
+  2026-11-29; what is open is visual acceptance in MMD itself, and the built-in cards that need a
+  mesh this tree cannot ship — items 3 and 4 below.
 - The parity reference (`_legacy_python`) was re-synced to upstream `5a9726c` for every
   torch-free module the checks use; five modules stay as this tree's own torch-eviction fork
   because upstream's versions call `torch` (`flow_correction`, `flow_export`, `flow_placement`,
@@ -235,7 +237,7 @@ It was blocked on the float; with the float gone it measures. The metric is bone
 (lowest six bones at rest, i.e. ankles and toes), which is what makes it measurable
 without skinning the character — so it is a lower bound on sole penetration, not a mesh
 measurement. It fails if the feet never come back to the floor, so a floating take
-cannot pass it vacuously. Suite is **104 checks**.
+cannot pass it vacuously.
 
 ### The character take exists, and the hands are the user's choice
 
@@ -310,12 +312,14 @@ before:
 
 After the repair: 203/203 found by the detector and tracked, a blink closed on 15% of frames in
 runs of at most 6, jaw span 0.86, 100% of frames within 60 deg of frontal (yaw -12..7, pitch
--21..4, roll -8..2). Two things are deliberately left open and recorded instead of papered over:
-the detector's decode is still a cell off on this conversion (the anchor whose box explains the
-Haar face is 114-146 while the score's argmax picks 724), so the stage now offers the landmarker
-both the detector's crop and the reference's own body square and lets its presence logit choose;
-and squint is, from 478 landmarks, the same measurement as blink — it is defined as the narrowing
-that is *not* a blink, a convention rather than a trained distinction.
+-21..4, roll -8..2). Two things are deliberately left open and recorded instead of papered over.
+First, the detector's box disagrees with a Haar proxy by ~40 px, and a second measurement withdrew
+the "decode is a cell off" reading that the first one suggested: the disagreement is 42 px whatever
+the crop is, and a bias in the anchor decode would scale with the crop, so the proxy is the weaker
+witness — what the stage does instead is offer the landmarker both the detector's crop and the
+reference's own body square and let its presence logit choose. Second, squint is, from 478
+landmarks, the same measurement as blink: it is defined as the narrowing that is *not* a blink, a
+convention rather than a trained distinction.
 
 The old contract check had to be corrected with it: it asserted "the landmarker found the face"
 on a clip that holds none, and passed only because presence was misread. It now asserts the

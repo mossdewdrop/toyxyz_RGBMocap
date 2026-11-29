@@ -1688,6 +1688,11 @@ New:
 | `check_rig_infer_cpp.py` | ≥18/22 slots from geometry alone on Anna; stable across re-import. **Actually ran for the first time on 2026-11-29** — it had been skipping on every run because its own Blender search did not find the one `blender_path.locate()` does |
 | `check_retarget_generic_cpp.py` | **not written, and nothing is missing.** There is no second source path to compare: the source is always the 52-joint take, and the target side is already arbitrary — `check_retarget_rig_cpp.py` retargets onto a 149-bone character |
 | `check_retarget_soles_cpp.py` | **written 2026-11-29.** The lowest six bones at rest (ankles and toes) never sink more than 2 mm below their bind, *and* some frame puts a foot back on the floor so a floating take cannot pass vacuously. It found the float rather than a threshold — see the note under this table |
+| `check_character_take_cpp.py` | **written 2026-11-29.** The character take route: 404 before a take, a receipt naming the mode that wrote it, the hand option scoped to 28 of 149 bones — all inside the forearms — the option closing knuckle and fingertip by ratio, and a panel selftest that bakes a take, turns the box and adds a preset |
+| `check_character_presets_cpp.py` | **written 2026-11-29.** B6's cards: the file, the kind and the assembled map with `source_exists`; a card-added character retargets to the *same bytes* as one assembled by hand; a moved file is reported and refused; traversal is 403; a card's picture goes in and comes back byte for byte and a non-PNG is refused |
+| `check_face_c1c_cpp.py` | **written 2026-11-29**, red on its first run and green after five fixes in `face_track`: 203/203 found and tracked, a blink closed on 15% of frames in runs of at most 6 that follows an independent eye detector (0.91 against 0.55), 100% of frames within 60 deg of frontal, jaw span 0.86 |
+| `check_vmd_export_cpp.py` | **written 2026-11-29.** The VMD against the supplied PMX: CP932 names the model has, 30 Hz, unit quaternions, every mapped bone moving, granted/root/IK bones absent, four refusals, FK replay to 1.6e-07, and the expression track's names, weights and clamping |
+| `check_vmd_route_cpp.py` | **written 2026-11-29.** The deliverable through the application: 404 before an export, 400 for a missing PMX, the receipt, the served file parsing as 51 bones, the expression track appearing only with parameters, and `face_track` over the close-up exported as 1827 keys whose blink weights follow the channel |
 | `check_vmd_export_cpp.py` | **written 2026-11-29.** Re-reads the VMD: signature, CP932 bone names that all exist in the PMX, 30 Hz frames matching the take, unit quaternions, motion, no granted/root-cancel/IK bone keyed, IK disabled, FK over the file reproducing the take, and each documented refusal. MMD itself was not run — see the B5 note |
 | `check_retarget_rig_cpp.py` | source take → character BVH: hierarchy, rigid offsets, root scaling, motion |
 | `check_retarget_fbx_import.py` | the written take re-imported by **Blender**: 149 bones matching the descriptor with the importer's `<bone>_end` markers accounted for, names and hierarchy equal, one action over the take's frames, and the root carrying the travel — added 2026-11-29, B5's stated acceptance had no gate |
@@ -1800,7 +1805,7 @@ For a successor starting cold, [handover.md](handover.md) carries the same state
 you need on day one: paths, build/verify commands, the open items with their evidence, and the
 environment facts that cost time to learn.
 
-`check.cmd`: **107 checks, all passing**, on the source in this commit; `dist/` is installed
+`check.cmd`: **108 checks, all passing**, on the source in this commit; `dist/` is installed
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
 the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
 existed and was documented but had never been executed by anything until it was wired in on
