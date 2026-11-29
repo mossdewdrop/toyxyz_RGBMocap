@@ -1039,7 +1039,7 @@
           }
           vmdStatus.textContent = t("dialog.export.vmdRunning");
           try {
-            const answer = await RGB.Api.post(`${RGB.Api.projectPath(project)}/vmd`,
+            const answer = await RGB.Api.post(`${RGB.Api.projectPath(project.id)}/vmd`,
                                               {pmx: path});
             vmdStatus.textContent = t("dialog.export.vmdDone",
                                       {bytes: (answer.vmd_stat || [0])[0]});
@@ -1051,7 +1051,7 @@
         body.appendChild(vmdRow);
         // The project remembers the PMX it last exported to, the way it remembers every other
         // export choice; the route hands it back in the last receipt.
-        RGB.Api.get(`${RGB.Api.projectPath(project)}/vmd`).then((receipt) => {
+        RGB.Api.get(`${RGB.Api.projectPath(project.id)}/vmd`).then((receipt) => {
           if (receipt && receipt.pmx && !pmx.value) pmx.value = receipt.pmx;
           // A file built from inputs that have since changed still loads in MMD and still
           // animates something else, so the status line says so before it is opened.
@@ -2130,6 +2130,29 @@
     document.title = label;
   }
 
+  // Headless check: the VMD row says the file is out of date when the receipt does. The
+  // route answers `stale`; a row that never renders it is a feature nobody sees.
+  async function vmdSelftest() {
+    exportDialog();
+    const expected = RGB.I18n.t("dialog.export.vmdStale");
+    let status = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      status = document.getElementById("export-vmd-status");
+      if (status && status.textContent.trim()) break;
+    }
+    const said = status ? status.textContent.trim() : "";
+    // The row fills its PMX field from the same receipt: that path remembered the choice and
+    // was dead for the same reason, so it is asserted here too.
+    const field = document.getElementById("export-pmx");
+    const remembered = Boolean(field && field.value.trim());
+    const ok = Boolean(expected) && said === expected && remembered;
+    const label = `vmd-selftest: ${ok ? "ok" : "fail"} remembered=${remembered} ` +
+                  `status=${JSON.stringify(said)}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
   // Headless check: switching the language re-renders the chrome, the sidebar,
   // the People strip, the timeline and the status line.
   async function languageSelftest(query) {
@@ -2591,6 +2614,7 @@
     else if (initial && selftest === "export") await exportSelftest();
     else if (initial && selftest === "assembly") await assemblySelftest();
     else if (initial && selftest === "face") await faceSelftest();
+    else if (initial && selftest === "vmd") await vmdSelftest();
     else if (initial && selftest === "timeline") await timelineSelftest();
     else if (initial && selftest === "upload") await uploadSelftest();
     else if (initial && selftest === "render") await renderSelftest();

@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_workspace_cpp import SERVER, fixture  # noqa: E402
+from check_workspace_cpp import SERVER, browser, dump, fixture  # noqa: E402
 
 PMX = Path(r"U:\toyxyz_RGBMocap\example_data\mmd\杏山カズサ.pmx")
 CLOSE_UP = Path(r"U:\toyxyz_RGBMocap\example_data\halfbody\video.mp4")
@@ -279,6 +279,20 @@ def main() -> int:
             print(f"  a changed motion makes it stale "
                   f"({moved.get('stale_inputs')}) -> {'OK' if caught else 'FAIL'}")
             (project / "motion.bvh").write_bytes(kept_motion)
+
+            # The row a user reads, not just the JSON: the project's receipt is stale by
+            # construction here (the motion was just rewritten and put back), so the dialog
+            # has to say so.
+            panel = browser()
+            if panel is None:
+                print("  no browser installed: the VMD row was not driven")
+            else:
+                dom = dump(panel, f"http://127.0.0.1:{PORT}/?project=demo&selftest=vmd",
+                           budget=60000)
+                said = "vmd-selftest: ok" in dom
+                ok.append(said)
+                print(f"  the dialog says the file is out of date -> "
+                      f"{'OK' if said else 'FAIL'}")
 
             # The dialog shows the answer it was given, in every locale the page ships.
             dialog = (ROOT / "web" / "workspace.js").read_text(encoding="utf-8")

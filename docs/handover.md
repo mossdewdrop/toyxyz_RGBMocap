@@ -360,6 +360,21 @@ button is clicked in a headless browser (`?selftest=face`) rather than only read
 the fixture there has no engine, so the selftest records the request the click makes — a renamed
 callback or a refusing `startJob` would fail it, where reading the file would not.
 
+### The VMD row was talking to a project that does not exist
+
+`exportDialog()` closes over `state.project`, which is an object, and two lines handed it to
+`RGB.Api.projectPath` — that is `encodeURIComponent`, so both requests went to
+`/api/projects/%5Bobject%20Object%5D/vmd` and the `catch` swallowed the 404. The dialog never
+filled the PMX path it had remembered (the server had it all along, and the route's own check
+proved the server side), and the VMD row's "out of date" note could never appear. The button's
+`POST` had the same defect: clicking "Export VMD" in the dialog could only ever show an error —
+nothing had ever clicked it with a path in the field, because the field was always empty.
+
+It came out of giving the note a browser assertion, which is the point of that exercise: the
+source said `receipt.stale`, the receipt said `stale: true`, and the status line stayed empty. All
+three lines take `project.id` now; `?selftest=vmd` asserts the remembered path *and* the note, and
+`check_vmd_route_cpp.py` drives it on a project whose receipt is stale by construction.
+
 ### The page's BVH reader is gated against the reference parser
 
 `web/bvh.js` turns the delivered take into the motion the viewport draws, and nothing in the suite
@@ -721,7 +736,9 @@ take has had since it was written: `inputs` records the motion, the PMX and the 
 when a track was written, and GET compares them into `stale` (with `stale_inputs` naming what
 moved). Without it a re-run face stage or a re-exported take left `motion.vmd` loading in MMD and
 animating the take it no longer was, silently. The export dialog's VMD status line reads that
-answer, and the check drives fresh → face re-run → re-export → motion changed.
+answer, and the check drives fresh → face re-run → re-export → motion changed. The row itself
+is driven in a headless browser (`?selftest=vmd`) on that stale project, because "the dialog
+mentions `stale`" in the source is not the same claim as the dialog showing it.
 
 Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction,
 ±Z handedness and whether the expressions read as intended are unverified; the PMX's grants are
