@@ -149,6 +149,28 @@ def main() -> int:
             print(f"  exporting writes motion.vmd ({receipt.get('vmd_stat')}) -> "
                   f"{'OK' if written and plain else 'FAIL'}")
 
+            # The model-name field is the PMX's own unless a name is given; MMD shows it, and a
+            # project id there is not what a user expects.
+            model = vmd.read_pmx(PMX)
+            official = parsed_model_name = None
+            if written:
+                parsed_model_name = vmd.read_vmd(project / "motion.vmd")["model"]
+            named = (receipt.get("name") == "" and parsed_model_name is not None
+                     and parsed_model_name.split(b"\0")[0].decode("cp932")
+                     == model["name"])
+            ok.append(named)
+            print(f"  the model name is the PMX's own ({model['name']}) -> "
+                  f"{'OK' if named else 'FAIL'}")
+
+            status, renamed = call("POST", "/api/projects/demo/vmd",
+                                   {"pmx": str(PMX), "name": "Take 1"})
+            given = (status == 200 and renamed.get("name") == "Take 1"
+                     and vmd.read_vmd(project / "motion.vmd")["model"].split(b"\0")[0]
+                     .decode("cp932") == "Take 1")
+            ok.append(given)
+            print(f"  and an explicit name is used ({renamed.get('name')!r}) -> "
+                  f"{'OK' if given else 'FAIL'}")
+
             status, again = call("GET", "/api/projects/demo/vmd")
             kept = status == 200 and again.get("exists") is True
             ok.append(kept)
@@ -221,7 +243,7 @@ def main() -> int:
                           and all(abs(seen[frame] - blink[frame]) < 1e-5
                                   for frame in range(len(blink))))
                 real = (with_face.get("face") is True and parsed["morphs"] == expected
-                        and tracks)
+                        and tracks and bool(with_face.get("face_stat")))
                 ok.append(real)
                 print(f"  face_track -> VMD on the close-up: {parsed['morphs']} keys for "
                       f"{close_up['frames']} frames, blink weights follow the channel -> "

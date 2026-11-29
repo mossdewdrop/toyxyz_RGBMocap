@@ -186,6 +186,7 @@ Matches `blend_export_scene.py` so both implementations open the same file:
 | Camera movement scale | `translation_scale` | 3, 4 |
 | Include the skinned mesh | `mesh` (`include_mesh` in the reference UI) | 5 |
 | All people in one project | `scene` | 5 |
+| MMD model (PMX path) + **Export VMD** | — the reference wrote the VMD from Blender | 6 |
 The reference ties "whole scene" to its MAMMA model, where every actor comes from a
 separate clip and the scene carries one camera per view. This port has no MAMMA, so
 the scene is built from the checked people of the *same* take: one shared camera, one
@@ -209,7 +210,12 @@ with a single person the option yields the ordinary single-take project.
   body is from the exact surface (≈ 1 mm mean, 26 mm worst).
 * **3** — still missing, and nothing depends on it: the bundle's camera lives in
   the `.blend` itself.
-* **6** — deferred.
+* **6** — the VMD is not a format in the list but a button of its own, because it needs a
+  PMX the user picks and it does not go through the export job:
+  `check_vmd_route_cpp.py` drives the route, `check_vmd_export_cpp.py` re-reads the file, and the
+  dialog's own selftest (`check_workspace_cpp.py`, `?selftest=export`) asserts the row exists and
+  that an empty PMX path is reported without asking the server. MMD itself is not available here,
+  so facing, the ±Z handedness and how the expressions look stay unverified.
 
 ## Effort
 

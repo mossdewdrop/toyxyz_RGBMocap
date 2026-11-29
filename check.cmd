@@ -62,6 +62,11 @@ if not "%~1"=="" (
     exit /b !errorlevel!
 )
 
+rem Anything edited or rebuilt while this runs makes the run uninterpretable: a failure could be
+rem the edit and a pass could be of code that is no longer there. The stamps are every file the
+rem checks read, taken before and after.
+set "STAMP=%TEMP%\check-stamp"
+call :stamp before
 set "FAILED="
 set "RAN=0"
 rem The C++ port's own checks.
@@ -80,10 +85,28 @@ for %%F in ("%HERE%\native_engine\tools\check_*_import.py") do (
     "%PYTHON%" "%%F"
     if errorlevel 1 set "FAILED=!FAILED! %%~nxF"
 )
+call :stamp after
+set "MOVED="
+fc /b "%STAMP%.before" "%STAMP%.after" >nul 2>&1 || set "MOVED=1"
+del "%STAMP%.before" "%STAMP%.after" >nul 2>&1
 echo.
+if defined MOVED (
+    echo CHANGED: the tree was edited or rebuilt while this ran, so this run proves nothing.
+    echo CHANGED: re-run it against a still tree.
+)
 if defined FAILED (
     echo FAILED:!FAILED!
     exit /b 1
 )
+if defined MOVED exit /b 1
 echo ALL !RAN! CHECKS OK
 exit /b 0
+
+rem Files only: a directory listing carries totals and generated folders, and both move without
+rem anything under test having changed.
+:stamp
+(for /r "%HERE%\native_engine\tools" %%F in (*.py) do @echo %%~tF %%~zF %%~pF) > "%STAMP%.%~1"
+(for /r "%HERE%\native_engine\src" %%F in (*.cpp *.h) do @echo %%~tF %%~zF %%~pF) >> "%STAMP%.%~1"
+(for /r "%HERE%\web" %%F in (*.js *.css *.html) do @echo %%~tF %%~zF %%~pF) >> "%STAMP%.%~1"
+(for /r "%HERE%\native_engine\build_gpu\Release" %%F in (*.exe) do @echo %%~tF %%~zF %%~pF) >> "%STAMP%.%~1"
+exit /b

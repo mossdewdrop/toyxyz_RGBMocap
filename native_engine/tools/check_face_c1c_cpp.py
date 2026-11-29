@@ -18,6 +18,9 @@ The value gates are the ones C1c asked for:
   * a frontal talking head never reads as turned or flopped away from the camera
     (|yaw|, |pitch|, |roll| bounded), which is the "consistent with the frames" gate;
   * the jaw channel spans a range (the clip is the subject talking);
+  * the gaze channels stay near the eye's centre (the subject looks at the lens), which is the
+    weakest thing that can be said about gaze without ground truth, and still catches a stage
+    that invents one;
   * the same clip gives the same bytes.
 
 **Measured 2026-11-29, and it turns green once the stage is repaired.** The first run of
@@ -81,6 +84,10 @@ BLINK_HIGH = 0.70          # measured max(blinkL, blinkR) > 0.7 on 85% of frames
 BLINK_FRACTION = 0.25      # a blink is a minority of frames; measured 0.85
 BLINK_RUN = 20             # the clip's own closure is ~13 frames; measured 65
 JAW_SPAN_MIN = 0.15        # the subject talks; measured jaw_open span 1.06
+# Gaze, as a ratio of the eye's half-width: +/-1 is the corner, and a subject looking at the lens
+# sits near 0. Measured on this clip: median 0.09, every tracked frame inside 0.4.
+GAZE_LIMIT = 0.40
+GAZE_FRACTION = 0.90
 
 GATED = {  # column indices in face::names()
     "jaw_open": 0, "blink_left": 3, "blink_right": 4, "squint_left": 5,
@@ -285,6 +292,21 @@ def main() -> int:
         ok &= jaw_ok
         print(f"  jaw responds: span {jaw_span:.2f} (>= {JAW_SPAN_MIN:g}) -> "
               f"{'OK' if jaw_ok else 'FAIL'}")
+
+        # Gaze is the one pair of channels nothing else touched. On a close-up the subject looks
+        # at the lens, so the iris should sit near the eye's centre: the channel is a ratio of the
+        # eye's own half-width, +/-1 at the corners, so a face reading 0 there is one whose iris is
+        # where it should be. Weaker than knowing where they actually look — there is no ground
+        # truth for that here — but a stage that invents a large gaze on a frontal close-up is
+        # wrong, and this catches it.
+        tracked = valid == 1
+        gaze = np.hypot(values[:, GATED["gaze_x"]], values[:, GATED["gaze_y"]])
+        centred = float((gaze[tracked] <= GAZE_LIMIT).mean()) if tracked.any() else 0.0
+        gaze_ok = centred >= GAZE_FRACTION
+        ok &= gaze_ok
+        print(f"  gaze stays near the eye's centre: {centred * 100:.0f}% of tracked frames have "
+              f"|gaze| <= {GAZE_LIMIT:g}, median {float(np.median(gaze[tracked])):.2f} -> "
+              f"{'OK' if gaze_ok else 'FAIL'}")
 
         again = run(project, room / "again.npz", room)
         repeatable = all(np.array_equal(first[name], again[name])

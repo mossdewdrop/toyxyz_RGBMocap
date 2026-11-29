@@ -4826,14 +4826,22 @@ Response route(const fs::path& root, const std::string& method,
         if (!Value::parse(body, request, parse_error) || !request.is_object())
             return error_response(400, "invalid json");
         bool face = true;
-        bool label = true;
+        // The model-name field is left alone by default: `vmd_export` writes the PMX's own name,
+        // which is what MMD shows and what a user expects. A `name` overrides it.
+        std::string name;
         for (const auto& member : request.members()) {
-            if (member.first != "pmx" && member.first != "face" && member.first != "label")
-                return error_response(400, "unknown option " + member.first);
             if (member.first == "pmx") continue;
+            if (member.first == "name") {
+                if (!member.second.is_string())
+                    return error_response(400, "name must be text");
+                name = member.second.text();
+                continue;
+            }
+            if (member.first != "face")
+                return error_response(400, "unknown option " + member.first);
             if (!member.second.is_bool())
-                return error_response(400, member.first + " must be true or false");
-            (member.first == "face" ? face : label) = member.second.boolean();
+                return error_response(400, "face must be true or false");
+            face = member.second.boolean();
         }
         const Value* pmx_value = request.find("pmx");
         if (pmx_value == nullptr || !pmx_value->is_string())
@@ -4847,7 +4855,7 @@ Response route(const fs::path& root, const std::string& method,
         std::vector<std::string> arguments{"--pmx", pmx.generic_string(),
                                            "--take", take.generic_string(),
                                            "--out", out.generic_string(), "--quiet"};
-        if (label) arguments.insert(arguments.end(), {"--label", id});
+        if (!name.empty()) arguments.insert(arguments.end(), {"--label", name});
         if (have_face) arguments.insert(arguments.end(), {"--face", face_path.generic_string()});
         const fs::path log = folder / "log" / "vmd_export.log";
         fs::create_directories(log.parent_path(), code);
@@ -4863,7 +4871,18 @@ Response route(const fs::path& root, const std::string& method,
         Value receipt = Value::object();
         receipt.set("pmx", Value(pmx.generic_string()));
         receipt.set("face", Value(have_face));
-        receipt.set("label", Value(label ? id : std::string{}));
+        receipt.set("name", Value(name));
+        // Which parameters were read, so a stale face track is visible from the receipt rather
+        // than from the file it silently shaped.
+        if (have_face) {
+            project::Stat face_stat;
+            Value read = Value::array();
+            if (project::file_stat(face_path.generic_string(), face_stat)) {
+                read.push(Value(face_stat.size));
+                read.push(Value(face_stat.modified));
+            }
+            receipt.set("face_stat", std::move(read));
+        }
         Value written = Value::array();
         project::Stat stat;
         if (project::file_stat(out.generic_string(), stat)) {
