@@ -244,6 +244,23 @@ def main() -> int:
             record.read_text(encoding="utf-8")).get("manual") is True
         ok.append(saved)
         print(f"  contact record written: {saved} -> {'OK' if saved else 'FAIL'}")
+
+        # Every page this check drove, together: the fixture has no camera, no surface and no VMD
+        # receipt, and the upload selftest makes a project that has neither tracking nor motion
+        # yet. Those are the fixture; a fifth kind of refusal is a request the page cannot survive,
+        # and the page will not say so itself.
+        expected = ("cameras.json", "motion_mesh.json", "/vmd",
+                    "selftest-upload/tracking.json", "selftest-upload/motion.bvh")
+        logged = sorted((root / "log").glob("mocap-*.log"))
+        written = logged[-1].read_text(encoding="utf-8", errors="replace") if logged else ""
+        refused = [line.split("] ", 1)[-1] for line in written.splitlines() if "-> 4" in line]
+        unknown = [line for line in refused if not any(mark in line for mark in expected)]
+        quiet = not unknown
+        ok.append(quiet)
+        print(f"  every request every page made was answered ({len(refused)} are the fixture, "
+              f"{len(unknown)} unknown) -> {'OK' if quiet else 'FAIL'}")
+        for line in unknown[:5]:
+            print(f"    {line}")
     finally:
         server.terminate()
         server.wait(timeout=10)
