@@ -2005,13 +2005,24 @@
       // The card's picture is the half only the page can make: saving a preset renders the rig
       // and uploads it, and the panel shows what came back.
       // `src` is set by the page whatever the URL is, so "shown" has to mean the browser
-      // fetched it: a wrong route would otherwise look exactly like a right one.
-      const shown = Boolean(await waitFor(() => {
+      // fetched it: a wrong route would otherwise look exactly like a right one. The wait rides
+      // on the image's own load event — polling would spend the dump's virtual-time budget,
+      // which is what the first version of this did.
+      const shown = await new Promise((resolve) => {
         const picture = document.getElementById("assembly-preset-image");
-        return picture && !picture.hidden && picture.complete && picture.naturalWidth > 0
-          ? picture
-          : null;
-      }, 8000));
+        if (!picture || picture.hidden) return resolve(false);
+        if (picture.complete) return resolve(picture.naturalWidth > 0);
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        picture.addEventListener("load", () => finish(picture.naturalWidth > 0), {once: true});
+        picture.addEventListener("error", () => finish(false), {once: true});
+        setTimeout(() => finish(false), 3000);
+        return undefined;
+      });
       // The list has to be able to shrink as well as grow: the card made above is removed in
       // two clicks, and the select must fall back to its placeholder.
       const presetDelete = document.getElementById("assembly-preset-delete");
