@@ -806,6 +806,13 @@ the checks that promise them.
   packaging regression. It is not: the `log tail:` line under it names the holders (measured
   once: msedge 9.4 GiB, the chain's own `sam_service` 7.9 GiB, VS Code 4.2, Blender 2.8). Read
   that line before believing the artifact list, and re-run when the machine is quiet.
+- **One check sits on the card's edge by design.** `check_full_chain_cpp.py` measures its own
+  peaks (it prints them), and on a quiet 8 GiB card `flowhmr` reaches **7788 MiB of 8192**. With
+  about 2.1 GiB held by the desktop it fails instead, as `job: state=failed in 14s` with
+  `vram: flowhmr peak 7399 MiB of 8192 MiB (idle 2146 MiB)` and `error: flowhmr stage failed` in
+  the log — which reads exactly like a stage regression. Seen once, on 2026-11-30, in an otherwise
+  green suite; green when re-run alone. Read the `idle` figure before believing it.
+
 - **The desktop shares the card, and one check notices.** `check_camera_policy_cpp.py`'s
   tight-budget case runs the stage against a simulated 6 GiB of VRAM, so on an 8 GiB card it needs
   about that much *actually free*. Measured 2026-11-29: it failed inside a suite run with 2065 MiB
