@@ -2617,8 +2617,12 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             }
             // A face-only job is this stage and nothing else: it reads the tracking table
             // and writes `face_params.npz`, which no later stage consumes until an export
-            // asks for it, so the motion chain must not be re-entered.
-            if (start == "face") continue;
+            // asks for it, so the motion chain must not be re-entered. A failure ends the run
+            // the way it does everywhere else in this loop.
+            if (start == "face") {
+                if (!ok) break;
+                continue;
+            }
             // The optional finger pass runs on the prediction the SAM hand boxes
             // belong to, so it follows the motion stage and precedes correction.
             if (ok && (start == "people" || start == "flowhmr" || start == "hands")) {
