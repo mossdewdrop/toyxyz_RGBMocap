@@ -503,5 +503,7 @@ body.viewer #stage:active { cursor: grabbing; }
 .assembly-align { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .assembly-frame { flex: 1 1 auto; min-width: 80px; }
 .assembly-take-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.assembly-presets { display: flex; gap: 8px; align-items: center; }
+.assembly-preset { flex: 1 1 auto; min-width: 0; }
 .assembly-import { display: flex; gap: 8px; align-items: center; }
 .assembly-source { flex: 1 1 auto; min-width: 0; }

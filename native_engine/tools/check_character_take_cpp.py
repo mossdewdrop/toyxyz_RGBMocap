@@ -269,7 +269,10 @@ def main() -> int:
             if page is None:
                 print("  no browser installed: the panel was not driven")
             else:
-                dom = dump(page, f"http://127.0.0.1:{PORT}/?project=demo&selftest=assembly", 300)
+                # The panel bakes two takes and adds a character: its polling needs more
+                # virtual time than a page that draws once (the budget is spent 150 ms per poll).
+                dom = dump(page, f"http://127.0.0.1:{PORT}/?project=demo&selftest=assembly", 420,
+                           budget=120000)
                 report = re.search(r"assembly-selftest: (ok|fail)([^<\"]*)", dom)
                 if report is None:
                     print("  the panel selftest reported nothing -> FAIL")

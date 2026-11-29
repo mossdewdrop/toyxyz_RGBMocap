@@ -36,6 +36,7 @@ RGB.Assembly = (function () {
     // first turned onto the source's. Both are kept, because the second straightens the
     // fingers but turns the palm.
     alignHands: false,
+    presets: [],
     armed: GUIDE[0],
     yaw: -0.35,
     zoom: 1,
@@ -78,6 +79,9 @@ RGB.Assembly = (function () {
       take: document.getElementById("assembly-take"),
       frame: document.getElementById("assembly-frame"),
       takeStatus: document.getElementById("assembly-take-status"),
+      presetChoose: document.getElementById("assembly-preset"),
+      presetAdd: document.getElementById("assembly-preset-add"),
+      presetSave: document.getElementById("assembly-preset-save"),
     };
   }
 
@@ -258,6 +262,9 @@ RGB.Assembly = (function () {
         : t("assembly.takeMissing");
     if (live.arm) live.arm.textContent = t("assembly.armed", {slot: state.armed});
     if (live.save) live.save.disabled = !state.dirty;
+    if (live.presetSave) live.presetSave.disabled = !state.id || !state.map;
+    if (live.presetAdd)
+      live.presetAdd.disabled = !state.presets.some((card) => card.source_exists);
     if (live.matches) live.matches.replaceChildren();
     const needle = state.filter.trim().toLowerCase();
     if (needle && state.skeleton) {
@@ -339,6 +346,75 @@ RGB.Assembly = (function () {
         ? t("assembly.takeReady", {frames: state.take.parsed.frames.length,
                                    bones: state.take.parsed.joints.length})
         : t("assembly.takeMissing");
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    refresh();
+  }
+
+  // -- presets ---------------------------------------------------------------
+  // A card is a character somebody already assembled: the file it came from and the slot map
+  // that was built for it. They live beside the installation rather than in a project, because
+  // they are a property of the rig.
+  async function loadPresets() {
+    if (!view || !view.presets) return;
+    let cards = [];
+    try {
+      const answer = await RGB.Api.get("/api/presets");
+      cards = answer.presets || [];
+    } catch (problem) {
+      cards = [];
+    }
+    state.presets = cards;
+    const choose = view.presets;
+    choose.replaceChildren();
+    for (const card of cards) {
+      const option = document.createElement("option");
+      option.value = card.id;
+      option.textContent = `${card.name || card.id} · ${t("presets.kind." + card.kind) || card.kind}` +
+        (card.source_exists ? "" : " · " + t("presets.missingSource")) +
+        (card.map ? "" : " · " + t("presets.noMap"));
+      option.disabled = !card.source_exists;
+      choose.appendChild(option);
+    }
+    if (!cards.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = t("presets.none");
+      choose.appendChild(option);
+    }
+    if (view.presetAdd) view.presetAdd.disabled = !cards.some((card) => card.source_exists);
+    if (view.presetSave) view.presetSave.disabled = !state.id || !state.map;
+  }
+
+  async function addFromPreset(id) {
+    const project = currentProject();
+    if (!project || !id) return;
+    state.status = t("presets.adding");
+    refresh();
+    try {
+      const answer = await RGB.Api.post(base(project), {preset: id});
+      state.id = answer.id;
+      await loadList();
+      await loadCharacter(answer.id);
+      // Set last: loading a character clears the status, so a message written before it is
+      // gone by the time the operator looks — which is also how it reads in the page.
+      state.status = answer.mapped ? t("presets.added", {name: id})
+                                   : t("presets.addedUnmapped", {name: id});
+      refresh();
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+      refresh();
+    }
+  }
+
+  async function saveAsPreset() {
+    const project = currentProject();
+    if (!project || !state.id) return;
+    try {
+      await RGB.Api.post("/api/presets", {from_project: project, from_character: state.id});
+      state.status = t("presets.saved");
+      await loadPresets();
     } catch (problem) {
       state.status = RGB.Api.localize(problem);
     }
@@ -571,12 +647,37 @@ RGB.Assembly = (function () {
         importButton.addEventListener("click", importCharacter);
         bottom.append(source, importButton);
 
-        wrap.append(top, takeRow, middle, bottom);
+        // Presets: a character somebody already assembled, one request away. The card carries
+        // the file and the slot map, which is the whole point — the second character is the
+        // same walk of 22 slots otherwise.
+        const presetRow = document.createElement("div");
+        presetRow.className = "assembly-presets";
+        const presetChoose = document.createElement("select");
+        presetChoose.className = "assembly-preset";
+        presetChoose.id = "assembly-preset";
+        const presetAdd = document.createElement("button");
+        presetAdd.type = "button";
+        presetAdd.className = "button";
+        presetAdd.id = "assembly-preset-add";
+        presetAdd.textContent = t("presets.add");
+        presetAdd.title = t("presets.addNote");
+        presetAdd.addEventListener("click", () => addFromPreset(presetChoose.value));
+        const presetSave = document.createElement("button");
+        presetSave.type = "button";
+        presetSave.className = "button";
+        presetSave.id = "assembly-preset-save";
+        presetSave.textContent = t("presets.save");
+        presetSave.title = t("presets.saveNote");
+        presetSave.addEventListener("click", saveAsPreset);
+        presetRow.append(presetChoose, presetAdd, presetSave);
+
+        wrap.append(top, takeRow, middle, bottom, presetRow);
         body.appendChild(wrap);
 
         Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
                              source, align: alignBox, take: takeButton, frame,
-                             takeStatus, hover: -1, screen: null});
+                             takeStatus, presets: presetChoose, presetAdd, presetSave,
+                             hover: -1, screen: null});
 
         // Drag turns the rig; a click without movement picks the bone under it.
         let downAt = null;
@@ -626,6 +727,7 @@ RGB.Assembly = (function () {
           refresh();
           if (state.id) loadCharacter(state.id);
         });
+        loadPresets().then(refresh);
       },
       buttons: [{labelKey: "dialog.close"}],
     });

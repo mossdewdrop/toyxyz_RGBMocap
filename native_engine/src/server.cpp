@@ -3378,14 +3378,44 @@ Response route(const fs::path& root, const std::string& method,
                 std::string parse_error;
                 if (!Value::parse(body, request, parse_error) || !request.is_object())
                     return error_response(400, "invalid json");
-                const Value* source_value = request.find("source");
-                if (source_value == nullptr || !source_value->is_string())
-                    return error_response(400, "source must be the path of a character file");
-                const fs::path source(source_value->text());
+                // Two ways in: a file on this machine, or a preset card that carries the
+                // file and the map that was assembled for it.
+                const Value* preset_value = request.find("preset");
+                const std::string preset =
+                    preset_value != nullptr && preset_value->is_string() ? preset_value->text() : "";
+                std::string source_text;
+                Value preset_map;
+                bool has_preset_map = false;
+                if (!preset.empty()) {
+                    if (preset == "." || preset == ".." ||
+                        fs::path(preset).filename().generic_string() != preset)
+                        return error_response(403, "forbidden path");
+                    Value card;
+                    bool stored = false;
+                    const fs::path card_path = root / "presets" / preset / "card.json";
+                    if (!project::read_json(card_path.generic_string(), stored, card, error) ||
+                        !stored || !card.is_object())
+                        return error_response(404, "no preset named " + preset);
+                    const Value* from = card.find("source");
+                    if (from == nullptr || !from->is_string())
+                        return error_response(400, "the preset records no source file");
+                    source_text = from->text();
+                    if (const Value* map = card.find("map")) {
+                        if (!map->is_object()) return error_response(500, "the preset has no map");
+                        preset_map = *map;
+                        has_preset_map = true;
+                    }
+                } else {
+                    const Value* source_value = request.find("source");
+                    if (source_value == nullptr || !source_value->is_string())
+                        return error_response(400,
+                                              "source must be the path of a character file");
+                    source_text = source_value->text();
+                }
+                const fs::path source(source_text);
                 if (!fs::is_regular_file(source, code))
-                    return error_response(400, "no such file on the server: " +
-                                                   source_value->text());
-                std::string id = source.stem().generic_string();
+                    return error_response(400, "no such file on the server: " + source_text);
+                std::string id = preset.empty() ? source.stem().generic_string() : preset;
                 for (char& letter : id)
                     if (!std::isalnum(static_cast<unsigned char>(letter)) && letter != '-' &&
                         letter != '_')
@@ -3410,10 +3440,46 @@ Response route(const fs::path& root, const std::string& method,
                 rig_map::Rig imported;
                 if (!rig_map::load((characters / id).generic_string(), imported, error))
                     return error_response(500, error);
+                // Where this rig came from, so a card can be made from it later without
+                // asking the operator to find the file again.
+                {
+                    Value origin = Value::object();
+                    origin.set("source", Value(source.generic_string()));
+                    project::Stat stat;
+                    Value stat_value = Value::array();
+                    if (project::file_stat(source.generic_string(), stat)) {
+                        stat_value.push(Value(stat.size));
+                        stat_value.push(Value(stat.modified));
+                    }
+                    origin.set("source_stat", std::move(stat_value));
+                    if (!preset.empty()) origin.set("preset", Value(preset));
+                    if (!project::atomic_json(
+                            (characters / id / "import.json").generic_string(), origin, error))
+                        return error_response(500, error);
+                }
+                if (has_preset_map) {
+                    // The card's map is applied strictly: a card whose map names a bone this
+                    // rig does not have would otherwise assemble half a character silently.
+                    rig_map::Map map = rig_map::infer(imported);
+                    std::string why;
+                    if (const Value* group = preset_map.find("body"))
+                        apply_group(imported, *group, map.body, rig_map::kBodyNames, true, why);
+                    if (why.empty())
+                        if (const Value* group = preset_map.find("fingers"))
+                            apply_group(imported, *group, map.fingers, rig_map::kFingerNames, true,
+                                        why);
+                    if (!why.empty())
+                        return error_response(400, "the preset does not fit this rig: " + why);
+                    if (!project::atomic_json(
+                            (characters / id / "map.json").generic_string(),
+                            rig_map::document(map, (characters / id).generic_string()), error))
+                        return error_response(500, error);
+                }
                 Value answer = Value::object();
                 answer.set("id", Value(id));
                 answer.set("bones", Value(static_cast<int64_t>(imported.bones.size())));
                 answer.set("height", Value(imported.height));
+                answer.set("mapped", Value(has_preset_map));
                 return json_response(std::move(answer));
             }
             if (method != "GET") return error_response(405, "GET or POST");
@@ -3435,6 +3501,16 @@ Response route(const fs::path& root, const std::string& method,
                 entry.set("bones", Value(static_cast<int64_t>(rig.bones.size())));
                 entry.set("height", Value(rig.height));
                 entry.set("map", Value(fs::is_regular_file(one / "map.json", code)));
+                {
+                    bool stored = false;
+                    Value origin;
+                    std::string ignored;
+                    if (project::read_json((one / "import.json").generic_string(), stored, origin,
+                                           ignored) &&
+                        stored && origin.is_object())
+                        if (const Value* from = origin.find("source"))
+                            if (from->is_string()) entry.set("source", Value(from->text()));
+                }
                 list.push(std::move(entry));
             }
             Value document = Value::object();
@@ -3691,7 +3767,8 @@ Response route(const fs::path& root, const std::string& method,
     const bool workspace_route =
         path.rfind("/api/projects/", 0) == 0 && ends_with("/workspace");
     if (method == "POST" && path != "/api/jobs" && path != "/api/models" &&
-        path != "/api/settings" && path != "/api/shutdown" && !person_route && !take_route && !contacts_route &&
+        path != "/api/presets" && path != "/api/settings" && path != "/api/shutdown" &&
+        !person_route && !take_route && !contacts_route &&
         !correction_route && !export_route && !copy_route && !open_route && !hands_route &&
         !preview_route && !trim_route && !options_route && !workspace_route)
         return error_response(405, "method not allowed");
@@ -4777,6 +4854,185 @@ Response route(const fs::path& root, const std::string& method,
         body.set("status", Value("stopping"));
         return json_response(std::move(body));
     }
+    // -- character presets (B6's cards) ------------------------------------------------
+    // A card is the file a character came from plus the slot map assembled for it, kept beside
+    // the installation because it is a property of the rig rather than of the project that
+    // first used it. It is what makes the second character cost minutes: one request imports
+    // the rig and applies the map, instead of importing and then walking 22 slots.
+    if (path.rfind("/api/presets", 0) == 0 && (path.size() == 12 || path[12] == '/')) {
+        const fs::path presets = root / "presets";
+        std::error_code code;
+        std::string error;
+        const std::string tail = path.size() > 13 ? path.substr(13) : "";
+        // A card name is one path component, as a character name is.
+        const auto safe = [](const std::string& name) {
+            return !name.empty() && name != "." && name != ".." &&
+                   fs::path(name).filename().generic_string() == name;
+        };
+        const auto describe = [&](const fs::path& folder, Value& entry) {
+            bool stored = false;
+            Value card;
+            if (!project::read_json((folder / "card.json").generic_string(), stored, card, error) ||
+                !stored || !card.is_object())
+                return false;
+            entry = Value::object();
+            entry.set("id", Value(folder.filename().generic_string()));
+            for (const char* key : {"name", "kind", "source"}) {
+                if (const Value* field = card.find(key))
+                    if (field->is_string()) entry.set(key, Value(field->text()));
+            }
+            const Value* source = card.find("source");
+            entry.set("source_exists",
+                      Value(source != nullptr && source->is_string() &&
+                            fs::is_regular_file(fs::path(source->text()), code)));
+            const Value* map = card.find("map");
+            entry.set("map", Value(map != nullptr && map->is_object()));
+            return true;
+        };
+        if (tail.empty()) {
+            if (method == "POST") {
+                Value request;
+                std::string parse_error;
+                if (!Value::parse(body, request, parse_error) || !request.is_object())
+                    return error_response(400, "invalid json");
+                // A card is made from a character this installation already assembled (the
+                // usual way: it knows the source and the map), or from a bare file.
+                std::string source;
+                std::string id;
+                Value map;
+                bool has_map = false;
+                const Value* project_id = request.find("from_project");
+                const Value* character = request.find("from_character");
+                if (project_id != nullptr && character != nullptr && project_id->is_string() &&
+                    character->is_string()) {
+                    if (!safe(character->text())) return error_response(403, "forbidden path");
+                    const fs::path folder = project_folder(root, project_id->text());
+                    if (folder.empty()) return error_response(403, "forbidden path");
+                    const fs::path one = folder / "characters" / character->text();
+                    rig_map::Rig rig;
+                    if (!rig_map::load(one.generic_string(), rig, error))
+                        return error_response(400, error);
+                    id = character->text();
+                    bool origin_stored = false;
+                    Value origin;
+                    if (project::read_json((one / "import.json").generic_string(), origin_stored,
+                                           origin, error) &&
+                        origin_stored && origin.is_object())
+                        if (const Value* from = origin.find("source"))
+                            if (from->is_string()) source = from->text();
+                    // The map in effect: the saved one when the panel has written it, the
+                    // inferred one otherwise — a character nobody edited still has the map the
+                    // take would use, and that is what a card has to carry.
+                    bool map_stored = false;
+                    Value saved;
+                    if (!project::read_json((one / "map.json").generic_string(), map_stored, saved,
+                                            error) ||
+                        !map_stored || !saved.is_object()) {
+                        saved = rig_map::document(rig_map::infer(rig), one.generic_string());
+                        map_stored = true;
+                    }
+                    if (map_stored && saved.is_object()) {
+                        map = Value::object();
+                        for (const char* group : {"body", "fingers"})
+                            if (const Value* part = saved.find(group))
+                                map.set(group, *part);
+                        has_map = true;
+                    }
+                } else {
+                    const Value* from = request.find("source");
+                    if (from == nullptr || !from->is_string())
+                        return error_response(400,
+                                              "source, or from_project and from_character, is "
+                                              "required");
+                    source = from->text();
+                    if (const Value* given = request.find("map"))
+                        if (given->is_object()) {
+                            map = *given;
+                            has_map = true;
+                        }
+                }
+                const Value* wanted = request.find("id");
+                if (id.empty() && wanted != nullptr && wanted->is_string()) id = wanted->text();
+                if (id.empty()) {
+                    const fs::path file(source);
+                    id = file.stem().generic_string();
+                    for (char& letter : id)
+                        if (!std::isalnum(static_cast<unsigned char>(letter)) && letter != '-' &&
+                            letter != '_')
+                            letter = '_';
+                }
+                if (!safe(id)) return error_response(400, "the preset needs a file-name id");
+                if (source.empty())
+                    return error_response(400,
+                                          "this character did not record the file it came from; "
+                                          "pass the source path");
+                const fs::path folder = presets / id;
+                fs::create_directories(folder, code);
+                if (code) return error_response(500, "cannot create the presets folder");
+                std::string extension = fs::path(source).extension().generic_string();
+                for (char& letter : extension) letter = static_cast<char>(std::tolower(
+                    static_cast<unsigned char>(letter)));
+                const std::string kind = extension == ".pmx"   ? "pmx"
+                                         : extension == ".fbx" ? "fbx"
+                                         : extension == ".vrm" ? "vrm"
+                                                               : "file";
+                Value card = Value::object();
+                card.set("version", Value(int64_t{1}));
+                card.set("id", Value(id));
+                const Value* name = request.find("name");
+                card.set("name", Value(name != nullptr && name->is_string() && !name->text().empty()
+                                           ? name->text()
+                                           : id));
+                card.set("kind", Value(kind));
+                card.set("source", Value(source));
+                if (has_map) card.set("map", std::move(map));
+                if (!project::atomic_json((folder / "card.json").generic_string(), card, error))
+                    return error_response(500, error);
+                log_line("preset written: " + id + " from " + source);
+                Value answer = Value::object();
+                describe(folder, answer);
+                return json_response(std::move(answer));
+            }
+            if (method != "GET") return error_response(405, "GET or POST");
+            std::vector<fs::path> found;
+            if (fs::is_directory(presets, code))
+                for (const auto& entry : fs::directory_iterator(presets, code))
+                    if (!code && entry.is_directory(code) &&
+                        fs::is_regular_file(entry.path() / "card.json", code))
+                        found.push_back(entry.path());
+            std::sort(found.begin(), found.end());
+            Value list = Value::array();
+            for (const fs::path& one : found) {
+                Value entry;
+                if (describe(one, entry)) list.push(std::move(entry));
+            }
+            Value document = Value::object();
+            document.set("presets", std::move(list));
+            return json_response(std::move(document));
+        }
+        if (!safe(tail)) return error_response(403, "forbidden path");
+        const fs::path one = presets / tail;
+        if (!fs::is_regular_file(one / "card.json", code))
+            return error_response(404, "no preset named " + tail);
+        if (method == "GET") {
+            bool stored = false;
+            Value card;
+            if (!project::read_json((one / "card.json").generic_string(), stored, card, error) ||
+                !stored)
+                return error_response(500, error);
+            return json_response(std::move(card));
+        }
+        if (method == "DELETE") {
+            fs::remove_all(one, code);
+            if (code) return error_response(500, "cannot remove the preset: " + code.message());
+            log_line("preset removed: " + tail);
+            Value answer = Value::object();
+            answer.set("removed", Value(tail));
+            return json_response(std::move(answer));
+        }
+        return error_response(405, "GET or DELETE");
+    }
+
     if (path == "/api/models") {
         const fs::path models = root / "models";
         std::error_code code;

@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (103 at handover)
+check.cmd                                   :: every check (106 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -45,7 +45,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **104 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **106 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote).
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
@@ -276,6 +276,73 @@ vacuous until it was: with no project loaded it reported `flip=true` from compar
 **B3's acceptance is still unmet** (6.8 cm against 1.5 cm), so it stays open below; what changed is
 that the trade-off is now the user's to make and its cost is measured, instead of being a knob
 nobody could reach.
+
+### The face stage works on real footage, and C1c is gated on values
+
+The supplied close-up (`example_data/halfbody/video.mp4`, 2048x1080, 203 frames, a 355 px
+frontal face) turned "gated on contract" into "measurably wrong": the first run of
+`check_face_c1c_cpp.py` was red — eye closure read *closed* on 89% of frames in runs of 65,
+head yaw spanned -101..155 deg on a frontal face, and the returned cloud was not a rigid mesh.
+Five defects in `face_track` came out of following that, and each is a class this tree has hit
+before:
+
+1. **Output selection read the type info, not the tensors.** Both face graphs declare dynamic
+   dimensions (`-1,1,1,1434`, `-1,1,1,1`, `-1,1`; the detector's `-1,896,16`), so an element
+   count from `GetOutputTypeInfo` is *negative* and every "find the output by element count"
+   test was dead code — presence was read from whichever output sat at the default index, a
+   value near 114 against a logit that lives near 0 and sits at -24 on background. The detector
+   had never produced a box on any clip, for the same reason.
+2. **The landmarker was fed raw 0..255**: 22% of its landmarks then land inside the crop it was
+   shown, against 89% for `(x - 127.5)/127.5`, the range it was trained on. The 0..255 choice
+   came from the mannequin clip, which has no face in it.
+3. **Its triplets were read as (x, depth, y-up)** rather than MediaPipe's (x, y, z): the eyes
+   came out level with the mouth instead of 120 px above it on a 350 px face.
+4. **The head basis was mirrored.** `head_frame` took "right" from whichever eye group the index
+   list started with, so a frontal face read as turned 180 deg with its roll flipped. It is
+   resolved by image x now, as `compute` already did.
+5. **The detector's anchors were the SSD-style per-layer size** rather than MediaPipe's fixed
+   size, leaving the box ~20% small.
+
+After the repair: 203/203 found by the detector and tracked, a blink closed on 15% of frames in
+runs of at most 6, jaw span 0.86, 100% of frames within 60 deg of frontal (yaw -12..7, pitch
+-21..4, roll -8..2). Two things are deliberately left open and recorded instead of papered over:
+the detector's decode is still a cell off on this conversion (the anchor whose box explains the
+Haar face is 114-146 while the score's argmax picks 724), so the stage now offers the landmarker
+both the detector's crop and the reference's own body square and lets its presence logit choose;
+and squint is, from 478 landmarks, the same measurement as blink — it is defined as the narrowing
+that is *not* a blink, a convention rather than a trained distinction.
+
+The old contract check had to be corrected with it: it asserted "the landmarker found the face"
+on a clip that holds none, and passed only because presence was misread. It now asserts the
+honest contract for such a clip — a well-formed three-state mask, and every parameter neutral
+when nothing was found.
+
+### VMD export exists, measured against a real PMX rig
+
+`vmd_export` writes a VMD from a character take against a PMX skeleton, and
+`check_vmd_export_cpp.py` gates it by re-reading what it wrote. The supplied character
+(`example_data/mmd/杏山カズサ.pmx`) is parsed by `pmx_probe`: PMX 2.0, treating the header's
+text byte as UTF-16LE (VMD is CP932, so the writer transcodes — a PMX does *not* store
+Shift-JIS), 183 bones, two additional-transform grants (both eyes from 両目), four IK bones and
+no 腰キャンセル bone. The take-to-PMX map is an explicit 51-entry spelling table rather than
+inference; 51 of the take's 52 joints map directly and Spine2, which the PMX has no bone for,
+is folded into 首's world orientation.
+
+The file is 51 bones x 12 frames at 30 Hz, CP932 names, unit quaternions (3.5e-08), one IK
+frame disabling all four IK bones, and only センター carrying translation. The gate asserts the
+signature and CP932 model name, that every name decodes CP932 and equals a PMX bone, 30 fps
+numbering, finite positions, that every mapped bone moves, that no bone outside the PMX is
+written, that granted/root-cancellation/IK bones are absent, and that replaying the file's FK
+reproduces the take's mirrored world frames to 1.6e-07. It also requires four *refusals* — a
+granted bone, the root-cancellation bone, an IK bone and a non-30 fps take all exit non-zero
+with a reason.
+
+What a reader should not believe yet, all printed by the check itself: **MMD was never run**, so
+the facing direction and the ±Z handedness change are unverified; the grants are honoured only by
+not keying granted bones (a granted bone the take animates is refused, not solved); the
+腰キャンセル carrier solve is neither implemented nor exercised; there is no morph, camera or
+light track and no per-bone translation except センター; and B6's character-card UI is not
+written.
 
 ## Open work, in priority order
 
@@ -512,19 +579,29 @@ loaded at all** — ONNX Runtime rejects a node whose first input has an empty n
 `sam_service.cpp`, so they are unused exports sitting in the model store, which is why nothing
 noticed; they also ship in `dist/models`, so removing them is a packaging decision.
 
-### 3. C1c: the face stage is unvalidated
+### 3. C1c: closed, with two known limits
 
-The only face clip in either tree is a screen recording of the application's own window, so the
-landmarker confabulates geometry on it (MediaPipe finds no face anywhere in it). Everything the
-round landed in `face_track` is gated on contract, not on values. **Needs a real frontal
-close-up**: a few seconds, face ≥ ~200 px, ideally a blink and a jaw opening.
+The close-up arrived and the stage was measurably wrong on it; five defects were found and
+fixed, and `check_face_c1c_cpp.py` is green (see "The face stage works on real footage" above).
+Two things this does **not** establish: the blink channel is gated on being *brief*, not on
+correlating with an independent eye measurement (r = +0.08 before the repair, not re-measured —
+adding that assertion is the next useful step), and iris/gaze plus the blendshape head are
+still unverified on a real face.
 
-### 4. VMD export and B6's built-in character cards
+### 4. B6's cards are data plus UI; VMD is written but was never loaded in MMD
 
-Neither is written. Upstream's VMD exporter runs inside Blender against a **PMX** rig, and the
-additional-transform grants and root-cancellation bones are what make the file animate
-correctly — a container without them loads and animates wrongly. Needs a PMX character and the
-PMX side of the character path.
+VMD export exists (`vmd_export`, `check_vmd_export_cpp.py`) and is measured against the supplied
+PMX rig — see "VMD export exists" above for what is and is not established. Cards exist too:
+`presets/<id>/card.json` carries the source file, the kind and the assembled slot map;
+`POST .../characters {"preset": ...}` adds a character in one request; the assembly panel saves,
+adds and lists them; `check_character_presets_cpp.py` proves a card-added character retargets to
+the same bytes as one assembled by hand.
+
+Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction
+and ±Z handedness are unverified; the PMX's grants are honoured by *not keying* granted bones
+rather than by solving them; there is no morph/camera/light track; **cards have no thumbnail**
+(the panel draws the skeleton it loads), and **no built-in card can ship** — a card carries a
+path, not a mesh, and every character fixture in this tree is user data on a network drive.
 
 ### 5. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
 

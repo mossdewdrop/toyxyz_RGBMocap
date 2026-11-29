@@ -88,14 +88,19 @@ def fixture(root: Path) -> Path:
     return project
 
 
-def dump(executable: Path, url: str, limit: float = 120) -> str:
+def dump(executable: Path, url: str, limit: float = 120, budget: int = 14000) -> str:
     # A page that keeps painting under virtual time can leave Chrome waiting; the
     # wall clock is the only thing that ends it.
+    #
+    # `budget` is virtual milliseconds, and a polling wait spends it 150 ms at a time while the
+    # page is idle, so a selftest that waits on a slow server stage needs more of it than a page
+    # that draws once does — the assembly selftest bakes takes and adds a character, and its
+    # 14 s of polling ran out while Blender was still importing.
     try:
         result = subprocess.run([str(executable), "--headless=new",
                                  "--enable-unsafe-swiftshader", "--disable-gpu",
                                  "--window-size=1440,900",
-                                 "--virtual-time-budget=14000", "--dump-dom", url],
+                                 f"--virtual-time-budget={budget}", "--dump-dom", url],
                                 capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         return ""

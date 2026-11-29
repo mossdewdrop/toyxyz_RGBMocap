@@ -224,6 +224,11 @@ endif()
 add_executable(retarget_rig tools/retarget_rig.cpp src/rig_map.cpp src/bvh.cpp
                src/mixamo.cpp src/fbx_writer.cpp src/fbx_frames.cpp src/artifacts.cpp
                src/face_bones.cpp src/face_params.cpp)
+# The PMX side of the character path: a reader that refuses an unaccounted tail
+# (probe), and a VMD writer for a take retargeted onto the model's own bone names.
+add_executable(pmx_probe tools/pmx_probe.cpp src/pmx.cpp)
+add_executable(vmd_export tools/vmd_export.cpp src/pmx.cpp src/vmd_writer.cpp
+               src/sjis.cpp src/mmd_map.cpp src/mixamo.cpp)
 # BVH writer probe.
 add_executable(bvh_probe tools/bvh_probe.cpp src/bvh.cpp)
 # Character Studio naming and ZXY re-encoding for 3ds Max Biped.
@@ -326,6 +331,7 @@ set(ENGINE_TARGETS
     detector_service reid_service pose_service sam_service flow_dit_service vggt_service
     hamer_service people_stage flowhmr_project correct_flow export_flow export_mesh
     make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
+    vmd_export
     face_track cuda_probe refine_camera)
 set(DEV_TARGETS
     runner attn_probe graph_determinism mhr_test check_artifacts check_smpl
@@ -333,7 +339,7 @@ set(DEV_TARGETS
     track_boxes reid_crops sam_tokens vggt_math vggt_camera identity_probe run_flowhmr
     mixamo_probe bvh_probe biped_probe correct_motion sole_probe correct_take
     face_params_probe face_bones_probe face_points_probe one_euro_probe
-    camera_refine_probe
+    camera_refine_probe pmx_probe
     project_probe image_probe fbx_probe hand_crop_probe preview_encode)
 
 install(TARGETS mocap_server RUNTIME DESTINATION bin)

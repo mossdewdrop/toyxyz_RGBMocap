@@ -1909,7 +1909,37 @@
       takeLabel = `${runs.join(",")} status=${drawn.trim() || "-"}`;
     }
 
-    const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk;
+    // Presets: the panel can keep the character somebody assembled and add it back in one
+    // request. Both halves go through the buttons an operator uses, and the check for the
+    // second is the sentence the panel puts in its own status line — computed in the page, so
+    // it holds in every locale.
+    let presetOk = false;
+    let presetLabel = "missing";
+    const presetSave = document.getElementById("assembly-preset-save");
+    const presetAdd = document.getElementById("assembly-preset-add");
+    const presetChoose = document.getElementById("assembly-preset");
+    if (presetSave && presetAdd && presetChoose) {
+      presetSave.click();
+      const kept = await waitFor(() => {
+        const options = Array.from(presetChoose.options || []);
+        return options.some((option) => option.value) ? options : null;
+      }, 20000);
+      let announced = false;
+      if (kept) {
+        const card = kept.find((option) => option.value).value;
+        presetChoose.value = card;
+        presetAdd.click();
+        announced = Boolean(await waitFor(() => {
+          const shown = ((document.getElementById("assembly-status") || {}).textContent || "").trim();
+          return shown === RGB.I18n.t("presets.added", {name: card}).trim() ? shown : null;
+        }, 30000));
+      }
+      presetOk = Boolean(kept) && announced;
+      presetLabel = `${presetOk ? "ok" : "fail"} cards=${(presetChoose.options || []).length}`
+        + ` announced=${announced}`;
+    }
+
+    const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk && presetOk;
     const panel = RGB.Assembly.state();
     // What the panel itself saw: the id it asked for and what the server answered.
     // Shell state carries the id string itself.
@@ -1925,7 +1955,7 @@
     }
     const label = `assembly-selftest: ${ok ? "ok" : "fail"} slots=${filled}/22 ` +
                   `assigned=${assigned} dirty=${dirty} flip=${flipped} saved=${saved}` +
-                  ` take=${takeLabel}` +
+                  ` take=${takeLabel} preset=${presetLabel}` +
                   ` container=${Boolean(document.getElementById("assembly-slots"))}` +
                   ` skeleton=${Boolean(panel.skeleton)} map=${Boolean(panel.map)}` +
                   ` id=${panel.id || "-"} status=${panel.status || "-"}` +

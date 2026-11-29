@@ -1,0 +1,244 @@
+"""Character presets (B6): the second character costs minutes, not an hour.
+
+A card is the file a character came from plus the slot map assembled for it, kept beside the
+installation because it is a property of the rig rather than of any one project. It is the
+reusable half of B6 that the PMX reader and the 51-entry name table made possible: without it,
+every new project re-imports the same file and walks 22 slots by hand.
+
+This drives the real server end to end:
+
+  * a character that was assembled can be saved as a card, and the card carries the file, the
+    kind, the map and whether that file is still there;
+  * adding a character from a card is one request, and the map it applies is the assembled one —
+    proved by the take: the character added from a card and the one assembled by hand retarget
+    to the *same bytes*;
+  * a card whose file has moved reports it (the list says so, and adding it refuses with a
+    reason instead of importing half a character);
+  * a card name is one path component: a name that walks out of `presets/` is refused, and an
+    unknown preset is a 404;
+  * a card can be removed, and the list drops it.
+
+What this does not establish: a card carries no thumbnail (the panel draws the rig it loads),
+and a card never ships character *files* — only their paths, so a shared card is only useful on
+a machine that has the mesh at the same place.
+
+usage: check.cmd check_character_presets_cpp.py
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from check_workspace_cpp import SERVER, fixture  # noqa: E402
+
+FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+PORT = 8894
+
+
+def call(method: str, path: str, payload=None):
+    data = None if payload is None else json.dumps(payload).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=data,
+                                     method=method,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as reply:
+            body = reply.read()
+            return reply.status, json.loads(body or b"{}")
+    except urllib.error.HTTPError as failure:
+        body = failure.read()
+        return failure.code, json.loads(body or b"{}")
+
+
+def slots_of(document) -> dict:
+    """A map as a flat {slot: bone} so two maps compare without their metadata."""
+    out = {}
+    for group in ("body", "fingers"):
+        for slot, bone in (document.get(group) or {}).items():
+            out[slot] = bone
+    return out
+
+
+def main() -> int:
+    if not SERVER.is_file():
+        print("  skipped: the server is not built")
+        return 0
+    source_fbx = FIXTURE / "Anna - Regular.FBX"
+    if not source_fbx.is_file():
+        print("  skipped: the Anna fixture is absent")
+        return 0
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from blender_path import locate
+
+    if locate(ROOT) is None:
+        print("  skipped: Blender is not configured (set RGB_MOCAP_BLENDER)")
+        return 0
+    engine = ROOT / "dist" / "engine"
+    if not (engine / "rig_import.exe").is_file():
+        print("  skipped: the installed engine is absent or stale (run build.cmd)")
+        return 0
+
+    room = Path(tempfile.mkdtemp(prefix="presets_"))
+    ok = []
+    try:
+        demo = fixture(room)
+        for name in ("engine", "models", "data"):
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(room / name),
+                            str(ROOT / "dist" / name)], capture_output=True, text=True)
+        # A second project with the same delivered take: adding the card there has to produce
+        # what assembling by hand in the first one produced.
+        second = room / "projects" / "second"
+        shutil.copytree(demo, second)
+
+        server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(240):
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/health", timeout=1)
+                    break
+                except OSError:
+                    time.sleep(0.25)
+
+            status, empty = call("GET", "/api/presets")
+            fresh = status == 200 and empty.get("presets") == []
+            ok.append(fresh)
+            print(f"  a fresh installation has no presets -> {'OK' if fresh else 'FAIL'}")
+
+            status, imported = call("POST", "/api/projects/demo/characters",
+                                    {"source": str(source_fbx)})
+            if status != 200:
+                print(f"  the character import failed ({status}): {imported.get('error', '')}")
+                return 1
+            character = imported["id"]
+            print(f"  imported {character}: {imported['bones']} bones")
+
+            # Assemble something the inference would not produce, so that "the card carries
+            # the assembly" is a claim neither the map that is inferred on read nor the take
+            # can satisfy by accident.
+            _, skeleton = call("GET", f"/api/projects/demo/characters/{character}/skeleton")
+            _, guessed = call("GET", f"/api/projects/demo/characters/{character}/map")
+            taken = set((guessed.get("body") or {}).values()) | set(
+                (guessed.get("fingers") or {}).values())
+            spare = next((bone["name"] for bone in skeleton.get("bones", [])
+                          if bone["name"] not in taken), None)
+            if spare is None:
+                print("  every bone is already mapped: cannot assemble a distinguishing slot")
+                return 1
+            status, assembled = call("POST", f"/api/projects/demo/characters/{character}/map",
+                                     {"body": {"LeftToeBase": spare}})
+            if status != 200 or (assembled.get("body") or {}).get("LeftToeBase") != spare:
+                print(f"  could not assemble the slot ({status})")
+                return 1
+            print(f"  assembled LeftToeBase -> {spare}, which inference did not pick")
+
+            status, card = call("POST", "/api/presets",
+                                {"from_project": "demo", "from_character": character})
+            # The server records paths the way it was given them, which is forward-slash; the
+            # comparison is on the resolved path, not on the spelling.
+            shaped = (status == 200 and card.get("kind") == "fbx"
+                      and Path(card.get("source", "")).resolve() == source_fbx.resolve()
+                      and card.get("map") is True and card.get("source_exists") is True)
+            ok.append(shaped)
+            print(f"  saved the character as a card: kind={card.get('kind')} "
+                  f"map={card.get('map')} source_exists={card.get('source_exists')} -> "
+                  f"{'OK' if shaped else 'FAIL'}")
+
+            status, listed = call("GET", "/api/presets")
+            found = status == 200 and [item["id"] for item in listed.get("presets", [])] == [character]
+            ok.append(found)
+            print(f"  the card is listed -> {'OK' if found else 'FAIL'}")
+
+            # Refusals: a card name is one path component, and an unknown one is not a card.
+            status, _ = call("POST", "/api/presets",
+                             {"from_project": "demo", "from_character": "../../etc"})
+            traversal = status == 403
+            ok.append(traversal)
+            print(f"  a card name that walks out of presets/ is refused ({status}) -> "
+                  f"{'OK' if traversal else 'FAIL'}")
+
+            status, _ = call("POST", "/api/projects/second/characters", {"preset": "nope"})
+            unknown = status == 404
+            ok.append(unknown)
+            print(f"  an unknown preset is refused ({status}) -> {'OK' if unknown else 'FAIL'}")
+
+            # The point of a card: one request, and the map is the one that was assembled.
+            status, added = call("POST", "/api/projects/second/characters", {"preset": character})
+            if status != 200:
+                print(f"  adding from the card failed ({status}): {added.get('error', '')}")
+                return 1
+            via_card = (added.get("mapped") is True and added.get("id") == character)
+            ok.append(via_card)
+            print(f"  added from the card with its map -> {'OK' if via_card else 'FAIL'}")
+
+            _, first = call("GET", f"/api/projects/demo/characters/{character}/map")
+            _, other = call("GET", f"/api/projects/second/characters/{character}/map")
+            same_map = slots_of(first) == slots_of(other)
+            carried = (other.get("body") or {}).get("LeftToeBase") == spare
+            ok.append(same_map and carried)
+            print(f"  the card's map is the assembled map ({len(slots_of(first))} entries, "
+                  f"LeftToeBase {spare}) -> {'OK' if same_map and carried else 'FAIL'}")
+
+            # And the stronger claim: the two characters retarget to the same take.
+            takes = {}
+            for project in ("demo", "second"):
+                status, receipt = call(
+                    "POST", f"/api/projects/{project}/characters/{character}/take",
+                    {"align_hands": True})
+                if status != 200:
+                    print(f"  the {project} take failed ({status}): {receipt.get('error', '')}")
+                    return 1
+                takes[project] = (room / "projects" / project / "characters" / character /
+                                  "take.bvh").read_bytes()
+            identical = takes["demo"] == takes["second"]
+            ok.append(identical)
+            print(f"  both characters retarget to the same take "
+                  f"({len(takes['demo'])} bytes) -> {'OK' if identical else 'FAIL'}")
+
+            # A card whose file has moved says so instead of failing at import time.
+            card_path = room / "presets" / character / "card.json"
+            saved = json.loads(card_path.read_text(encoding="utf-8"))
+            saved["source"] = str(room / "moved" / "nothing.fbx")
+            card_path.write_text(json.dumps(saved), encoding="utf-8")
+            _, listed = call("GET", "/api/presets")
+            missing = any(item["id"] == character and item["source_exists"] is False
+                          for item in listed.get("presets", []))
+            ok.append(missing)
+            print(f"  a card whose file has moved reports it -> {'OK' if missing else 'FAIL'}")
+            status, refused = call("POST", "/api/projects/second/characters",
+                                   {"preset": character})
+            declined = status == 400
+            ok.append(declined)
+            print(f"  adding that card is refused with a reason ({status}) -> "
+                  f"{'OK' if declined else 'FAIL'}")
+
+            status, removed = call("DELETE", f"/api/presets/{character}")
+            status2, after = call("GET", "/api/presets")
+            gone = status == 200 and after.get("presets") == []
+            ok.append(gone)
+            print(f"  the card can be removed -> {'OK' if gone else 'FAIL'}")
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                server.kill()
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+    print("OK" if all(ok) else "FAIL")
+    return 0 if all(ok) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

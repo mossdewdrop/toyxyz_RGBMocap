@@ -1042,11 +1042,83 @@ what upstream refuses to export without. Recorded rather than half-implemented: 
 exporter that ignores grants produces a file that loads and animates wrongly, which is
 worse than no exporter.
 
+**The PMX side and the VMD writer are in (2026-11-29).** The paragraph above was wrong on
+one fact: a PMX does not store Shift-JIS. A PMX 2.0 header carries a text-encoding byte,
+and this fixture declares 0 (UTF-16LE), so the reader decodes UTF-16LE and also accepts
+the UTF-8 flavour (byte 1). *VMD* is the format that uses CP932, so the exporter transcodes
+names rather than copying them, and refuses one the codec cannot represent.
+
+`src/pmx.*` (`pmx_probe`) walks the whole file and refuses an unaccounted tail. Measured on
+`example_data/mmd/杏山カズサ.pmx` (PMX 2.0; 2,507,088 bytes, exact to the last one): 39,144
+vertices, 68,058 triangles, 4 textures, 13 materials, **183 bones**, 62 morphs, 11 display
+frames, 133 rigid bodies, 131 joints. The deform order is flat — every bone is in layer 0 and
+none deforms after physics. The model declares **two grants**, both eyes (右目/左目 ← 両目,
+rate 1.0), and **four IK bones** (left/right foot and toe, 500 loops). It has no 腰キャンセル
+cancellation bone; its root cancellation is the ordinary 全ての親.
+
+`src/mmd_map.*` is the take→PMX table: an **explicit spelling table**, not an inference.
+51 of the take's 52 joints get a PMX bone directly. Spine2 has none because this PMX has two
+spine bones above the pelvis and the take has three; Spine2 is *folded* into 首's key through
+the desired-world construction rather than dropped. Identity matching lets a take already
+written on the PMX hierarchy skip the table.
+
+`src/vmd_writer.*` writes 30 Hz keys (`name[15] | frame | position | quaternion | 64-byte
+interpolation`), CP932 names, the empty morph/camera/light/shadow blocks and the IK block.
+`vmd_export` refuses, rather than guesses, on: a keyed bone that carries a grant, 全ての親,
+an unrotatable bone, an IK bone, a take that is not 30 fps, or a name over its fixed field.
+The only position channel is センター's, carrying root travel anchored at the take's first
+frame; rotations come from each bone's desired *world* orientation with the nearest mapped
+ancestor as the frame, so unmapped PMX bones (グルーブ, 腰, 下半身) pass the parent's motion
+through unchanged. Every PMX IK bone is written disabled at frame 0, so MMD does not re-solve
+the baked FK legs. The handedness change is one documented convention: take (right-handed,
+Y up) → MMD (left-handed, Y up) by negating Z and conjugating the quaternion.
+
+`check_vmd_export_cpp.py` re-reads the written file and asserts: the signature and CP932
+model name; every bone name decodes as CP932, equals a PMX bone, and was written as CP932;
+frames 0..N−1 for every bone, N the take's frame count; unit quaternions (worst 3.5e-08),
+finite positions and the constant interpolation; that the body moves and センター travels
+(2.70 PMX units over the 12-frame take); that no bone outside the PMX is written; that the
+granted bones, 全ての親 and the IK bones are absent; that the IK block names exactly the PMX
+IK bones with state off; and that FK over the VMD reproduces the take's mirrored world frames
+(worst element 1.6e-07). It also *causes* each refusal (granted bone, root cancel, IK bone,
+60 fps) and requires a non-zero exit.
+
+**What a reader must not believe yet.** MMD was never run: nothing here proves the file
+animates correctly, only that it has the shape MMD reads and that the transfer is self-
+consistent with the stated convention — a bone's local quaternion is taken to compose as
+`world = parent ∘ local`, and VMD rotations are parent-relative. The ±Z handedness change
+and the character's facing direction are unverified. The grants are honoured only in the negative sense that no granted
+bone is keyed; a model that granted a bone the take *does* animate would be refused, not
+solved. The exporter always writes root travel (there is no on/off option yet), writes no
+morph, camera or light track, and puts no per-bone translation anywhere but センター. The
+PMX's Chinese-modified hair bones (后发…, using 发 U+53D1) are not CP932-representable; they
+are never keyed, and the VMD writer would refuse them rather than substitute. Finally, this
+fixture has no 腰キャンセル cancellation bone, so upstream's `rotation_carrier` solve — the
+one that moves a hidden grant-cancelled waist turn onto a visible root — is neither
+implemented nor exercised; a model with one would need it before its VMD could be trusted.
+
 ### B6. Presets
 
 Built-in PMX/VRM/Mixamo/MetaHuman cards plus custom presets with thumbnails, and
 the proportion-aware re-fit. Cheap once B1–B3 exist, and it is what makes the
-second character cost minutes instead of an hour.
+second character cost minutes instead of an hour. The PMX reader and the 51-entry
+name table above are the reusable half of a PMX card.
+
+**2026-11-29: the card is written and gated; thumbnails and built-in cards are not.**
+A card is `presets/<id>/card.json` — the file a character came from, its kind, and the slot map
+assembled for it — kept beside the installation because it is a property of the rig rather than
+of a project. `POST /api/projects/<id>/characters {"preset": "<card>"}` imports the rig and
+applies the map in one request; `POST /api/presets` saves a card from an assembled character
+(the source comes from the `import.json` the character import now records) or from a bare path,
+`GET /api/presets` lists them with `source_exists`, and `DELETE` removes one.
+`check_character_presets_cpp.py` proves the claim that makes a card worth having: the character
+added from a card and the one assembled by hand **retarget to the same bytes**.
+
+Still open, and the reason this is not "done": **no thumbnails** (the panel draws the skeleton it
+loads with the rig view it already has — an honest preview, but not a thumbnail of the mesh),
+**no built-in cards** (none can ship: the fixtures are user data on a network drive, and a card
+carries a path, not a mesh), and **the proportion-aware re-fit** is what `retarget_rig` already
+does per character from the leg ratio, not a separate stage a card drives.
 
 ---
 
@@ -1612,7 +1684,7 @@ New:
 | `check_rig_infer_cpp.py` | ≥18/22 slots from geometry alone on Anna; stable across re-import. **Actually ran for the first time on 2026-11-29** — it had been skipping on every run because its own Blender search did not find the one `blender_path.locate()` does |
 | `check_retarget_generic_cpp.py` | **not written, and nothing is missing.** There is no second source path to compare: the source is always the 52-joint take, and the target side is already arbitrary — `check_retarget_rig_cpp.py` retargets onto a 149-bone character |
 | `check_retarget_soles_cpp.py` | **written 2026-11-29.** The lowest six bones at rest (ankles and toes) never sink more than 2 mm below their bind, *and* some frame puts a foot back on the floor so a floating take cannot pass vacuously. It found the float rather than a threshold — see the note under this table |
-| `check_vmd_export_cpp.py` | **not written, because there is no VMD exporter.** See the B5 note: a file that loads and animates wrongly is worse than no file, and correctness needs the PMX side first |
+| `check_vmd_export_cpp.py` | **written 2026-11-29.** Re-reads the VMD: signature, CP932 bone names that all exist in the PMX, 30 Hz frames matching the take, unit quaternions, motion, no granted/root-cancel/IK bone keyed, IK disabled, FK over the file reproducing the take, and each documented refusal. MMD itself was not run — see the B5 note |
 | `check_retarget_rig_cpp.py` | source take → character BVH: hierarchy, rigid offsets, root scaling, motion |
 | `check_retarget_fbx_import.py` | the written take re-imported by **Blender**: 149 bones matching the descriptor with the importer's `<bone>_end` markers accounted for, names and hierarchy equal, one action over the take's frames, and the root carrying the travel — added 2026-11-29, B5's stated acceptance had no gate |
 | `check_retarget_takes_cpp.py` | every **distinct** recorded motion (the project's five files are two), twice each with the face take: 169 joints, finite positions, a real swing — added 2026-11-29 after the face path crashed on one take |
@@ -1736,7 +1808,7 @@ version.
 | Track | State |
 |---|---|
 | A. FlowHMR | A1 intrinsics, A3 background refine (estimator → pass → job chain), A4 export floor: **done**. A2 measured and closed as not-transferable |
-| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts (the sole gate landed 2026-11-29 and the take no longer floats), B5 FBX + remembered dialog, BVH↔FBX agree to 1.5e-6 m on the true positions: **done**. VMD is **not written** — its correctness needs the PMX side of the character path, see the B5 note |
+| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts (the sole gate landed 2026-11-29 and the take no longer floats), B5 FBX + remembered dialog, BVH↔FBX agree to 1.5e-6 m on the true positions: **done**. VMD is **written and gated since 2026-11-29** (PMX reader, 51/52 name table, 30 Hz writer with IK-off and grant refusals); visual acceptance in MMD itself is still open, see the B5 note |
 | C. Face | C1 stage, C2 expression bones (169-bone take), C3 driver points + Blender import: **done**. C4 morph targets and B6 presets: blocked, see below |
 | Reference | `_legacy_python` re-synced to upstream `5a9726c` for every torch-free module the checks use; the five that carry the torch eviction stay as this tree's own |
 
@@ -1745,5 +1817,5 @@ version.
 | Item | Needs |
 |---|---|
 | C1c landmarker/iris validation, C4 MMD morph | a real frontal close-up take (face ≥ ~200 px). The tree's only face clip is a screen recording of the app's own window, so MediaPipe finds no face and the landmarker confabulates |
-| VMD export, B6 built-in character cards | a PMX character. For VMD that means the whole PMX side — import, MMD bone names, MMD Tools inside Blender — because the container is the easy part and the grants are what make a file animate correctly |
+| VMD export, B6 built-in character cards | **partly unblocked 2026-11-29.** The PMX reader, the 51-entry take→PMX table, the VMD writer and its gate are in, so a VMD can be written from a take without Blender. Still open: a visual acceptance in MMD itself (facing/handedness unverified), the root-motion on/off option, and the B6 card UI |
 | Naming the SAM kernel behind the run-to-run drift | a GPU profiler; cuDNN plan, CUDA-graph capture and cuBLAS workspace are already ruled out by measurement |
