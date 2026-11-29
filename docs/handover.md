@@ -796,9 +796,10 @@ the checks that promise them.
   folders** — they grow, and clearing them is a decision for whoever owns the projects. Every
   destructive action in the page asks twice (project, character, card) instead of once. The card's
   removal is driven by the assembly selftest (`removed=`), and project retirement by
-  `?selftest=retire` in `check_project_admin_cpp.py`, which clicks once, asserts the button armed
-  and the project is still on the server, and never clicks again. Character removal has the same
-  two-step code and no browser gate; it is the one left.
+  `?selftest=retire` in `check_project_admin_cpp.py`, both click once, assert the button armed and
+  the record is still on the server, and never click twice — the character one runs right after the
+  take phase, where a character is loaded and its button enabled (the preset phase ends with a card
+  whose rig this fixture cannot load, and the button is disabled there).
 
 
 - **The card is 8 GiB.** SAM (5.3 GiB) and VGGT (5.7 GiB) do not both fit; the pipeline loads

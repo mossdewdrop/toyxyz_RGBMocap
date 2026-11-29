@@ -322,7 +322,7 @@ def main() -> int:
                 else:
                     panel_ok = report.group(1) == "ok"
                     ok.append(panel_ok)
-                    print(f"  the panel: {' '.join(report.group(0).split())[:220]}")
+                    print(f"  the panel: {' '.join(report.group(0).split())[:400]}")
         finally:
             server.terminate()
             try:

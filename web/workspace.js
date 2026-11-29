@@ -1978,6 +1978,27 @@
       takeLabel = `${runs.join(",")} status=${drawn.trim() || "-"} fbx=${fbxShown}`;
     }
 
+    // The character's own two-step, driven harmlessly: one click arms it and the character is
+    // still there. The select's change handler is what disarms, so nothing is deleted and the
+    // panel is left as the rest of the selftest found it.
+    const removeButton = document.getElementById("assembly-remove");
+    let removeArmed = false;
+    let removeKept = false;
+    if (removeButton && !removeButton.disabled) {
+      const projectId = typeof RGB.Shell.state.project === "string"
+        ? RGB.Shell.state.project
+        : (RGB.Shell.state.project || {}).id;
+      const loading = RGB.Assembly.state().id;
+      removeButton.click();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      removeArmed = removeButton.classList.contains("armed");
+      const listed = await RGB.Api.get(`${RGB.Api.projectPath(projectId)}/characters`)
+        .catch(() => null);
+      removeKept = Boolean(listed
+        && (listed.characters || []).some((item) => item.id === loading));
+    }
+    const removeOk = removeArmed && removeKept;
+
     // Presets: the panel can keep the character somebody assembled and add it back in one
     // request. Both halves go through the buttons an operator uses, and the check for the
     // second is the sentence the panel puts in its own status line — computed in the page, so
@@ -2076,8 +2097,9 @@
       }, 60000));
     }
 
+
     const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk && presetOk &&
-      staleOk && retiredOk;
+      staleOk && retiredOk && removeOk;
     const panel = RGB.Assembly.state();
     // What the panel itself saw: the id it asked for and what the server answered.
     // Shell state carries the id string itself.
@@ -2094,7 +2116,8 @@
     const label = `assembly-selftest: ${ok ? "ok" : "fail"} slots=${filled}/22 ` +
                   `assigned=${assigned} dirty=${dirty} flip=${flipped} saved=${saved}` +
                   ` take=${takeLabel} preset=${presetLabel} stale=${staleLabel} ` +
-                  `retired=${retiredOk}` +
+                  `retired=${retiredOk} remove=${removeArmed}/${removeKept}` +
+                  ` dis=${Boolean(removeButton && removeButton.disabled)}` +
                   ` container=${Boolean(document.getElementById("assembly-slots"))}` +
                   ` skeleton=${Boolean(panel.skeleton)} map=${Boolean(panel.map)}` +
                   ` id=${panel.id || "-"} status=${panel.status || "-"}` +
