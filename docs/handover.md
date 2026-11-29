@@ -284,6 +284,15 @@ vacuous until it was: with no project loaded it reported `flip=true` from compar
 that the trade-off is now the user's to make and its cost is measured, instead of being a knob
 nobody could reach.
 
+**An import publishes *over* a character folder, never in place of it.** `rig_import` used to
+`remove_all` the destination and rename the staging folder onto it, which took the operator's
+`map.json`, the take they had baked and its receipt with it — silently, on every re-import, and
+adding a character from a card re-imports. It now creates the folder and copies its own files
+(`rig.json`, `rig.bin`) over it, leaving everything else alone; the take's receipt then reports
+`stale`, because the rig it was made from has been rewritten. Two gates hold this: the presets
+check adds a card over an existing character and requires the map and take to survive, and the
+take check edits the map and requires the receipt — and the panel's own line — to say stale.
+
 ### The face stage works on real footage, and C1c is gated on values
 
 The supplied close-up (`example_data/halfbody/video.mp4`, 2048x1080, 203 frames, a 355 px
