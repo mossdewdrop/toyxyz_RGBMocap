@@ -43,7 +43,12 @@ def installed() -> set[str]:
 
 def launched() -> set[str]:
     text = SERVER.read_text(encoding="utf-8")
-    return set(re.findall(r'"([A-Za-z0-9_]+)\.exe"', text))
+    # The server names its stages through `platform::exe("name")`, which adds the
+    # extension for the platform; matching only a literal `"name.exe"` found nothing and
+    # left both comparisons below vacuous (`launched=0`, and "none" either way).
+    names = set(re.findall(r'platform::exe\("([A-Za-z0-9_]+)"\)', text))
+    names |= set(re.findall(r'"([A-Za-z0-9_]+)\.exe"', text))
+    return names
 
 
 def main() -> int:
@@ -107,7 +112,32 @@ def main() -> int:
     else:
         print("  launcher not installed yet: skipping")
 
-    ok = (not missing_install and not unknown and not absent and launcher_ok and web_ok)
+    # The handover claims every shipped binary is byte-identical to `build_gpu/Release`. A copy
+    # that stopped matching is a rebuild that was never reinstalled: the suite would then test the
+    # fresh build while a user runs the old one, which is the worst of both.
+    build = ROOT / "native_engine" / "build_gpu" / "Release"
+    binaries_ok = True
+    if (ROOT / "dist").is_dir() and build.is_dir():
+        stale_binaries: list[str] = []
+        for folder in (ROOT / "dist" / "engine", ROOT / "dist" / "bin"):
+            if not folder.is_dir():
+                stale_binaries.append(f"{folder.name} is missing")
+                continue
+            for shipped in sorted(list(folder.glob("*.exe")) + list(folder.glob("*.dll"))):
+                built = build / shipped.name
+                if not built.is_file():
+                    stale_binaries.append(f"{folder.name}/{shipped.name}: not in the build")
+                elif shipped.read_bytes() != built.read_bytes():
+                    stale_binaries.append(f"{folder.name}/{shipped.name}: differs")
+        binaries_ok = not stale_binaries
+        detail = "; ".join(stale_binaries[:3]) if stale_binaries else "identical"
+        print(f"  shipped binaries match the build: {detail} -> "
+              f"{'OK' if binaries_ok else 'FAIL'}")
+    else:
+        print("  dist/ or the build is absent: skipping the binary comparison")
+
+    ok = (not missing_install and not unknown and not absent and launcher_ok and web_ok
+          and binaries_ok)
     print("OK" if ok else "FAIL")
     return 0 if ok else 1
 
