@@ -87,6 +87,10 @@ def main() -> int:
             return 1
 
         dom = dump(executable, f"http://127.0.0.1:{PORT}/?project=demo&selftest=footlock", 240)
+        # `diag.js` records a handler that threw into the document this dump is read from.
+        quiet = "js-errors" not in dom
+        ok.append(quiet)
+        print(f"  the page threw nothing -> {'OK' if quiet else 'FAIL'}")
         report = re.search(r"footlock-selftest: (ok|fail) feet=(true|false) "
                            r"handsDirty=(true|false)", dom)
         dragged = bool(report) and report.group(1) == "ok"

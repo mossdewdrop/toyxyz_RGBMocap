@@ -101,10 +101,17 @@ def wait_job(job: str, timeout: float) -> tuple[str, float]:
     return "timeout", time.monotonic() - started
 
 
+# Every step reads a dump; a handler that threw is recorded there by `diag.js` and nowhere else,
+# so the name of each offending step is kept for one assertion at the end.
+THREW: list[str] = []
+
+
 def flow_step(executable: Path, project: str, step: str, extra: str = "",
               budget: int = 30000, limit: float = 240) -> str:
     url = f"http://127.0.0.1:{PORT}/?project={project}&selftest=flow&step={step}{extra}"
     page = dump(executable, url, budget, limit)
+    if "js-errors" in page:
+        THREW.append(step)
     match = re.search(r"flow-selftest: ([^<\"]*)", page)
     return match.group(1).strip() if match else "no report"
 
@@ -233,6 +240,11 @@ def main() -> int:
         preview_ok = previewed.startswith("preview ok")
         ok.append(preview_ok)
         print(f"  export preview: {previewed} -> {'OK' if preview_ok else 'FAIL'}")
+
+        quiet = not THREW
+        ok.append(quiet)
+        print(f"  no step threw in its handlers ({', '.join(THREW) or 'none'}) -> "
+              f"{'OK' if quiet else 'FAIL'}")
     finally:
         server.terminate()
         try:

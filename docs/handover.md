@@ -869,9 +869,10 @@ the checks that promise them.
 - A check either measures and prints its number, or skips cleanly (exit 0) when its fixture is
   absent. Passing silently is not acceptable.
 - A page that throws in a handler is silent in a DOM dump, which is what the checks read:
-  `web/diag.js` records `error` and `unhandledrejection` into `<pre id="js-errors" hidden>`, and the
-  four browser-driven checks fail when that element is present. An absent element means nothing
-  threw.
+  `web/diag.js` records `error` and `unhandledrejection` into `<pre id="js-errors" hidden>`, and
+  **every** browser-driven check fails when that element is present — workspace, assembly, face,
+  hands, VMD, flow, cameras, contacts, language, models and multi-actor. An absent element means
+  nothing threw.
 - Limits next to constants say what was measured and why the bound is that number; ruled-out
   hypotheses are recorded rather than deleted, so the next attempt starts past them.
 - Nothing is claimed as "done" without a gate, and a gate the plan promises but nobody wrote is

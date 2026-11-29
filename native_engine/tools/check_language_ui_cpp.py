@@ -50,6 +50,10 @@ def main() -> int:
         for code in ("ja", "zh", "ko", "it", "de", "fr", "es", "en"):
             dom = dump(executable,
                        f"http://127.0.0.1:{PORT}/?project=demo&selftest=lang&to={code}", 240)
+            # `diag.js` records a handler that threw into the document this dump is read from.
+            quiet = "js-errors" not in dom
+            ok.append(quiet)
+            print(f"  the page threw nothing -> {'OK' if quiet else 'FAIL'}")
             report = re.search(r"lang-selftest: (ok|fail) to=(\w+) lang=(\w+) "
                                r"missing=(\d+) menu=(\w+) heading=(\w+) help=(\w+)", dom)
             switched = (report is not None and report.group(1) == "ok"

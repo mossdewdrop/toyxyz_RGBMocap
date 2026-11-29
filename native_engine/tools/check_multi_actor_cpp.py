@@ -84,6 +84,10 @@ def main() -> int:
 
         url = f"http://127.0.0.1:{PORT}/?project=demo&selftest=actors"
         dom = dump(executable, url, 240)
+        # `diag.js` records a handler that threw into the document this dump is read from.
+        quiet = "js-errors" not in dom
+        ok.append(quiet)
+        print(f"  the page threw nothing -> {'OK' if quiet else 'FAIL'}")
         found = re.search(r"actors-selftest: (ok|fail) others=(\d+)/(\d+) bones=(\d+)-(?:&gt;|>)(\d+)",
                           dom)
         if found is None:

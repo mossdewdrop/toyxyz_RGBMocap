@@ -97,6 +97,10 @@ def main() -> int:
             print("  viewport: no browser installed: skipped")
         else:
             dom = dump(executable, f"http://127.0.0.1:{PORT}/?project=demo&selftest=render", 240)
+            # `diag.js` records a handler that threw into the document this dump is read from.
+            quiet = "js-errors" not in dom
+            ok.append(quiet)
+            print(f"  the page threw nothing -> {'OK' if quiet else 'FAIL'}")
             found = re.search(r"cams=(\d+)", dom)
             preview = re.search(r"view=(\w+)", dom)
             lit = re.search(r"render-selftest: (\d+) lit pixels", dom)

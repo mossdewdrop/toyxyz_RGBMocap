@@ -208,6 +208,10 @@ def main() -> int:
             print("  dialog: no browser installed: skipped")
         else:
             dom = dump(executable, f"http://127.0.0.1:{PORT}/?selftest=models", 240)
+            # `diag.js` records a handler that threw into the document this dump is read from.
+            quiet = "js-errors" not in dom
+            ok.append(quiet)
+            print(f"  the page threw nothing -> {'OK' if quiet else 'FAIL'}")
             found = re.search(r"models-selftest: (ok|fail) rows=(\d+) warn=(\d+) "
                               r"buttons=(\d+)", dom)
             shown = (found is not None and found.group(1) == "ok"
