@@ -290,6 +290,9 @@ def main() -> int:
                 dom = dump(panel, f"http://127.0.0.1:{PORT}/?project=demo&selftest=vmd",
                            budget=60000)
                 said = "vmd-selftest: ok" in dom
+                if "js-errors" in dom:
+                    print("  the page threw: see #js-errors -> FAIL")
+                    said = False
                 ok.append(said)
                 print(f"  the dialog says the file is out of date, remembers the PMX and "
                       f"exports from the row -> {'OK' if said else 'FAIL'}")

@@ -137,6 +137,13 @@ def main() -> int:
         ok.append(layout)
         print(f"  layout markers: {'OK' if layout else 'FAIL'}")
 
+        # A handler that threw is recorded in the document by `diag.js`; the element exists only
+        # when something failed.
+        no_errors = "js-errors" not in page
+        ok.append(no_errors)
+        print(f"  the page threw nothing ({'clean' if no_errors else 'see #js-errors'}) -> "
+              f"{'OK' if no_errors else 'FAIL'}")
+
         # The page swallows its own failed requests, so the server's log is the only place a
         # resource that stopped answering is visible. This fixture has no camera and no surface,
         # so exactly those two are expected; anything else is a request the page cannot survive.
@@ -259,6 +266,15 @@ def main() -> int:
         ok.append(quiet)
         print(f"  every request every page made was answered ({len(refused)} are the fixture, "
               f"{len(unknown)} unknown) -> {'OK' if quiet else 'FAIL'}")
+
+        # And the same question for the handlers: every page this check drove, not just the first.
+        threw = [name for name, text in (("upload", uploaded), ("render", rendered),
+                                         ("export", exported), ("interactions", used),
+                                         ("viewer", standalone))
+                 if "js-errors" in text]
+        ok.append(not threw)
+        print(f"  no page threw in its handlers ({', '.join(threw) or 'none'}) -> "
+              f"{'OK' if not threw else 'FAIL'}")
         for line in unknown[:5]:
             print(f"    {line}")
     finally:

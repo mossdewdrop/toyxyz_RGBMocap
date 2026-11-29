@@ -123,6 +123,9 @@ def main() -> int:
         else:
             page = dump(executable, f"http://127.0.0.1:{PORT}/?project=demo&selftest=hands")
             clicked = "hands-selftest: ok" in page
+            if "js-errors" in page:
+                print("  the page threw: see #js-errors -> FAIL")
+                clicked = False
             ok.append(clicked)
             print(f"  the sidebar button posts a hands job -> {'OK' if clicked else 'FAIL'}")
     finally:

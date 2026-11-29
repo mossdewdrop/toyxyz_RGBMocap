@@ -150,6 +150,9 @@ def main() -> int:
                 page = dump(executable,
                             f"http://127.0.0.1:{PORT}/?project=demo&selftest=face")
                 clicked = "face-selftest: ok" in page
+                if "js-errors" in page:
+                    print("  the page threw: see #js-errors -> FAIL")
+                    clicked = False
                 ok.append(clicked)
                 print("  the sidebar button posts a face job -> "
                       f"{'OK' if clicked else 'FAIL'}")
