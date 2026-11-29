@@ -762,7 +762,9 @@ a network drive.
 but the two gates the plan names for them (`check_sole_level_cpp.py`, `check_torso_fuse_cpp.py`)
 were never written — and neither was the reference they are specified against:
 `_legacy_python/reference_tools/` does not exist, so `sole_level.py` and `torso_fuse.py` are absent
-and `third_party/` carries FlowHMR, KimodoMotionCorrection, OSNet and eigen only. Both passes are
+and `third_party/` carries FlowHMR, KimodoMotionCorrection, OSNet and eigen only. The upstream objects
+were searched too — every path in the history, and `git ls-tree -r 5a9726c`, the state this round
+targeted — so this is not a clone that lost them: neither file has ever been in it. Both passes are
 therefore running on their own say-so: nothing compares them against anything. Recorded rather than
 guessed at, per this tree's convention, and disclosed in `camera-character-and-quality.md` beside
 the checks that promise them.
