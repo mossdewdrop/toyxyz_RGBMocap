@@ -874,7 +874,8 @@ the checks that promise them.
   motion chain — a stage that changes no motion must not rewrite the delivered take.
 - A request the page makes and swallows is invisible: `catch(() => {})` is how two dead VMD rows
   and a broken project id survived nine certifications. The server now writes every response with
-  status >= 400 to its log (`GET /path -> 404`), and `check_workspace_cpp.py` reads that log after
-  loading the page — the fixture legitimately lacks a camera and a surface, and anything else is a
-  request the page cannot survive. Capturing the browser's own request list is still the stronger
+  status >= 400 to its log (`GET /path -> 404`), and `check_workspace_cpp.py` reads that log — once
+  after the first page load, once at the end over every page and selftest it drove (measured: 17
+  refusals, all of them the fixture's missing camera, surface and VMD receipt plus the project the
+  upload selftest has just made), so a fifth kind of refusal is a request the page cannot survive. Capturing the browser's own request list is still the stronger
   audit (it sees the statuses without a log line); a 4xx there is a bug until it is explained.
