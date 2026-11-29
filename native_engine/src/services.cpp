@@ -236,6 +236,15 @@ bool Child::receive(void* data, size_t size) {
     return platform::read(pipe, data, size);
 }
 
+std::string Child::status() const {
+    if (process_ == nullptr) return {};
+    if (!platform::wait(process_, 0)) return {};
+    char text[48];
+    std::snprintf(text, sizeof(text), " (exit 0x%X)",
+                  static_cast<unsigned>(platform::exit_code(process_)));
+    return text;
+}
+
 std::string Child::tail(size_t limit) const {
     if (log_path_.empty()) return {};
     std::ifstream stream(log_path_, std::ios::binary);
@@ -413,7 +422,7 @@ bool Reid::embed(const uint8_t* crops, int count, std::vector<float>& out, int& 
     while (remaining > 0) {
         uint32_t response[4] = {0, 0, 0, 0};
         if (!child_.receive(response, sizeof(response))) {
-            error = "reid service exited" + child_.tail();
+            error = "reid service exited" + child_.status() + child_.tail();
             return false;
         }
         if (response[0] != kReidResponseMagic) {
@@ -505,7 +514,7 @@ bool Sam::collect(std::vector<float>& out, std::string& error) {
     outstanding_ -= 1;
     uint32_t response[4] = {0, 0, 0, 0};
     if (!child_.receive(response, sizeof(response))) {
-        error = "SAM service exited" + child_.tail();
+        error = "SAM service exited" + child_.status() + child_.tail();
         return false;
     }
     if (response[0] != kSamResponseMagic || response[1] != 1 ||
@@ -558,7 +567,7 @@ bool Hamer::pose(const float* crops, int count, std::vector<float>& out, std::st
     }
     uint32_t response[4] = {0, 0, 0, 0};
     if (!child_.receive(response, sizeof(response))) {
-        error = "HaMeR service exited" + child_.tail();
+        error = "HaMeR service exited" + child_.status() + child_.tail();
         return false;
     }
     if (response[0] != kHamerResponseMagic || response[1] != static_cast<uint32_t>(count) ||
@@ -610,7 +619,7 @@ bool Vggt::pose_encoding(const float* images, int frames, int height, int width,
     }
     uint32_t response[4] = {0, 0, 0, 0};
     if (!child_.receive(response, sizeof(response))) {
-        error = "camera service exited" + child_.tail();
+        error = "camera service exited" + child_.status() + child_.tail();
         return false;
     }
     // Both of these carry the child's own output: without it, a service that refused the request

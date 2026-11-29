@@ -38,6 +38,10 @@ public:
     bool send(const void* data, size_t size);
     bool receive(void* data, size_t size);
     std::string tail(size_t limit = 600) const;
+    // How the child died, when it has: a crash and a refusal read the same without the code, and
+    // the retarget side lost a round to exactly that (a 0xC0000005 that looked like a bare
+    // "failed:"). Empty while the child is still running.
+    std::string status() const;
     bool running() const { return process_ != nullptr; }
     const std::string& log() const { return log_path_; }
 

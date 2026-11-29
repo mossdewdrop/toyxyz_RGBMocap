@@ -439,7 +439,8 @@ RGB.Assembly = (function () {
       option.value = card.id;
       option.textContent = `${card.name || card.id} · ${t("presets.kind." + card.kind) || card.kind}` +
         (card.source_exists ? "" : " · " + t("presets.missingSource")) +
-        (card.map ? "" : " · " + t("presets.noMap"));
+        (card.map ? "" : " · " + t("presets.noMap")) +
+        (card.source_changed ? " · " + t("presets.changed") : "");
       option.disabled = !card.source_exists;
       choose.appendChild(option);
     }

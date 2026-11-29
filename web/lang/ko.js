@@ -281,6 +281,7 @@ window.RGB.I18n.register("ko", {
   "presets.none": "아직 프리셋이 없습니다",
   "presets.missingSource": "파일 없음",
   "presets.noMap": "매핑 없음",
+  "presets.changed": "이후 파일이 바뀌었습니다",
   "presets.kind.pmx": "PMX",
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",

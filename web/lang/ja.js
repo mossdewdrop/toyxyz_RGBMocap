@@ -281,6 +281,7 @@ window.RGB.I18n.register("ja", {
   "presets.none": "プリセットはまだありません",
   "presets.missingSource": "ファイルなし",
   "presets.noMap": "割り当てなし",
+  "presets.changed": "以後ファイルが変わっています",
   "presets.kind.pmx": "PMX",
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",

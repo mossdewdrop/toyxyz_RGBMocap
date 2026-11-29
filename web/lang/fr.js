@@ -281,6 +281,7 @@ window.RGB.I18n.register("fr", {
   "presets.none": "Pas encore de préréglages",
   "presets.missingSource": "fichier absent",
   "presets.noMap": "sans table",
+  "presets.changed": "fichier modifié depuis",
   "presets.kind.pmx": "PMX",
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",

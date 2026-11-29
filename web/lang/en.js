@@ -176,6 +176,7 @@ window.RGB.I18n.register("en", {
   "presets.none": "No presets yet",
   "presets.missingSource": "file missing",
   "presets.noMap": "no map",
+  "presets.changed": "file has changed since",
   "presets.kind.pmx": "PMX",
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",

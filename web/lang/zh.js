@@ -281,6 +281,7 @@ window.RGB.I18n.register("zh", {
   "presets.none": "还没有预设",
   "presets.missingSource": "文件缺失",
   "presets.noMap": "无映射",
+  "presets.changed": "文件此后已改动",
   "presets.kind.pmx": "PMX",
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",
