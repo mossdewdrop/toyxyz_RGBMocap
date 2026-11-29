@@ -22,6 +22,10 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from check_workspace_cpp import browser, dump  # noqa: E402
+
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 PORT = 8881
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
@@ -201,6 +205,19 @@ def main() -> int:
         ok.append(colour_ok)
         print(f"  person colour: status={status} stored={colour} bad={bad_status} -> "
               f"{'OK' if colour_ok else 'FAIL'}")
+
+        # Retiring a project asks twice, and the first click has to be the arm: a regression
+        # that made it the deletion would destroy somebody's work on one click, and nothing else
+        # in the suite drives that button.
+        executable = browser()
+        if executable is None:
+            print("  no browser installed: the retire button was not driven")
+        else:
+            page = dump(executable, f"http://127.0.0.1:{PORT}/?project=demo&selftest=retire")
+            armed = "retire-selftest: ok" in page and "js-errors" not in page
+            ok.append(armed)
+            print(f"  retiring asks twice and the first click only arms "
+                  f"-> {'OK' if armed else 'FAIL'}")
 
         # The browser asks for this on its own; answering it is what keeps a swallowed 404
         # visible in the console instead of buried under a noise line.

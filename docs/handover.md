@@ -794,7 +794,11 @@ the checks that promise them.
   `projects/.trash/<id>-<stamp>` and `DELETE .../characters/<name>` moves a character to
   `characters/.trash/<name>-<stamp>`, so a mis-click is recoverable. **Nothing prunes those
   folders** — they grow, and clearing them is a decision for whoever owns the projects. Every
-  destructive action in the page asks twice (project, character, card) instead of once.
+  destructive action in the page asks twice (project, character, card) instead of once. The card's
+  removal is driven by the assembly selftest (`removed=`), and project retirement by
+  `?selftest=retire` in `check_project_admin_cpp.py`, which clicks once, asserts the button armed
+  and the project is still on the server, and never clicks again. Character removal has the same
+  two-step code and no browser gate; it is the one left.
 
 
 - **The card is 8 GiB.** SAM (5.3 GiB) and VGGT (5.7 GiB) do not both fit; the pipeline loads

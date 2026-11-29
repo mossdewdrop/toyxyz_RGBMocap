@@ -886,6 +886,7 @@
           // work, and it was the only destructive action with no confirmation at all.
           const retire = document.createElement("button");
           retire.className = "button small";
+          retire.dataset.project = project.id;
           retire.textContent = t("dialog.openProject.retire");
           retire.title = t("dialog.openProject.retireNote");
           let armed = false;
@@ -2506,6 +2507,35 @@
     });
   }
 
+  // Headless check: retiring a project asks twice, and the first click must be the one that
+  // only arms it. The second click is never made here — this asserts the guard, not the deletion.
+  async function retireSelftest() {
+    const id = state.projectId;
+    openProjectDialog();
+    let button = null;
+    for (let attempt = 0; attempt < 20 && !button; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      button = document.querySelector(`button[data-project="${id}"]`);
+    }
+    let armed = false;
+    if (button) {
+      button.click();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      armed = button.classList.contains("armed");
+    }
+    let kept = false;
+    try {
+      const answer = await RGB.Api.get(`${RGB.Api.projectPath(id)}`);
+      kept = Boolean(answer && answer.id === id);
+    } catch (problem) {
+      kept = false;
+    }
+    const ok = Boolean(button) && armed && kept;
+    const label = `retire-selftest: ${ok ? "ok" : "fail"} armed=${armed} kept=${kept}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
   // Headless check: a sidebar button that asks for one stage on its own. The stages need
   // models this fixture does not carry, and nothing else proves the click reaches the route,
   // so the request it makes is what gets recorded.
@@ -2665,6 +2695,7 @@
     else if (initial && selftest === "assembly") await assemblySelftest();
     else if (initial && selftest === "face") await faceSelftest();
     else if (initial && selftest === "hands") await handsSelftest();
+    else if (initial && selftest === "retire") await retireSelftest();
     else if (initial && selftest === "vmd") await vmdSelftest();
     else if (initial && selftest === "timeline") await timelineSelftest();
     else if (initial && selftest === "upload") await uploadSelftest();
