@@ -138,6 +138,8 @@ window.RGB.I18n.register("de", {
   "sidebar.analyze": "2D analysieren",
   "sidebar.reconstruct": "3D rekonstruieren",
   "sidebar.preparePreview": "Vorschau vorbereiten",
+  "sidebar.runFace": "Gesicht erneut",
+  "note.faceStage": "Führt die Gesichtsstufe über die Tracking-Tabelle aus; der Bewegungscache bleibt unberührt",
   "sidebar.cancelJob": "Auftrag abbrechen",
 
   "footer.console": "Konsole",

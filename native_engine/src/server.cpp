@@ -2615,6 +2615,10 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                                 "--out", out_text + "/face_params.npz"},
                                true);
             }
+            // A face-only job is this stage and nothing else: it reads the tracking table
+            // and writes `face_params.npz`, which no later stage consumes until an export
+            // asks for it, so the motion chain must not be re-entered.
+            if (start == "face") continue;
             // The optional finger pass runs on the prediction the SAM hand boxes
             // belong to, so it follows the motion stage and precedes correction.
             if (ok && (start == "people" || start == "flowhmr" || start == "hands")) {
@@ -2652,6 +2656,10 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             target.prediction = prediction;
             cast.push_back(std::move(target));
         }
+
+        // A face-only job ends with the stage it asked for: the delivered take is left
+        // exactly as it was, down to the scene camera it was solved against.
+        if (start == "face") return ok;
 
         // Publish the scene camera the way the reference keeps it on disk: the take
         // record at the root and the scene record beside it. Nothing reads them back

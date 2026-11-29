@@ -138,6 +138,8 @@ window.RGB.I18n.register("it", {
   "sidebar.analyze": "Analisi 2D",
   "sidebar.reconstruct": "Ricostruisci 3D",
   "sidebar.preparePreview": "Prepara anteprima",
+  "sidebar.runFace": "Riesegui volto",
+  "note.faceStage": "Esegue lo stadio volto sulla tabella di tracciamento; la cache del movimento resta intatta",
   "sidebar.cancelJob": "Annulla attività",
 
   "footer.console": "Console",

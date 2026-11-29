@@ -108,6 +108,9 @@ RGB.Sidebar = (function () {
     document.getElementById("action-reconstruct").addEventListener("click", () => {
       if (state.callbacks.reconstruct) state.callbacks.reconstruct();
     });
+    document.getElementById("action-face").addEventListener("click", () => {
+      if (state.callbacks.runFace) state.callbacks.runFace();
+    });
     document.getElementById("action-prepare-preview").addEventListener("click", () => {
       if (state.callbacks.preparePreview) state.callbacks.preparePreview();
     });

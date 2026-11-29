@@ -138,6 +138,8 @@ window.RGB.I18n.register("ko", {
   "sidebar.analyze": "2D 분석",
   "sidebar.reconstruct": "3D 재구성",
   "sidebar.preparePreview": "미리보기 준비",
+  "sidebar.runFace": "얼굴 다시 실행",
+  "note.faceStage": "추적 표에 대해 얼굴 단계만 실행합니다. 모션 캐시는 그대로입니다",
   "sidebar.cancelJob": "작업 취소",
 
   "footer.console": "콘솔",

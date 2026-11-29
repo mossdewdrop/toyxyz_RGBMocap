@@ -138,6 +138,8 @@ window.RGB.I18n.register("en", {
   "sidebar.analyze": "Analyze 2D",
   "sidebar.reconstruct": "Reconstruct 3D",
   "sidebar.preparePreview": "Prepare Preview",
+  "sidebar.runFace": "Re-run Face",
+  "note.faceStage": "Runs the face stage over the tracking table; the motion cache is untouched",
   "sidebar.cancelJob": "Cancel Job",
 
   "footer.console": "Console",

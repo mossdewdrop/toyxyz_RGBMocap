@@ -2468,6 +2468,9 @@
         reconstruct: () => startJob("people"),
         applyCorrection: () => startJob("correct"),
         preparePreview: () => startJob("export"),
+        // The face stage reads the tracking table and nothing else, so it can run on its own
+        // without invalidating the motion cache.
+        runFace: () => startJob("face"),
         cancel: cancelJob,
         modelManager: modelManagerDialog,
       },

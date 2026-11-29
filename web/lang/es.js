@@ -138,6 +138,8 @@ window.RGB.I18n.register("es", {
   "sidebar.analyze": "Analizar 2D",
   "sidebar.reconstruct": "Reconstruir 3D",
   "sidebar.preparePreview": "Preparar vista previa",
+  "sidebar.runFace": "Repetir rostro",
+  "note.faceStage": "Ejecuta la etapa facial sobre la tabla de seguimiento; la caché de movimiento no se toca",
   "sidebar.cancelJob": "Cancelar tarea",
 
   "footer.console": "Consola",

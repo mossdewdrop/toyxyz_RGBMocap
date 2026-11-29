@@ -138,6 +138,8 @@ window.RGB.I18n.register("zh", {
   "sidebar.analyze": "2D 分析",
   "sidebar.reconstruct": "重建 3D",
   "sidebar.preparePreview": "准备预览",
+  "sidebar.runFace": "重跑人脸",
+  "note.faceStage": "只针对跟踪表重跑人脸阶段，动作缓存不受影响",
   "sidebar.cancelJob": "取消任务",
 
   "footer.console": "控制台",

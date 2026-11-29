@@ -138,6 +138,8 @@ window.RGB.I18n.register("ja", {
   "sidebar.analyze": "2D 解析",
   "sidebar.reconstruct": "3D 再構築",
   "sidebar.preparePreview": "プレビューを準備",
+  "sidebar.runFace": "顔をもう一度",
+  "note.faceStage": "トラッキング表に対して顔ステージだけを実行します。モーションのキャッシュはそのままです",
   "sidebar.cancelJob": "ジョブを中止",
 
   "footer.console": "コンソール",

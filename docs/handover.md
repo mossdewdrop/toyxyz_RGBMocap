@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (108 at handover)
+check.cmd                                   :: every check (109 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -50,7 +50,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **108 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **109 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote).
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
@@ -340,6 +340,20 @@ The old contract check had to be corrected with it: it asserted "the landmarker 
 on a clip that holds none, and passed only because presence was misread. It now asserts the
 honest contract for such a clip — a well-formed three-state mask, and every parameter neutral
 when nothing was found.
+
+### The face stage runs as a job of its own, and the page says so
+
+`POST /api/jobs {from: "face"}` had always been accepted, and nothing watched it. It exists
+because the face stage reads the tracking table and never the motion cache, so a project whose
+`face_params.npz` predates a fix can get new ones without paying for the whole reconstruction.
+Two things were wrong and `check_face_job_cpp.py` now gates both. The page offered no action, so
+the route was unreachable in practice: `#action-face` sits beside Prepare Preview, and its label
+and note exist in all eight locales. And the job did not stop at the stage it named — it fell
+through placement, correction and export, which on a project that keeps no motion failed the job
+after the stage had succeeded. A `start == "face"` job now leaves the per-person loop and returns
+before the scene camera is published; the check asserts the delivered BVH is *byte-identical*
+afterwards rather than merely present. A project with no tracking table is refused with the same
+409 "run the people stage first" that `flowhmr` gives, not a failure from inside the stage.
 
 ### VMD export exists, measured against a real PMX rig
 
