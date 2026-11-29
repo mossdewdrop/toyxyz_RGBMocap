@@ -157,6 +157,8 @@ window.RGB.I18n.register("ja", {
   "dialog.openProject.empty": "プロジェクトがありません。「ファイル ▸ 動画を開く…」から作成してください。",
   "dialog.openProject.open": "開く",
   "dialog.openProject.retire": "退避",
+  "dialog.openProject.retireConfirm": "このプロジェクトを退避しますか？",
+  "dialog.openProject.retireNote": "projects/.trash に移動します。このフォルダは自動では消えません",
   "dialog.openProject.take": "テイク",
   "dialog.saveAs": "プロジェクトを別名で保存 — 新しいフォルダー",
   "dialog.saveAs.name": "新しいフォルダー名",

@@ -692,6 +692,13 @@ the checks that promise them.
 
 ## Environment facts worth knowing
 
+- **Nothing is deleted, it is retired.** `DELETE /api/projects/<id>` moves a project to
+  `projects/.trash/<id>-<stamp>` and `DELETE .../characters/<name>` moves a character to
+  `characters/.trash/<name>-<stamp>`, so a mis-click is recoverable. **Nothing prunes those
+  folders** — they grow, and clearing them is a decision for whoever owns the projects. Every
+  destructive action in the page asks twice (project, character, card) instead of once.
+
+
 - **The card is 8 GiB.** SAM (5.3 GiB) and VGGT (5.7 GiB) do not both fit; the pipeline loads
   them one after the other. Watch for provider fallbacks under pressure.
 - **System RAM is a second, quieter constraint.** The machine has 64 GiB, but

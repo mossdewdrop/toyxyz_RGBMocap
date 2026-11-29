@@ -157,6 +157,8 @@ window.RGB.I18n.register("fr", {
   "dialog.openProject.empty": "Aucun projet. Utilisez Fichier ▸ Ouvrir une vidéo…",
   "dialog.openProject.open": "Ouvrir",
   "dialog.openProject.retire": "Retirer",
+  "dialog.openProject.retireConfirm": "Retirer ce projet ?",
+  "dialog.openProject.retireNote": "Le déplace vers projects/.trash ; rien ne vide ce dossier",
   "dialog.openProject.take": "prise",
   "dialog.saveAs": "Enregistrer le projet sous — nouveau dossier",
   "dialog.saveAs.name": "Nom du nouveau dossier",

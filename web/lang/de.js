@@ -157,6 +157,8 @@ window.RGB.I18n.register("de", {
   "dialog.openProject.empty": "Noch keine Projekte. Datei ▸ Video öffnen… verwenden.",
   "dialog.openProject.open": "Öffnen",
   "dialog.openProject.retire": "Ausmustern",
+  "dialog.openProject.retireConfirm": "Dieses Projekt zurückziehen?",
+  "dialog.openProject.retireNote": "Verschiebt es nach projects/.trash; nichts räumt den Ordner auf",
   "dialog.openProject.take": "Take",
   "dialog.saveAs": "Projekt speichern unter — neuer Ordner",
   "dialog.saveAs.name": "Name des neuen Ordners",

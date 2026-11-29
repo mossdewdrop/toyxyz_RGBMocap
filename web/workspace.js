@@ -882,10 +882,20 @@
             openProject(project.id);
           });
           row.appendChild(label);
+          // Two steps: retiring a project is the biggest thing this page can do to somebody's
+          // work, and it was the only destructive action with no confirmation at all.
           const retire = document.createElement("button");
           retire.className = "button small";
           retire.textContent = t("dialog.openProject.retire");
+          retire.title = t("dialog.openProject.retireNote");
+          let armed = false;
           retire.addEventListener("click", async () => {
+            if (!armed) {
+              armed = true;
+              retire.classList.add("armed");
+              retire.textContent = t("dialog.openProject.retireConfirm");
+              return;
+            }
             try {
               await api.del(api.projectPath(project.id));
               shell.setStatus("message.retired", "ok");

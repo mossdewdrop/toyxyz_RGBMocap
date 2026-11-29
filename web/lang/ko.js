@@ -157,6 +157,8 @@ window.RGB.I18n.register("ko", {
   "dialog.openProject.empty": "프로젝트가 없습니다. 파일 ▸ 동영상 열기… 를 사용하세요.",
   "dialog.openProject.open": "열기",
   "dialog.openProject.retire": "보관",
+  "dialog.openProject.retireConfirm": "이 프로젝트를 보관할까요?",
+  "dialog.openProject.retireNote": "projects/.trash로 옮깁니다. 이 폴더는 자동으로 비워지지 않습니다",
   "dialog.openProject.take": "테이크",
   "dialog.saveAs": "프로젝트 다른 이름으로 저장 — 새 폴더",
   "dialog.saveAs.name": "새 폴더 이름",

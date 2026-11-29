@@ -157,6 +157,8 @@ window.RGB.I18n.register("zh", {
   "dialog.openProject.empty": "还没有工程。用「文件 ▸ 打开视频…」。",
   "dialog.openProject.open": "打开",
   "dialog.openProject.retire": "移除",
+  "dialog.openProject.retireConfirm": "确认退掉这个项目？",
+  "dialog.openProject.retireNote": "移到 projects/.trash；该目录不会被自动清理",
   "dialog.openProject.take": "取段",
   "dialog.saveAs": "工程另存为 — 新建目录",
   "dialog.saveAs.name": "新目录名称",
