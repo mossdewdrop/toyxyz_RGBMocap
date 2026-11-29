@@ -833,7 +833,15 @@ the checks that promise them.
   packaging regression. It is not: the `log tail:` line under it names the holders (measured
   once: msedge 9.4 GiB, the chain's own `sam_service` 7.9 GiB, VS Code 4.2, Blender 2.8). Read
   that line before believing the artifact list, and re-run when the machine is quiet.
-- **Model downloads go through a mirror by default.** `huggingface_endpoint()` honours
+- **The SMPL-X model is in the reference tree, not this one.** This tree installs
+  `models/body_models/smplh` only; `E:	oyxyz_RGBMocap\modelsody_models` carries `smplx`
+  (and `mano`). Two checks reach for it there by the same relative path when their own tree lacks
+  it — `check_smpl_cpp.py` (whose SMPL-X half used to skip, and now proves the C++ forward against
+  `mocap/smpl_numpy.py` to **0.000e+00** over 55 joints, 10475 vertices and 400 shape coefficients)
+  and `check_sole_geometry_cpp.py` (whose invariants need only the file). Both skip cleanly when
+  neither tree has it.
+
+ `huggingface_endpoint()` honours
   `HF_ENDPOINT` and otherwise returns `https://hf-mirror.com`, because direct Hugging Face access is
   not available on every network here. `GET /api/models` reports the resolved value as
   `hf_endpoint`, and `check_models_cpp.py` asserts both halves — the default, and an override

@@ -72,16 +72,38 @@ def run_model(name: str, model_path: Path) -> int:
     return failures
 
 
-def main() -> int:
+def locate(key: str) -> Path | None:
+    """This tree's model for `key`, or the same file in the reference tree beside it.
+
+    The application's models live in `E:	oyxyz_RGBMocap` and this tree installs only SMPL-H, so
+    the SMPL-X half of this check skipped on every run — a skipping gate reads as a pass. The
+    reference it is compared against (`mocap/smpl_numpy.py`) is numpy, not torch, so the file is
+    the only thing that was missing.
+    """
     from mocap.models import BY_KEY
 
+    entry = BY_KEY.get(key)
+    if entry is None:
+        return None
+    path = Path(entry.path)
+    if path.is_file():
+        return path
+    try:
+        relative = path.relative_to(ROOT / "models" / "body_models")
+    except ValueError:
+        return None
+    beside = Path("E:/toyxyz_RGBMocap/models/body_models") / relative
+    return beside if beside.is_file() else None
+
+
+def main() -> int:
     failures = 0
     for key in ("smplh", "smplx"):
-        entry = BY_KEY.get(key)
-        if entry is None or not Path(entry.path).is_file():
-            print(f"  {key}: model not installed, skipped")
+        chosen = locate(key)
+        if chosen is None:
+            print(f"  {key}: model not installed in this tree or the reference one, skipped")
             continue
-        failures += run_model(key, Path(entry.path))
+        failures += run_model(key, chosen)
     print("OK" if not failures else "FAIL")
     return 1 if failures else 0
 
