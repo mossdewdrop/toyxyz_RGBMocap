@@ -27,6 +27,9 @@ check.cmd check_fbx_cpp.py                   :: one check
 - Give `check.cmd` an **absolute path**, and do not rely on the working directory: from the
   wrong place it exits 0 without running anything, which reads as a pass.
 - Scratch goes to `.tmp\` (disposable). The suite copies the recorded project into `projects\`.
+  That is for the *checks*, which build clips and workspaces: when the application runs, the only
+  thing it puts in the system temp is a service log per pool (`rgbmocap_*_cpp.log`, kilobytes), and
+  everything heavy goes to the project or the root it was started with.`.replace(chr(92) + "`", "`")
 - The checks read executables from `native_engine\build_gpu\Release\`, so a build is required
   before the suite means anything.
 - **The suite owns the machine; do not run anything else beside it.** This was learned twice
