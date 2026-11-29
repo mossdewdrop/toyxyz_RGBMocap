@@ -754,6 +754,89 @@ contract does not depend on the answer.
    gap closes, yaw sign follows the head turn, a synthetic occlusion yields
    `held` then neutral at the start of the clip, and strength/neutral 0 returns
    the rest values.
+5. `check_face_c1c_cpp.py` — C1c, below: the parameter *values* on a real frontal
+   close-up, not just the artifact contract. **Green since the 2026-11-29 repair** (five defects in `face_track`; see D.6).
+
+### C1c: the value gate, measured (2026-11-29)
+
+Until now the face stage was gated on contract, never on values, because the
+tree's only face clip was a screen recording of the application's own window
+(MediaPipe finds no face in it). A half-body close-up was supplied on 2026-11-29
+(`U:\toyxyz_RGBMocap\example_data\halfbody\video.mp4`: 2048×1080, 203 frames at
+30 fps, a frontal face 355 px wide, measured with OpenCV's Haar detector over
+five sampled frames). `check_face_c1c_cpp.py` builds the minimal project
+`face_track` reads — `project.json` with only `frames`, `fps` and a
+`person_frames` take window, the clip as `input.mp4`, and
+`people/person_0001/tracking.npz` boxes; no `project.json` width/height and no
+`K` are needed — runs the stage, prints one row per frame of the gated channels,
+and gates the numbers.
+
+**Measured 2026-11-29 — the first run was red on every value gate, and the numbers were the
+evidence.** Before the repair (kept, because it is what directed it):
+
+| Gate | Measured (before) | Limit | Result |
+|---|---|---|---|
+| fixture is a close-up | frontal face 355 px wide | >= 200 px | OK |
+| detector finds the face | 203/203 frames, best confidence 0.97 | >= 95% | OK |
+| landmarker returns a sample | 198/203 tracked, 5 held | >= 90% | OK |
+| parameters finite and in range | all 24 finite, ratios -1..1.5, angles <= 180 | - | OK |
+| gated channels vary | none constant | - | OK |
+| jaw responds | `jaw_open` spans 1.02 | >= 0.15 | OK |
+| blink is brief | closed (> 0.7) on 89% of frames, longest run 65 | <= 25%, run <= 20 | **FAIL** |
+| head pose stays frontal | 6% of frames within 60 deg, yaw -101..155, pitch -76..13, roll -157..3 | 95% within 60 deg | **FAIL** |
+
+Five defects came out of following those two failures into `face_track`, each fixed and
+commented where it lives:
+
+1. **Output selection was dead code.** Both graphs declare dynamic dimensions (`-1,1,1,1434`,
+   `-1,1,1,1`, `-1,1`, and the detector's `-1,896,16`), so an element count read from
+   `GetOutputTypeInfo` is *negative* and every "find the output by element count" test fell
+   through to its default. Presence was therefore read from whichever output sat at the
+   default index — on this clip a value near 114, against a logit that lives near 0 and sits
+   at -24 on a background crop. Counts are now taken from the tensors a run returns. This is
+   also why the detector never produced a box on any clip.
+2. **The landmarker's input range.** Fed raw 0..255, 22% of the returned landmarks fall inside
+   the crop the model was shown; fed `(x - 127.5)/127.5` — the range it was trained on — 89%
+   do. The stage shipped 0..255 because that is what the face-less mannequin clip preferred.
+3. **The landmark axis order.** Read as `(x, depth, y-up)` the eyes come out level with the
+   mouth; read as MediaPipe's `(x, y, z)` they sit 120 px above it on a 350 px face.
+4. **The head basis was mirrored.** `head_frame` built "right" from whichever eye group the
+   index list happened to start with, so a frontal face read as turned 180 degrees with its
+   roll flipped. It is now resolved by image x, as `compute` already did.
+5. **The detector's anchors.** MediaPipe's face detector sets `fixed_anchor_size` (every anchor
+   is the whole 128 px input); the stage used the SSD-style per-layer size, leaving the box
+   ~20% small.
+
+After the repair the same check reports, on the same clip:
+
+| Gate | Measured (after) | Limit |
+|---|---|---|
+| detector finds the face | 203/203 frames, best confidence 0.97 | >= 95% |
+| landmarker returns a sample | 203/203 tracked, 0 held | >= 90% |
+| blink is brief | closed on 15% of frames, longest run 6 | <= 25%, run <= 20 |
+| head pose stays frontal | 100% within 60 deg (yaw -12..7, pitch -21..4, roll -8..2) | 95% within 60 deg |
+| jaw responds | `jaw_open` spans 0.86 | >= 0.15 |
+| squint | varies on both eyes | non-constant |
+| deterministic | byte-identical on a re-run | - |
+
+Two things the repair deliberately did not settle, recorded rather than papered over:
+
+- **The detector's decode is still a cell off on this conversion.** The anchor whose box
+  explains the Haar face is 114-146, while the score's argmax picks 724 — and no permutation of
+  the anchor grid tried here explains the gap. So the stage no longer *depends* on the box: the
+  detector's crop and the reference's own body square are both offered to the landmarker, and
+  its presence logit decides, which is the one judge measured to be right on both a face (93)
+  and a background crop (-24). The box remains a better initialiser than nothing.
+- **Squint and blink are the same measurement from 478 landmarks.** `squint` is now the
+  narrowing that is *not* a blink — narrowing times `(1 - blink)`, peaking at a half-shut eye.
+  That is a convention, not a trained distinction; the blendshape head (`face_blendshapes.onnx`)
+  is still not run.
+
+**Still unverifiable here.** Iris/gaze (landmarks 468/473) and the blendshape head remain
+unverified on a real face, and the blink channel is gated on being *brief* rather than on
+correlating with an independent eye measurement (r = +0.08 before the repair, not re-measured
+since — that assertion is the next one worth adding). A profile view still yields garbage
+landmarks, so a fit residual threshold should decide `missing` rather than data.
 
 ### D.7 Risks
 
@@ -789,6 +872,7 @@ contract does not depend on the answer.
 | `check_face_params_cpp.py` | vs vendored reference over a recorded capture; three states; held is bit-identical |
 | `check_face_bones_cpp.py` | 74-bone hierarchy, neutral rest, FK round-trip, body-only file unchanged |
 | `check_face_points_cpp.py` | schema, frame alignment, LINEAR keys, clamping |
+| `check_face_c1c_cpp.py` | C1c values on a real close-up: detector/landmarker coverage, finite/in-range/varying, blink brevity, frontal head pose, jaw span. **Green since 2026-11-29** — five defects in the stage were found and fixed by it; see D.6 |
 | `check.cmd` | everything above runs with the rest |
 
 Existing gates that must stay green throughout: `check_fbx_cpp.py`,

@@ -98,7 +98,14 @@ Frame head_frame(const float* points, int count) {
     if (points == nullptr || count < kLandmarks) return frame;
     const std::array<double, 3> centreA = eye_centre(points, kEyes[0]);
     const std::array<double, 3> centreB = eye_centre(points, kEyes[1]);
-    const std::array<double, 3> across = subtract(centreA, centreB);
+    std::array<double, 3> across = subtract(centreA, centreB);
+    // Which of the two eye groups is the subject's left depends on the image, not on the
+    // order the indices happen to be listed in — `compute` resolves that by x, and the
+    // frame has to agree with it. Left unresolved, the basis came out mirrored (right
+    // pointing to -x, forward away from the camera) and a frontal face read as turned 180
+    // degrees with its roll flipped.
+    if (across[0] < 0.0)
+        for (double& value : across) value = -value;
     const double scale = length(across);
     if (!(scale > 1e-9)) return frame;
     frame.scale = scale;
@@ -149,14 +156,18 @@ bool compute(const float* points, int count, Params& out, Frame& frame, std::str
     // A resting eye sits near 0.45 of its width; below 0.3 reads as a blink.
     out.blink_left = clamp((0.45 - open_left) / 0.35, 0.0, 1.0);
     out.blink_right = clamp((0.45 - open_right) / 0.35, 0.0, 1.0);
-    // Squint raises the lower lid towards the eye's centre line.
-    const auto squint = [&](const Eye& eye) {
-        const double centre = (local(eye.upper)[1] + local(eye.lower)[1]) * 0.5;
-        const double width = std::max(eye_width(eye), 1e-6);
-        return clamp((local(eye.lower)[1] - centre) / (0.25 * width), 0.0, 1.0);
+    // The eye-narrowing channel: how far the opening has come down from the resting 0.45 of
+    // the eye's width, times the part of that narrowing which is not a blink. With 478
+    // landmarks a squint and a blink are the same measurement, so the only honest separation
+    // is by degree: a half-shut eye scores here, a shut one does not. The shipped formula
+    // took the lower lid's *signed* offset from the lid centre line, which is zero or
+    // negative in a frame whose y points up — measurably constant on the close-up's left eye.
+    const auto squint = [&](const Eye& eye, double blink) {
+        const double narrowed = clamp((0.45 - eye_open(eye)) / 0.25, 0.0, 1.0);
+        return narrowed * (1.0 - blink);
     };
-    out.squint_left = squint(left);
-    out.squint_right = squint(right);
+    out.squint_left = squint(left, out.blink_left);
+    out.squint_right = squint(right, out.blink_right);
 
     // Jaw: the inner lips separate, the chin drops and moves back.
     const std::array<double, 3> lip_upper = local(kInnerLipUpper);

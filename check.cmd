@@ -57,7 +57,9 @@ set "RGB_MOCAP_NATIVE_VGGT_MODEL=%HERE%\models\graphs\flow\vggt_pose_enc_mha.onn
 
 if not "%~1"=="" (
     "%PYTHON%" "%HERE%\native_engine\tools\%~1" %2 %3 %4 %5 %6
-    exit /b %errorlevel%
+    rem Delayed expansion: %errorlevel% is read when a block is parsed, so this
+    rem returned the code of whatever ran before the check.
+    exit /b !errorlevel!
 )
 
 set "FAILED="

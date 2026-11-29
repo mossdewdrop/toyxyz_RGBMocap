@@ -61,8 +61,10 @@ std::string read_text(const fs::path& path) {
 // landmarker's own scale, 0..255. The graph does no normalisation of its own, and a
 // [0,1) input reads as "no face" on every frame of a clip the model otherwise tracks
 // perfectly — so the scale is 255, not 1.
+// The landmarker's own input range, measured rather than assumed: 0..255 is what the
+// mannequin clip preferred and what this stage shipped with.
 void crop_square(const uint8_t* bgr, int width, int height, double left, double top,
-                 double side, float* out) {
+                 double side, double centre, double normalise, float* out) {
     const double step = side / kCrop;
     for (int row = 0; row < kCrop; ++row) {
         const double source_y = std::clamp(top + (row + 0.5) * step - 0.5, 0.0, height - 1.0);
@@ -83,7 +85,8 @@ void crop_square(const uint8_t* bgr, int width, int height, double left, double 
                 const double top_value = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
                 const double bottom_value = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
                 out[(static_cast<size_t>(row) * kCrop + column) * 3 + channel] =
-                    static_cast<float>(top_value * (1.0 - fy) + bottom_value * fy);
+                    static_cast<float>(
+                        ((top_value * (1.0 - fy) + bottom_value * fy) - centre) / normalise);
             }
         }
     }
@@ -131,7 +134,7 @@ struct Anchor {
     double size = 0.0;
 };
 
-std::vector<Anchor> face_anchors() {
+std::vector<Anchor> face_anchors(bool fixed_size) {
     constexpr double kSize = 128.0;
     constexpr double kMinScale = 0.1484375;
     constexpr double kMaxScale = 0.75;
@@ -148,7 +151,13 @@ std::vector<Anchor> face_anchors() {
                     Anchor anchor;
                     anchor.x = (column + 0.5) / cells * kSize;
                     anchor.y = (row + 0.5) / cells * kSize;
-                    anchor.size = scale * kSize;
+                    // MediaPipe's own face detector sets `fixed_anchor_size`, where every
+                    // anchor is the whole input and the predicted box carries its own
+                    // extent; the SSD-style per-layer size belongs to a generator this graph
+                    // was not converted from. Which one this conversion encodes is
+                    // measurable, and `--detector-anchors` is how — see the C1c note in
+                    // docs/camera-character-and-quality.md.
+                    anchor.size = fixed_size ? kSize : scale * kSize;
                     anchors.push_back(anchor);
                 }
             }
@@ -162,6 +171,10 @@ struct Crop {
     double top = 0.0;
     double side = 0.0;
     double score = 0.0;
+    // What the winning anchor was, and what it predicted: the only way to tell a wrong
+    // anchor layout from a wrong regressor order without guessing (`--detector-raw`).
+    int anchor = -1;
+    double raw[4] = {0.0, 0.0, 0.0, 0.0};
 };
 
 // The face the detector sees inside `square`, as a square of `margin` times the box's
@@ -169,7 +182,7 @@ struct Crop {
 // falls back to the whole body square.
 Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs,
                  const uint8_t* bgr, int width, int height, const Square& square,
-                 double centre, double normalise, double margin) {
+                 double centre, double normalise, double margin, bool fixed_anchors) {
     constexpr int kInput = 128;
     std::vector<float> input(static_cast<size_t>(kInput) * kInput * 3, 0.0f);
     const double step = square.side / kInput;
@@ -209,7 +222,10 @@ Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs
     std::vector<Ort::Value> results = detector.Run(Ort::RunOptions{nullptr}, input_ptrs,
                                                    &tensor, 1, outputs.data(), outputs.size());
     // Outputs: one regressor tensor of 896 x 16 boxes and one classifier of 896 scores,
-    // found by element count rather than by order.
+    // found by element count rather than by order — read from the tensors the run returned,
+    // because the graph declares dynamic dimensions and the type info's counts are negative
+    // (the same dead test the landmarker's outputs had, and the reason the detector never
+    // produced a box on any clip).
     const float* regressors = nullptr;
     const float* scores = nullptr;
     for (size_t index = 0; index < results.size(); ++index) {
@@ -219,7 +235,7 @@ Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs
     }
     Crop best;
     if (regressors == nullptr || scores == nullptr) return best;
-    const std::vector<Anchor> anchors = face_anchors();
+    const std::vector<Anchor> anchors = face_anchors(fixed_anchors);
     for (size_t index = 0; index < anchors.size(); ++index) {
         const double score = 1.0 / (1.0 + std::exp(-scores[index]));
         if (score <= best.score || score < 0.5) continue;
@@ -239,6 +255,8 @@ Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs
         best.top = std::clamp(at_y - best.side * 0.5, 0.0,
                               std::max(0.0, height - best.side));
         best.score = score;
+        best.anchor = static_cast<int>(index);
+        for (int axis = 0; axis < 4; ++axis) best.raw[axis] = raw[axis];
     }
     return best;
 }
@@ -249,9 +267,19 @@ int main(int argc, char** argv) {
     const std::string project_text = option(argc, argv, "--project");
     const std::string out_text = option(argc, argv, "--out");
     if (project_text.empty() || out_text.empty()) {
-        std::fprintf(stderr, "usage: face_track --project <dir> [--person 1] [--root <dir>] "
-                             "[--crop-side 0.44] [--crop-centre 0.132] --out <face_params.npz> "
-                             "[--landmarks-out <npy>] [--squares-out <npy>]\n");
+        std::fprintf(stderr,
+                     "usage: face_track --project <dir> [--person 1] [--root <dir>] "
+                     "[--crop-side 0.44] [--crop-centre 0.132] --out <face_params.npz>\n"
+                     "  the two models' conventions, each with the measured default first:\n"
+                     "    --detector-anchors fixed|scaled   anchor layout of the face detector\n"
+                     "    --detector-scale 255              feed the detector 0..255, not -1..1\n"
+                     "    --face-margin 1.5                 detector box, in face widths\n"
+                     "    --landmark-input raw|unit         feed the landmarker 0..255 or 0..1\n"
+                     "  what the run measured, for the checks:\n"
+                     "    --landmarks-out <npy>   the cloud in image space, per frame\n"
+                     "    --squares-out <npy>     the square the landmarker saw, and the score\n"
+                     "    --detector-raw <npy>    the winning anchor, its score and 4 regressors\n"
+                     "    --presence-out <npy>    every one-element output, per frame\n");
         return 2;
     }
     const fs::path project(project_text);
@@ -276,9 +304,28 @@ int main(int argc, char** argv) {
     const std::string detector_text = option(argc, argv, "--detector-scale");
     const double detector_scale = detector_text == "255" ? 255.0 : 127.5;
     const double detector_centre = detector_text == "255" ? 0.0 : 127.5;
+    // The landmarker's own input range, as `--detector-scale` is the detector's. The stage
+    // shipped feeding 0..255 because that was what the mannequin clip preferred, and on real
+    // footage it is measurably wrong: raw 0..255 leaves only 22% of the returned landmarks
+    // inside the crop the model was shown, against 89% for (x - 127.5)/127.5, which is the
+    // range the model was trained on. The flag keeps `raw` and `unit` reachable for the
+    // measurement that says so.
+    const std::string landmark_input = option(argc, argv, "--landmark-input");
+    const double landmark_centre =
+        landmark_input == "raw" ? 0.0 : (landmark_input == "unit" ? 0.0 : 127.5);
+    const double landmark_normalise =
+        landmark_input == "raw" ? 1.0 : (landmark_input == "unit" ? 255.0 : 127.5);
     const double face_margin = option(argc, argv, "--face-margin").empty()
                                    ? 1.5
                                    : std::stod(option(argc, argv, "--face-margin"));
+    // Which anchor layout the detector graph encodes. `fixed` is MediaPipe's own setting;
+    // `scaled` is the SSD-style per-layer size the code shipped with. Measured on the
+    // supplied close-up, see the C1c note.
+    const bool fixed_anchors = option(argc, argv, "--detector-anchors") != "scaled";
+    const std::string raw_text = option(argc, argv, "--detector-raw");
+    const std::string presence_text = option(argc, argv, "--presence-out");
+    std::vector<float> presence_store;
+    std::vector<float> raw_store;
 
     std::string error;
     Value state;
@@ -337,19 +384,16 @@ int main(int argc, char** argv) {
     std::vector<const char*> output_ptrs;
     for (const std::string& name : output_names) output_ptrs.push_back(name.c_str());
 
-    // The conversion emits `[N,1,1,1434]` landmarks plus a one-value presence score;
-    // the order is not part of the contract, so they are found by element count.
+    // The graph's type info declares dynamic dimensions (`-1,1,1,1434`, `-1,1,1,1`, `-1,1`),
+    // so an element count computed from it is negative and every "find the output by element
+    // count" test in this stage silently fell through to its default — which read presence
+    // from whichever output happened to sit at the default index, and read a value the model
+    // never meant as a presence (114 on a close-up, against a logit that lives near 0).
+    // Counts are taken from the tensors a run returns, which are concrete, and resolved once.
     size_t landmark_output = 0;
     size_t score_output = 1;
-    for (size_t index = 0; index < output_names.size(); ++index) {
-        const std::vector<int64_t> shape = session.GetOutputTypeInfo(index)
-                                               .GetTensorTypeAndShapeInfo()
-                                               .GetShape();
-        int64_t elements = 1;
-        for (const int64_t extent : shape) elements *= extent;
-        if (elements == face::kLandmarks * 3) landmark_output = index;
-        if (elements == 1) score_output = index;
-    }
+    std::vector<size_t> singles;
+    bool resolved = false;
 
     // The detector that finds the face inside the body square. MediaPipe's task runs it
     // for us upstream; here it is a second graph.
@@ -375,6 +419,7 @@ int main(int argc, char** argv) {
     const int width = reader.width();
     const int height = reader.height();
 
+    if (!raw_text.empty()) raw_store.assign(static_cast<size_t>(frames) * 6, 0.0f);
     const std::vector<std::string>& keys = face::names();
     std::vector<float> values(static_cast<size_t>(frames) * keys.size(), 0.0f);
     std::vector<uint8_t> valid(static_cast<size_t>(frames), 0);
@@ -410,47 +455,106 @@ int main(int argc, char** argv) {
         // a landmarker shown the body square can still succeed on a close-up clip.
         const Crop found_face = detect_face(detector, detector_ptrs, pixels.data(), width,
                                             height, body, detector_centre, detector_scale,
-                                            face_margin);
-        const Square square = found_face.score > 0.0
-                                  ? Square{found_face.left, found_face.top, found_face.side}
-                                  : body;
+                                            face_margin, fixed_anchors);
         if (found_face.score > 0.0) {
             ++detected;
             best_detection = std::max(best_detection, found_face.score);
         }
-        {
+        // The detector's face box and the reference's own body square are both candidates,
+        // and the landmarker's presence logit picks between them. The box exists because the
+        // reference's task crops to it; the square is there because this stage's detector
+        // decode lands a cell off on this conversion (measured: the anchor whose box explains
+        // the Haar face is 114-146, while the score's argmax picks 724), and the logit is the
+        // only judge here that is right on both a face and a background crop.
+        std::vector<Square> candidates{body};
+        if (found_face.score > 0.0)
+            candidates.insert(candidates.begin(),
+                              Square{found_face.left, found_face.top, found_face.side});
+
+        struct Attempt {
+            float presence = -1e30f;
+            std::vector<float> values;      // every one-element output of this run
+            std::vector<float> landmarks;
+            Square square;
+        };
+        const auto attempt = [&](const Square& candidate) {
+            Attempt out;
+            out.square = candidate;
+            crop_square(pixels.data(), width, height, candidate.left, candidate.top,
+                        candidate.side, landmark_centre, landmark_normalise, crop_input.data());
+            Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            Ort::Value input = Ort::Value::CreateTensor<float>(
+                memory, crop_input.data(), crop_input.size(), shape.data(), shape.size());
+            std::vector<Ort::Value> outputs = session.Run(
+                Ort::RunOptions{nullptr}, input_ptrs, &input, 1, output_ptrs.data(),
+                output_ptrs.size());
+            if (!resolved) {
+                singles.clear();
+                for (size_t index = 0; index < outputs.size(); ++index) {
+                    const size_t count =
+                        outputs[index].GetTensorTypeAndShapeInfo().GetElementCount();
+                    if (count == static_cast<size_t>(face::kLandmarks) * 3)
+                        landmark_output = index;
+                    if (count == 1) singles.push_back(index);
+                }
+                if (!singles.empty()) score_output = singles.front();
+                // Sized here: the number of one-element outputs is not known until a run has
+                // returned its tensors, so allocating from `singles` earlier allocated zero.
+                if (!presence_text.empty() && !singles.empty())
+                    presence_store.assign(static_cast<size_t>(frames) * singles.size(), 0.0f);
+                resolved = true;
+            }
+            out.presence = *outputs[score_output].GetTensorData<float>();
+            for (const size_t slot : singles)
+                out.values.push_back(*outputs[slot].GetTensorData<float>());
+            const float* data = outputs[landmark_output].GetTensorData<float>();
+            out.landmarks.assign(data, data + static_cast<size_t>(face::kLandmarks) * 3);
+            return out;
+        };
+
+        Attempt best;
+        for (const Square& candidate : candidates) {
+            Attempt tried = attempt(candidate);
+            if (tried.presence > best.presence) best = std::move(tried);
+        }
+        const Square& square = best.square;
+        const float* landmarks = best.landmarks.data();
+        const float presence = best.presence;
+        if (!presence_store.empty() && best.values.size() == singles.size())
+            for (size_t slot = 0; slot < singles.size(); ++slot)
+                presence_store[static_cast<size_t>(frame) * singles.size() + slot] =
+                    best.values[slot];
+        best_presence = std::max(best_presence, presence);
+        // What was measured about this frame, for the checks: the square the landmarker was
+        // finally shown and the detector's score for the box it offered, and the winning
+        // anchor with its four regressors (a wrong anchor layout shows up here first).
+        if (!square_store.empty()) {
             float* out = square_store.data() + static_cast<size_t>(frame) * 4;
             out[0] = static_cast<float>(square.left);
             out[1] = static_cast<float>(square.top);
             out[2] = static_cast<float>(square.side);
             out[3] = static_cast<float>(found_face.score);
         }
-        crop_square(pixels.data(), width, height, square.left, square.top, square.side,
-                    crop_input.data());
-
-        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        Ort::Value input = Ort::Value::CreateTensor<float>(
-            memory, crop_input.data(), crop_input.size(), shape.data(), shape.size());
-        std::vector<Ort::Value> outputs = session.Run(Ort::RunOptions{nullptr}, input_ptrs, &input,
-                                                      1, output_ptrs.data(), output_ptrs.size());
-        const float* landmarks = outputs[landmark_output].GetTensorData<float>();
-        const float presence = *outputs[score_output].GetTensorData<float>();
-        best_presence = std::max(best_presence, presence);
+        if (!raw_store.empty()) {
+            float* out = raw_store.data() + static_cast<size_t>(frame) * 6;
+            out[0] = static_cast<float>(found_face.anchor);
+            out[1] = static_cast<float>(found_face.score);
+            for (int axis = 0; axis < 4; ++axis)
+                out[2 + axis] = static_cast<float>(found_face.raw[axis]);
+        }
         const bool found = presence >= kPresence;
 
         if (found) {
             // Crop pixels -> image pixels, so the parameters are in one space even if
             // the crop moves between frames.
             //
-            // The graph emits interleaved triplets per landmark in its own axis order:
-            // channel 0 is image x, channel 1 is depth towards the camera, channel 2 is
-            // image y measured **upwards**. That reading comes from the only take in the
-            // tree, where a triplet read planar or with y in channel 1 scatters every mesh
-            // neighbourhood while this one gives a coherent ring and level eyes — but the
-            // take holds a mannequin rather than a face, so the sign stays unconfirmed
-            // until it is repeated on real frontal footage
-            // (docs/round2-flowhmr-retarget-face.md). `face::compute` wants y down and z
-            // towards the camera, so two of the three are rewritten here.
+            // Interleaved triplets, in the graph's own (x, y, z) order: x and y are the
+            // crop's image axes with y downward, z is depth. The stage used to read (x,
+            // depth, y-up) on the strength of a clip that holds no face; measured on the
+            // supplied close-up with the input range the model wants, the eyes come out
+            // level with the mouth in that reading and 120 px above it (on a 350 px face)
+            // in this one. `face::compute` wants y down and z towards the camera, so only
+            // the depth channel is rescaled here.
             const double scale = square.side / kCrop;
             std::vector<float> points(static_cast<size_t>(face::kLandmarks) * 3, 0.0f);
             for (int index = 0; index < face::kLandmarks; ++index) {
@@ -458,8 +562,14 @@ int main(int argc, char** argv) {
                 points[static_cast<size_t>(index) * 3] =
                     static_cast<float>(square.left + source[0] * scale);
                 points[static_cast<size_t>(index) * 3 + 1] =
-                    static_cast<float>(square.top - source[2] * scale);
-                points[static_cast<size_t>(index) * 3 + 2] = static_cast<float>(source[1] * scale);
+                    static_cast<float>(square.top + source[1] * scale);
+                // MediaPipe's z is smaller when closer to the camera, and `face::compute`
+                // builds its frame from `cross(up, right)`, which points *out* of the face
+                // only in a right-handed (x right, y down, z towards the camera) frame. The
+                // sign is not cosmetic: passed through unchanged, a frontal face reads as
+                // turned 180 degrees with its roll flipped.
+                points[static_cast<size_t>(index) * 3 + 2] =
+                    static_cast<float>(-source[2] * scale);
             }
             std::copy(points.begin(), points.end(),
                       landmark_store.begin() +
@@ -559,6 +669,25 @@ int main(int argc, char** argv) {
         std::memcpy(cloud.bytes.data(), landmark_store.data(),
                     landmark_store.size() * sizeof(float));
         if (!artifacts::save_npy(landmarks_text, cloud, error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    if (!presence_text.empty() && !singles.empty()) {
+        artifacts::Array table = artifacts::Array::make_f32(
+            "presence", {frames, static_cast<int64_t>(singles.size())});
+        std::memcpy(table.bytes.data(), presence_store.data(),
+                    presence_store.size() * sizeof(float));
+        if (!artifacts::save_npy(presence_text, table, error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    if (!raw_text.empty()) {
+        artifacts::Array table = artifacts::Array::make_f32(
+            "detector", {frames, static_cast<int64_t>(6)});
+        std::memcpy(table.bytes.data(), raw_store.data(), raw_store.size() * sizeof(float));
+        if (!artifacts::save_npy(raw_text, table, error)) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return 1;
         }
