@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (107 at handover)
+check.cmd                                   :: every check (108 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -50,7 +50,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **107 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **108 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote).
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
@@ -363,16 +363,27 @@ the finger:
 | root — first phalanx against the wrist | **5.9 cm** |
 | inside the finger — first phalanx to tip, complete three-bone chains | **5.6 cm** |
 | wrist-to-first-phalanx direction | 29.4 deg |
-| intra-finger segment directions (20 driven segments) | 23.6 deg |
+| intra-finger segment directions, one-to-one segments | **0.00 deg** |
+| intra-finger segment directions, segments carrying a source arc | 23.6 deg |
 | intra-finger **bends** (the relative angles) | **0.0 deg** |
 
-Two conclusions follow. First, the parts inside the finger are rigid — the relative angles are
-exact while the absolute directions are rotated by one offset, which is what a chain rotated about
-its root looks like. Second, the tips cannot meet 1.5 cm regardless: 5.6 cm survives inside
+The decomposition separates two kinds of finger segment, and only one of them can be exact. A
+character bone whose mapped source joint is that source joint's own parent takes *one* source
+segment, and it reproduces it to **0.00 deg**; a bone that has to carry a whole source arc — a
+partial chain mapped 1-2-3 onto 1-3 — has no single source direction to match, and its error is
+the source's own bend across the arc (23.6 deg at its worst frame). The finite-distance escape is
+therefore inside the *arc distribution*, not the rotation transfer, which is exact. Second, the
+tips cannot meet 1.5 cm regardless: 5.6 cm survives inside
 complete chains whose bends are exact, so the residual is the two rigs' **phalanx lengths**, and
 the reference's `refine` stage solves contact and reach, not bone proportion. B3's positional form
 is therefore the wrong criterion for a character whose bind differs; its pose form — knuckle bends
 and tip-vs-wrist direction — is what the gate asserts.
+
+The first reading of that 23.6 deg was "the chain is rigidly rotated about its root, and the
+derivation that says each segment should be exact must be wrong". It was not: splitting the
+segments by whether their two ends are adjacent *on the source* showed every one-to-one segment at
+0.00 deg and every arc-carrying one at the arc's bend, so the derivation stands and the number
+belongs to the arc. The check now reports the two separately and gates only the exact one.
 
 **One candidate was then built, measured and dropped.** `--aim-tip` aligned each finger's chain
 root to the source's *fingertip* instead of its first phalanx: a rotation on a bone carries its
@@ -643,6 +654,13 @@ one-sided blink still shows, and a weight above 1 clamps to 1. A morph the model
 skipped and counted rather than written, because a name MMD unknown is a track that loads and
 animates nothing. Measured on the supplied PMX: 9 of 9 morphs present, 203 frames of `face_track`
 output written as 1827 keys.
+
+**And it is reachable from the application.** `POST /api/projects/<id>/vmd` writes `motion.vmd`
+from the project's own take — with the expression track when `face_params.npz` is there and the
+`face` flag is on — leaves a receipt naming the PMX, and serves the file. The export dialog has a
+PMX field and a button for it. `check_vmd_route_cpp.py` drives the route, and its last case runs
+**`face_track` over the close-up and exports that**: 1827 morph keys for 203 frames whose まばたき
+weights follow the channel, which is the only place the two stages are exercised together.
 
 Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction,
 ±Z handedness and whether the expressions read as intended are unverified; the PMX's grants are

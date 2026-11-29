@@ -3741,6 +3741,10 @@ Response route(const fs::path& root, const std::string& method,
         path.rfind("/api/projects/", 0) == 0 && path.size() > export_suffix.size() &&
         path.compare(path.size() - export_suffix.size(), export_suffix.size(), export_suffix) ==
             0;
+    const std::string vmd_suffix = "/vmd";
+    const bool vmd_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > vmd_suffix.size() &&
+        path.compare(path.size() - vmd_suffix.size(), vmd_suffix.size(), vmd_suffix) == 0;
     const std::string hands_suffix = "/hands";
     const bool hands_route =
         path.rfind("/api/projects/", 0) == 0 && path.size() > hands_suffix.size() &&
@@ -3769,7 +3773,7 @@ Response route(const fs::path& root, const std::string& method,
     if (method == "POST" && path != "/api/jobs" && path != "/api/models" &&
         path != "/api/presets" && path.rfind("/api/presets/", 0) != 0 &&
         path != "/api/settings" && path != "/api/shutdown" &&
-        !person_route && !take_route && !contacts_route &&
+        !person_route && !take_route && !contacts_route && !vmd_route &&
         !correction_route && !export_route && !copy_route && !open_route && !hands_route &&
         !preview_route && !trim_route && !options_route && !workspace_route)
         return error_response(405, "method not allowed");
@@ -3832,6 +3836,7 @@ Response route(const fs::path& root, const std::string& method,
     static const Served kServed[] = {
         {"motion.bvh", "application/octet-stream", true},
         {"motion.fbx", "application/octet-stream", true},
+        {"motion.vmd", "application/octet-stream", true},
         {"motion_mesh.json", "application/json; charset=utf-8", false},
         {"motion_vertices.f32", "application/octet-stream", false},
         {"motion_faces.u32", "application/octet-stream", false},
@@ -4790,6 +4795,89 @@ Response route(const fs::path& root, const std::string& method,
     }
     // `GET /api/projects/<ref>` is the detail view and the last project route, so
     // the more specific ones above win; `<ref>` may be `<id>/takes/<window>`.
+    // -- the MMD deliverable ------------------------------------------------------------
+    // The VMD writer is a tool; this is how a project reaches it. Its inputs are both already
+    // in the project: the delivered take and, when the face stage has run, its parameters. The
+    // character format's own caveats — MMD itself has never been run here, so facing and the
+    // +/-Z handedness are unverified — belong to the file, not to this route, and are recorded
+    // in the receipt so a reader of the project can see what was produced and from what.
+    if (vmd_route) {
+        std::string error;
+        const std::string id = path.substr(14, path.size() - 14 - vmd_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        const fs::path take = folder / "motion.bvh";
+        const fs::path receipt_path = folder / "vmd.json";
+        if (method == "GET") {
+            bool stored = false;
+            Value receipt;
+            if (!project::read_json(receipt_path.generic_string(), stored, receipt, error) ||
+                !stored || !receipt.is_object())
+                return error_response(404, "no vmd yet");
+            receipt.set("exists", Value(fs::is_regular_file(folder / "motion.vmd", code)));
+            return json_response(std::move(receipt));
+        }
+        if (method != "POST") return error_response(405, "GET or POST");
+        if (!fs::is_regular_file(take, code))
+            return error_response(400, "no delivered motion at " + take.generic_string());
+        Value request;
+        std::string parse_error;
+        if (!Value::parse(body, request, parse_error) || !request.is_object())
+            return error_response(400, "invalid json");
+        bool face = true;
+        bool label = true;
+        for (const auto& member : request.members()) {
+            if (member.first != "pmx" && member.first != "face" && member.first != "label")
+                return error_response(400, "unknown option " + member.first);
+            if (member.first == "pmx") continue;
+            if (!member.second.is_bool())
+                return error_response(400, member.first + " must be true or false");
+            (member.first == "face" ? face : label) = member.second.boolean();
+        }
+        const Value* pmx_value = request.find("pmx");
+        if (pmx_value == nullptr || !pmx_value->is_string())
+            return error_response(400, "pmx must be the path of a PMX file on the server");
+        const fs::path pmx(pmx_value->text());
+        if (!fs::is_regular_file(pmx, code))
+            return error_response(400, "no such file on the server: " + pmx_value->text());
+        const fs::path face_path = folder / "face_params.npz";
+        const bool have_face = face && fs::is_regular_file(face_path, code);
+        const fs::path out = folder / "motion.vmd";
+        std::vector<std::string> arguments{"--pmx", pmx.generic_string(),
+                                           "--take", take.generic_string(),
+                                           "--out", out.generic_string(), "--quiet"};
+        if (label) arguments.insert(arguments.end(), {"--label", id});
+        if (have_face) arguments.insert(arguments.end(), {"--face", face_path.generic_string()});
+        const fs::path log = folder / "log" / "vmd_export.log";
+        fs::create_directories(log.parent_path(), code);
+        void* process = nullptr;
+        if (!spawn_logged((root / "engine" / platform::exe("vmd_export")).generic_string(),
+                          arguments, log, false, process, error))
+            return error_response(500, error);
+        platform::wait(process, -1);
+        const int status = platform::exit_code(process);
+        platform::close_handle(process);
+        if (status != 0)
+            return error_response(500, "the VMD export failed; see " + log.generic_string());
+        Value receipt = Value::object();
+        receipt.set("pmx", Value(pmx.generic_string()));
+        receipt.set("face", Value(have_face));
+        receipt.set("label", Value(label ? id : std::string{}));
+        Value written = Value::array();
+        project::Stat stat;
+        if (project::file_stat(out.generic_string(), stat)) {
+            written.push(Value(stat.size));
+            written.push(Value(stat.modified));
+        }
+        receipt.set("vmd_stat", std::move(written));
+        if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
+            return error_response(500, error);
+        receipt.set("exists", Value(true));
+        log_line("vmd written: " + out.generic_string());
+        return json_response(std::move(receipt));
+    }
+
     if (path.rfind("/api/projects/", 0) == 0) {
         const std::string id = path.substr(14);
         const fs::path folder = project_folder(root, id);

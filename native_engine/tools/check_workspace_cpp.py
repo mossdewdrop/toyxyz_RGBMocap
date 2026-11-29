@@ -186,7 +186,8 @@ def main() -> int:
         # and opens the two Blender-only options for the project format.
         exported = dump(executable, f"http://127.0.0.1:{PORT}/?project=demo&selftest=export")
         export_report = re.search(r"export-selftest: (ok|fail) bvh=(\w+) fbx=(\w+) "
-                                  r"blend=(\w+) blenderOff=(\w+) profileOff=(\w+) back=(\w+)",
+                                  r"blend=(\w+) blenderOff=(\w+) profileOff=(\w+) back=(\w+) "
+                                  r"vmd=(\w+)/(\w+)",
                                   exported)
         export_ok = export_report is not None and export_report.group(1) == "ok"
         ok.append(export_ok)

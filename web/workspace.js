@@ -1001,6 +1001,45 @@
         scene.title = t("dialog.export.sceneNote");
         row("dialog.export.scene", scene);
 
+        // The MMD deliverable. It needs a PMX on the server, which the operator types; the
+        // take is the project's own and the expression track comes from the face stage when it
+        // has run, so this button adds a format rather than a separate export.
+        const pmx = document.createElement("input");
+        pmx.type = "text";
+        pmx.className = "wide";
+        pmx.id = "export-pmx";
+        pmx.placeholder = t("dialog.export.pmxHint");
+        row("dialog.export.pmx", pmx);
+        const vmdRow = document.createElement("div");
+        vmdRow.className = "side-row";
+        const vmdButton = document.createElement("button");
+        vmdButton.type = "button";
+        vmdButton.className = "button";
+        vmdButton.id = "export-vmd";
+        vmdButton.textContent = t("dialog.export.vmd");
+        vmdButton.title = t("dialog.export.vmdNote");
+        const vmdStatus = document.createElement("span");
+        vmdStatus.className = "panel-note";
+        vmdStatus.id = "export-vmd-status";
+        vmdButton.addEventListener("click", async () => {
+          const path = pmx.value.trim();
+          if (!path) {
+            vmdStatus.textContent = t("dialog.export.pmxHint");
+            return;
+          }
+          vmdStatus.textContent = t("dialog.export.vmdRunning");
+          try {
+            const answer = await RGB.Api.post(`${RGB.Api.projectPath(project)}/vmd`,
+                                              {pmx: path});
+            vmdStatus.textContent = t("dialog.export.vmdDone",
+                                      {bytes: (answer.vmd_stat || [0])[0]});
+          } catch (problem) {
+            vmdStatus.textContent = RGB.Api.localize(problem);
+          }
+        });
+        vmdRow.append(vmdButton, vmdStatus);
+        body.appendChild(vmdRow);
+
         const name = document.createElement("input");
         name.type = "text";
         name.className = "wide";
@@ -2002,10 +2041,20 @@
       format.dispatchEvent(new Event("change", {bubbles: true}));
     }
     const back = Boolean(name && name.value.endsWith(".bvh") && profile && !profile.disabled);
-    const ok = bvh && fbx && blend !== "false" && blenderOff && profileOff && back;
+    // The MMD row is a deliverable of its own: the dialog has to offer it, and an empty PMX
+    // path has to say so without asking the server for anything.
+    const pmx = document.getElementById("export-pmx");
+    const vmd = document.getElementById("export-vmd");
+    const vmdStatus = document.getElementById("export-vmd-status");
+    const offered = Boolean(pmx && vmd);
+    if (vmd) vmd.click();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const asked = Boolean(vmdStatus && vmdStatus.textContent.trim().length > 0);
+    const ok = bvh && fbx && blend !== "false" && blenderOff && profileOff && back &&
+      offered && asked;
     const label = `export-selftest: ${ok ? "ok" : "fail"} bvh=${bvh} fbx=${fbx} ` +
                   `blend=${blend} blenderOff=${blenderOff} profileOff=${profileOff} ` +
-                  `back=${back}`;
+                  `back=${back} vmd=${offered}/${asked}`;
     document.getElementById("status").textContent = label;
     document.title = label;
   }

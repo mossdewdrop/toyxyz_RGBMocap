@@ -46,6 +46,10 @@ FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 # either way — one palm rotation has to serve five fingers, and it stays far from exact.
 DISTAL_LIMIT = 25.0
 ALIGNED_DISTAL_LIMIT = 2.0
+# Degrees between a character finger segment and the source segment it took, for a segment whose
+# two ends map onto two *adjacent* source joints. With the hand alignment this is exact (0.00
+# measured on both hands), so the limit is that with room for another rig's binding pattern.
+DIRECT_LIMIT = 0.5
 
 
 def expected_bindings(fingers: dict) -> dict[str, tuple[str, int]]:
@@ -121,7 +125,15 @@ def direction_gaps(character, joints, source, source_joints, fingers, reported, 
     ci = {joint["name"]: index for index, joint in enumerate(joints)}
     si = {joint["name"]: index for index, joint in enumerate(source_joints)}
     parent_of = {index: joint["parent"] for index, joint in enumerate(joints)}
-    intra = 0.0
+    # The source's own hierarchy, so a segment between two *adjacent* source joints can be told
+    # from one that spans an arc: a character bone with no phalanx of its own has to carry the
+    # whole arc of the source's two, and its direction then follows the source's bend.
+    src_parent = {}
+    for index, joint in enumerate(source_joints):
+        src_parent[joint["name"]] = (source_joints[joint["parent"]]["name"]
+                                     if joint["parent"] >= 0 else None)
+    direct = 0.0
+    arc = 0.0
     palm = 0.0
     measured = 0
     for side in ("Left", "Right"):
@@ -145,6 +157,9 @@ def direction_gaps(character, joints, source, source_joints, fingers, reported, 
                 measured += 1
                 char_step = character[:, char_points[joint + 1]] - character[:, char_points[joint]]
                 src_step = source[:, src_points[joint + 1]] - source[:, src_points[joint]]
+                one_to_one = src_parent.get(chain[joint][1]) == (
+                    reported.get(joints[char_points[joint]]["name"])
+                    if joint > 0 else None)
                 char_unit = char_step / np.maximum(
                     np.linalg.norm(char_step, axis=1, keepdims=True), 1e-12)
                 src_unit = src_step / np.maximum(
@@ -153,9 +168,11 @@ def direction_gaps(character, joints, source, source_joints, fingers, reported, 
                 worst = float(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))).max())
                 if joint == 0:
                     palm = max(palm, worst)
+                elif one_to_one:
+                    direct = max(direct, worst)
                 else:
-                    intra = max(intra, worst)
-    return palm, intra, measured
+                    arc = max(arc, worst)
+    return palm, direct, arc, measured
 
 
 def main() -> int:
@@ -288,16 +305,26 @@ def main() -> int:
                   f"{'OK' if straight else 'FAIL'}")
             # The claim the transfer actually makes: every intra-finger segment points where
             # the source's does. Positions cannot follow, because the phalanx lengths differ.
-            palm_gap, intra_gap, measured = direction_gaps(aligned, aligned_joints, source,
-                                                           source_joints, fingers, reported, body)
+            palm_gap, direct_gap, arc_gap, measured = direction_gaps(
+                aligned, aligned_joints, source, source_joints, fingers, reported, body)
             # Measured, not gated, and the number is a finding rather than a target: the bends
             # down a finger are exact (0.0 deg above) while the segments' absolute directions
             # are up to this far from the source's, which is what a chain rigidly rotated about
             # its root looks like. The derivation says alignment should make each segment exact
             # when both of its ends are mapped; the measurement disagrees and nothing here has
             # resolved why, so it is recorded instead of asserted (handover open item 1).
-            print(f"  the {measured} driven intra-finger segments point within {intra_gap:.1f} deg "
-                  f"of the source's — bends exact while the chain is rotated about its root")
+            # Two kinds of segment, and only one of them can be exact. A character bone whose
+            # mapped source joint is the source's own parent takes one segment and reproduces it
+            # (0.00 measured); a bone carrying a whole arc has no single source direction to
+            # match, and its error is the source's bend — which the arc distribution is supposed
+            # to absorb, not remove.
+            pointing = direct_gap <= DIRECT_LIMIT
+            ok &= pointing
+            print(f"  {measured} driven intra-finger segments: one-to-one ones within "
+                  f"{direct_gap:.2f} deg of the source's (limit {DIRECT_LIMIT:g}) -> "
+                  f"{'OK' if pointing else 'FAIL'}")
+            print(f"  the segments that carry a source arc: {arc_gap:.1f} deg — NOT gated, it is "
+                  f"the source's own bend across the arc")
             print(f"  the wrist-to-first-phalanx segment: {palm_gap:.1f} deg — NOT gated, one "
                   f"palm rotation serves five fingers (handover open item 1)")
         print(f"  proximal knuckle, finger root against the hand: worst {proximal:.1f} deg — "
