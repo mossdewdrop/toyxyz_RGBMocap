@@ -811,6 +811,13 @@ the checks that promise them.
   packaging regression. It is not: the `log tail:` line under it names the holders (measured
   once: msedge 9.4 GiB, the chain's own `sam_service` 7.9 GiB, VS Code 4.2, Blender 2.8). Read
   that line before believing the artifact list, and re-run when the machine is quiet.
+- **Model downloads go through a mirror by default.** `huggingface_endpoint()` honours
+  `HF_ENDPOINT` and otherwise returns `https://hf-mirror.com`, because direct Hugging Face access is
+  not available on every network here. `GET /api/models` reports the resolved value as
+  `hf_endpoint`, and `check_models_cpp.py` asserts both halves — the default, and an override
+  written with a trailing slash (it is stripped). A download that goes to the wrong host fails
+  slowly, so the answer is where a failed download is first looked for.
+
 - **One check sits on the card's edge by design.** `check_full_chain_cpp.py` measures its own
   peaks (it prints them), and on a quiet 8 GiB card `flowhmr` reaches **7788 MiB of 8192**. With
   about 2.1 GiB held by the desktop it fails instead, as `job: state=failed in 14s` with

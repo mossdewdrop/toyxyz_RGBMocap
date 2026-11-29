@@ -5562,6 +5562,10 @@ Response route(const fs::path& root, const std::string& method,
         document.set("folder", models.generic_string());
         document.set("assets", describe_assets(root));
         document.set("download", model_download_document());
+        // Which host the downloader will actually ask: a mirror is the working default on this
+        // network and `HF_ENDPOINT` overrides it, so the answer belongs where a failed download
+        // is first looked for.
+        document.set("hf_endpoint", Value(huggingface_endpoint()));
         return json_response(std::move(document));
     }
     if (path.rfind("/api/", 0) == 0) return error_response(404, "unknown endpoint");

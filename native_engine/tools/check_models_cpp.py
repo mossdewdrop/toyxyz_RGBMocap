@@ -9,6 +9,7 @@ usage: check.cmd check_models_cpp.py
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -195,6 +196,42 @@ def main() -> int:
         status, _ = call("GET", "/api/assets")
         ok.append(status == 200)
         print(f"  assets still served: {status} -> {'OK' if status == 200 else 'FAIL'}")
+
+        # A mirror is the working default on this network — direct Hugging Face access is not —
+        # and `HF_ENDPOINT` overrides it. Both halves are asserted, because the default is one
+        # line in the source and a download that goes to the wrong host fails slowly.
+        mirrored = document.get("hf_endpoint") == "https://hf-mirror.com"
+        ok.append(mirrored)
+        print(f"  downloads resolve to {document.get('hf_endpoint')} -> "
+              f"{'OK' if mirrored else 'FAIL'}")
+
+        override_root = Path(tempfile.mkdtemp(prefix="models_env_"))
+        (override_root / "models" / "yolo").mkdir(parents=True)
+        (override_root / "models" / "yolo" / "yolov8x.pt").write_bytes(YOLO)
+        override = subprocess.Popen(
+            [str(SERVER), "--port", str(PORT + 1), "--root", str(override_root)],
+            env=dict(os.environ, HF_ENDPOINT="https://huggingface.co/"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        resolved = None
+        try:
+            for _ in range(240):
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{PORT + 1}/api/models", timeout=1) as reply:
+                        resolved = json.loads(reply.read()).get("hf_endpoint")
+                    break
+                except OSError:
+                    time.sleep(0.25)
+        finally:
+            override.terminate()
+            try:
+                override.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                override.kill()
+        followed = resolved == "https://huggingface.co"
+        ok.append(followed)
+        print(f"  HF_ENDPOINT is followed, trailing slash and all ({resolved}) -> "
+              f"{'OK' if followed else 'FAIL'}")
 
         # The dialog itself: the page has to list every slot the runtime needs.
         import re
