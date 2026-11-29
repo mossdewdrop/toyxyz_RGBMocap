@@ -321,6 +321,12 @@ reference's own body square and let its presence logit choose. Second, squint is
 landmarks, the same measurement as blink: it is defined as the narrowing that is *not* a blink, a
 convention rather than a trained distinction.
 
+Both limits of C1c's *gate* have since been closed as far as this machine allows: the blink now
+has to follow an independent OpenCV eye detector (0.91 on eye-less frames against 0.55, where it
+was r = +0.08), and gaze has to stay near the eye's centre (100% of tracked frames inside 0.4).
+What stays out of reach of any assertion here is where the subject is actually looking, and the
+blendshape head, which the stage does not run.
+
 The old contract check had to be corrected with it: it asserted "the landmarker found the face"
 on a clip that holds none, and passed only because presence was misread. It now asserts the
 honest contract for such a clip — a well-formed three-state mask, and every parameter neutral
@@ -355,7 +361,7 @@ written.
 
 ## Open work, in priority order
 
-### 1. B3's fingertip acceptance is unmet, and it is measurable now
+### 1. B3's fingertip acceptance cannot be met in its positional form
 
 **Measured 2026-11-29 (later): the positional acceptance is not reachable on this pair of rigs,
 and the reason is measured rather than argued.** Decomposing the aligned take's fingertip error
@@ -628,16 +634,7 @@ loaded at all** — ONNX Runtime rejects a node whose first input has an empty n
 `sam_service.cpp`, so they are unused exports sitting in the model store, which is why nothing
 noticed; they also ship in `dist/models`, so removing them is a packaging decision.
 
-### 3. C1c: closed, with two known limits
-
-The close-up arrived and the stage was measurably wrong on it; five defects were found and
-fixed, and `check_face_c1c_cpp.py` is green (see "The face stage works on real footage" above).
-Two things this does **not** establish: the blink channel is gated on being *brief*, not on
-correlating with an independent eye measurement (r = +0.08 before the repair, not re-measured —
-adding that assertion is the next useful step), and iris/gaze plus the blendshape head are
-still unverified on a real face.
-
-### 4. B6's cards are data plus UI; VMD is written but was never loaded in MMD
+### 3. B6's cards are data plus UI; VMD is written but was never loaded in MMD
 
 VMD export exists (`vmd_export`, `check_vmd_export_cpp.py`) and is measured against the supplied
 PMX rig — see "VMD export exists" above for what is and is not established. Cards exist too:
@@ -673,7 +670,7 @@ track (an expression track exists, above); and **no built-in card can ship** —
 path and a skeleton picture, not a mesh, and every character fixture in this tree is user data on
 a network drive.
 
-### 5. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
+### 4. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
 
 `src/sole_geometry.cpp` and `src/surface_roll.cpp` shipped and are used by `source_animation.cpp`,
 but the two gates the plan names for them (`check_sole_level_cpp.py`, `check_torso_fuse_cpp.py`)
