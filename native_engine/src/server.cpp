@@ -4931,11 +4931,26 @@ Response route(const fs::path& root, const std::string& method,
             face_asked = true;
         }
         const Value* pmx_value = request.find("pmx");
-        if (pmx_value == nullptr || !pmx_value->is_string())
-            return error_response(400, "pmx must be the path of a PMX file on the server");
-        const fs::path pmx(pmx_value->text());
+        std::string pmx_text =
+            pmx_value != nullptr && pmx_value->is_string() ? pmx_value->text() : "";
+        if (pmx_text.empty()) {
+            // Remembered per project, like every other export choice: the dialog opens with the
+            // path it used last time, and a path is the one thing a user cannot guess.
+            bool found = false;
+            Value manifest;
+            if (project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                   error) &&
+                found) {
+                if (const Value* record = manifest.find("export"))
+                    if (const Value* value = record->find("pmx"))
+                        if (value->is_string()) pmx_text = value->text();
+            }
+            if (pmx_text.empty())
+                return error_response(400, "pmx must be the path of a PMX file on the server");
+        }
+        const fs::path pmx(pmx_text);
         if (!fs::is_regular_file(pmx, code))
-            return error_response(400, "no such file on the server: " + pmx_value->text());
+            return error_response(400, "no such file on the server: " + pmx_text);
         const fs::path face_path = folder / "face_params.npz";
         const bool have_face = face && fs::is_regular_file(face_path, code);
         // A caller that asked for the expression track and did not get one has to be told: the
@@ -4999,6 +5014,23 @@ Response route(const fs::path& root, const std::string& method,
         if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
             return error_response(500, error);
         receipt.set("exists", Value(true));
+        // Write the path back so the next open of the dialog has it. The rest of `project.json`
+        // is preserved: this touches one key of one object.
+        {
+            bool found = false;
+            Value manifest;
+            std::string ignored;
+            if (project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                   ignored) &&
+                found && manifest.is_object()) {
+                Value record = Value::object();
+                if (const Value* existing = manifest.find("export"))
+                    if (existing->is_object()) record = *existing;
+                record.set("pmx", Value(pmx.generic_string()));
+                manifest.set("export", std::move(record));
+                project::atomic_json((folder / "project.json").generic_string(), manifest, ignored);
+            }
+        }
         log_line("vmd written: " + out.generic_string());
         return json_response(std::move(receipt));
     }

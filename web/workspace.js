@@ -1039,6 +1039,11 @@
         });
         vmdRow.append(vmdButton, vmdStatus);
         body.appendChild(vmdRow);
+        // The project remembers the PMX it last exported to, the way it remembers every other
+        // export choice; the route hands it back in the last receipt.
+        RGB.Api.get(`${RGB.Api.projectPath(project)}/vmd`).then((receipt) => {
+          if (receipt && receipt.pmx && !pmx.value) pmx.value = receipt.pmx;
+        }).catch(() => {});
 
         const name = document.createElement("input");
         name.type = "text";

@@ -159,6 +159,15 @@ def main() -> int:
             print(f"  exporting writes motion.vmd ({receipt.get('vmd_stat')}) -> "
                   f"{'OK' if written and plain else 'FAIL'}")
 
+            # The path is remembered per project, like the other export choices: a second export
+            # that names none uses the one before, and the receipt hands it back.
+            status, remembered = call("POST", "/api/projects/demo/vmd", {})
+            reused = (status == 200
+                      and Path(remembered.get("pmx", "")).resolve() == PMX.resolve())
+            ok.append(reused)
+            print(f"  a second export reuses the remembered PMX ({status}) -> "
+                  f"{'OK' if reused else 'FAIL'}")
+
             # The model-name field is the PMX's own unless a name is given; MMD shows it, and a
             # project id there is not what a user expects.
             model = vmd.read_pmx(PMX)
