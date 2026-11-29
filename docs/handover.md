@@ -866,6 +866,8 @@ the checks that promise them.
   output. The face stage feeds nothing but an export, so a face-only run returns before the
   motion chain — a stage that changes no motion must not rewrite the delivered take.
 - A request the page makes and swallows is invisible: `catch(() => {})` is how two dead VMD rows
-  and a broken project id survived nine certifications. Capture the browser's own request list,
-  statuses included, against a project that is supposed to have everything; a 4xx there is a bug
-  until it is explained.
+  and a broken project id survived nine certifications. The server now writes every response with
+  status >= 400 to its log (`GET /path -> 404`), and `check_workspace_cpp.py` reads that log after
+  loading the page — the fixture legitimately lacks a camera and a surface, and anything else is a
+  request the page cannot survive. Capturing the browser's own request list is still the stronger
+  audit (it sees the statuses without a log line); a 4xx there is a bug until it is explained.

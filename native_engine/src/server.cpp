@@ -5839,6 +5839,11 @@ void handle_client(SOCKET client, const fs::path& root) {
             response = route(root, method, target, body, asked);
         }
     }
+    // A request the page makes and swallows leaves no trace: the page's own `catch` hides it and
+    // nothing else writes it down. Four-hundreds are recorded here, which is how a resource that
+    // quietly stopped answering becomes visible.
+    if (response.status >= 400)
+        log_line(method + " " + target + " -> " + std::to_string(response.status));
     std::ostringstream head;
     head << "HTTP/1.1 " << response.status << " " << status_text(response.status) << "\r\n"
          << "Content-Type: " << response.content_type << "\r\n"

@@ -137,6 +137,21 @@ def main() -> int:
         ok.append(layout)
         print(f"  layout markers: {'OK' if layout else 'FAIL'}")
 
+        # The page swallows its own failed requests, so the server's log is the only place a
+        # resource that stopped answering is visible. This fixture has no camera and no surface,
+        # so exactly those two are expected; anything else is a request the page cannot survive.
+        logs = sorted((root / "log").glob("mocap-*.log"))
+        written = logs[-1].read_text(encoding="utf-8", errors="replace") if logs else ""
+        refused = [line.split("] ", 1)[-1] for line in written.splitlines() if "-> 4" in line]
+        unexpected = [line for line in refused
+                      if "cameras.json" not in line and "motion_mesh.json" not in line]
+        quiet = not unexpected
+        ok.append(quiet)
+        print(f"  every request the page made was answered ({len(refused)} expected 404s, "
+              f"{len(unexpected)} unknown) -> {'OK' if quiet else 'FAIL'}")
+        for line in unexpected[:5]:
+            print(f"    {line}")
+
         disabled = page.count("disabled")
         notes = page.count("C++ engine") + page.count("not ported")
         honest = disabled > 0 and notes > 0
