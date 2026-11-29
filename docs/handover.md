@@ -787,8 +787,11 @@ invariant half runs now wherever the SMPL-X model is, this tree or the reference
 translation that carries the probes with it (measured 1.6e-08 m), and a neutral rest pose whose four
 probes sit on the floor (spread 0.000 m, bound 0.05). The value comparison against
 `mocap.correction.SoleGeometry` still needs the ExMR runtime and prints why it skipped. What that
-leaves ungated is `src/surface_roll.cpp` (torso fusion): no probe tool reaches it and the reference
-it was ported from never existed, so there is nothing to compare it with — recorded, not guessed at.
+leaves unresolved is what `src/surface_roll.cpp` (torso fusion) *does*: it is not dead code — it runs
+on every export through `source_animation.cpp` (linked by `export_flow` and `mixamo_probe`), and the
+export checks already hold its structural side (finite numbers, rigid offsets, hierarchy). What no
+gate covers is its effect, because the reference it was ported from never existed; there is nothing
+to compare it with — recorded, not guessed at.
 
 The plan's two gates (`check_sole_level_cpp.py`, `check_torso_fuse_cpp.py`) were never written, and
 neither was the reference they are specified against:
