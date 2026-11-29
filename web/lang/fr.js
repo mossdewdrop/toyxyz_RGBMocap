@@ -186,6 +186,7 @@ window.RGB.I18n.register("fr", {
   "dialog.export.vmdNote": "Écrit motion.vmd à côté du mouvement, avec la piste d'expression si l'étape visage a tourné",
   "dialog.export.vmdRunning": "Export du VMD…",
   "dialog.export.vmdDone": "motion.vmd écrit ({bytes} octets)",
+  "dialog.export.vmdStale": "Obsolète : le mouvement ou les paramètres du visage ont changé depuis ; exportez à nouveau",
   "dialog.export.fileName": "Nom du fichier",
   "dialog.export.stale": "Le BVH exporté est obsolète ; il sera régénéré d'abord.",
   "dialog.system": "Vérifier le système",

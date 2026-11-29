@@ -186,6 +186,7 @@ window.RGB.I18n.register("it", {
   "dialog.export.vmdNote": "Scrive motion.vmd accanto al movimento, con la traccia espressiva se lo stadio volto è stato eseguito",
   "dialog.export.vmdRunning": "Esportazione del VMD…",
   "dialog.export.vmdDone": "motion.vmd scritto ({bytes} byte)",
+  "dialog.export.vmdStale": "Non aggiornato: movimento o parametri del volto sono cambiati da allora; esporta di nuovo",
   "dialog.export.fileName": "Nome file",
   "dialog.export.stale": "Il BVH esportato non è aggiornato; verrà rigenerato prima.",
   "dialog.system": "Verifica sistema",

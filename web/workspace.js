@@ -1053,6 +1053,10 @@
         // export choice; the route hands it back in the last receipt.
         RGB.Api.get(`${RGB.Api.projectPath(project)}/vmd`).then((receipt) => {
           if (receipt && receipt.pmx && !pmx.value) pmx.value = receipt.pmx;
+          // A file built from inputs that have since changed still loads in MMD and still
+          // animates something else, so the status line says so before it is opened.
+          if (receipt && receipt.exists && receipt.stale)
+            vmdStatus.textContent = t("dialog.export.vmdStale");
         }).catch(() => {});
 
         const name = document.createElement("input");

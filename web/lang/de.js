@@ -186,6 +186,7 @@ window.RGB.I18n.register("de", {
   "dialog.export.vmdNote": "Schreibt motion.vmd neben die Bewegung, mit Ausdrucksspur wenn die Gesichtsstufe lief",
   "dialog.export.vmdRunning": "VMD wird exportiert…",
   "dialog.export.vmdDone": "motion.vmd geschrieben ({bytes} Bytes)",
+  "dialog.export.vmdStale": "Veraltet: Bewegung oder Gesichtsparameter haben sich seither geändert; erneut exportieren",
   "dialog.export.fileName": "Dateiname",
   "dialog.export.stale": "Das exportierte BVH ist veraltet und wird zuerst neu erzeugt.",
   "dialog.system": "System prüfen",

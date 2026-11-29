@@ -4913,6 +4913,42 @@ Response route(const fs::path& root, const std::string& method,
                 !stored || !receipt.is_object())
                 return error_response(404, "no vmd yet");
             receipt.set("exists", Value(fs::is_regular_file(folder / "motion.vmd", code)));
+            // Stale means an input no longer matches what the file was built from — the same
+            // answer the character take gives, because the same thing goes wrong here: the
+            // motion re-exported, the face stage re-run, or the PMX moved.
+            bool stale = false;
+            Value changed = Value::array();
+            if (const Value* inputs = receipt.find("inputs")) {
+                if (inputs->is_object()) {
+                    for (const auto& entry : inputs->members()) {
+                        fs::path where;
+                        if (entry.first == "motion") {
+                            where = folder / "motion.bvh";
+                        } else if (entry.first == "face") {
+                            where = folder / "face_params.npz";
+                        } else if (entry.first == "pmx") {
+                            if (const Value* which = receipt.find("pmx"))
+                                if (which->is_string()) where = fs::path(which->text());
+                        }
+                        if (where.empty()) continue;
+                        bool same = false;
+                        project::Stat stat;
+                        if (project::file_stat(where.generic_string(), stat)) {
+                            const auto& items = entry.second.items();
+                            same = items.size() == 2 && items[0].is_integer() &&
+                                   items[1].is_number() &&
+                                   items[0].integer64() == stat.size &&
+                                   items[1].number() == stat.modified;
+                        }
+                        if (!same) {
+                            stale = true;
+                            changed.push(Value(entry.first));
+                        }
+                    }
+                }
+            }
+            receipt.set("stale", Value(stale));
+            if (changed.items().size()) receipt.set("stale_inputs", std::move(changed));
             return json_response(std::move(receipt));
         }
         if (method != "POST") return error_response(405, "GET or POST");
@@ -5023,6 +5059,23 @@ Response route(const fs::path& root, const std::string& method,
             written.push(Value(stat.modified));
         }
         receipt.set("vmd_stat", std::move(written));
+        // What the file was built from, the way the character take records its own: the
+        // delivered motion, the PMX, and the face parameters when a track was written. GET
+        // compares these, so a file that no longer describes its inputs can say so.
+        Value inputs = Value::object();
+        const auto record_input = [&inputs](const char* key, const fs::path& where) {
+            project::Stat stat;
+            Value item = Value::array();
+            if (project::file_stat(where.generic_string(), stat)) {
+                item.push(Value(stat.size));
+                item.push(Value(stat.modified));
+            }
+            inputs.set(key, std::move(item));
+        };
+        record_input("motion", take);
+        record_input("pmx", pmx);
+        if (have_face) record_input("face", face_path);
+        receipt.set("inputs", std::move(inputs));
         if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
             return error_response(500, error);
         receipt.set("exists", Value(true));

@@ -214,8 +214,11 @@ with a single person the option yields the ordinary single-take project.
   PMX the user picks and it does not go through the export job:
   `check_vmd_route_cpp.py` drives the route, `check_vmd_export_cpp.py` re-reads the file, and the
   dialog's own selftest (`check_workspace_cpp.py`, `?selftest=export`) asserts the row exists and
-  that an empty PMX path is reported without asking the server. MMD itself is not available here,
-  so facing, the ±Z handedness and how the expressions look stay unverified.
+  that an empty PMX path is reported without asking the server. The row also says when the file is
+  out of date — the receipt's `inputs`/`stale`, the contract the character take has — because a
+  VMD still loads in MMD after the take is re-exported or the face stage re-run, and silently
+  animates what it was built from. MMD itself is not available here, so facing, the ±Z handedness
+  and how the expressions look stay unverified.
 
 ## Effort
 

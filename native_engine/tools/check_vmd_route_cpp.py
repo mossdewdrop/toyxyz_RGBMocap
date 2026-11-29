@@ -238,6 +238,58 @@ def main() -> int:
             print(f"  face can be switched off ({parsed['morphs']} morph keys) -> "
                   f"{'OK' if quiet else 'FAIL'}")
 
+            # The receipt names what the file was built from and compares it on GET: a VMD
+            # whose inputs moved still loads in MMD and still animates the old take.
+            status, fresh = call("GET", "/api/projects/demo/vmd")
+            recorded = (status == 200 and fresh.get("stale") is False
+                        and set(fresh.get("inputs") or {}) == {"motion", "pmx"})
+            ok.append(recorded)
+            print(f"  a fresh export names its inputs {sorted(fresh.get('inputs') or {})} and is "
+                  f"not stale -> {'OK' if recorded else 'FAIL'}")
+
+            # With the expression track written the face parameters join the inputs, and a
+            # re-run of the stage then leaves the file describing the old track.
+            status, _ = call("POST", "/api/projects/demo/vmd", {"pmx": str(PMX)})
+            kept_face = (project / "face_params.npz").read_bytes()
+            np.savez(project / "face_params.npz", values=values, fps=np.float32(30.0),
+                     frames=np.int64(frames), marker=np.zeros(4096, np.float32))
+            status, edited = call("GET", "/api/projects/demo/vmd")
+            named = (status == 200 and edited.get("stale") is True
+                     and list(edited.get("stale_inputs") or []) == ["face"])
+            ok.append(named)
+            print(f"  a re-run face stage makes it stale "
+                  f"({edited.get('stale_inputs')}) -> {'OK' if named else 'FAIL'}")
+
+            (project / "face_params.npz").write_bytes(kept_face)
+            status, _ = call("POST", "/api/projects/demo/vmd", {"pmx": str(PMX)})
+            status, after = call("GET", "/api/projects/demo/vmd")
+            cleared = (status == 200 and after.get("stale") is False
+                       and set(after.get("inputs") or {}) == {"motion", "pmx", "face"})
+            ok.append(cleared)
+            print(f"  exporting again records the face track and clears it -> "
+                  f"{'OK' if cleared else 'FAIL'}")
+
+            # And the bone half: one appended byte makes the delivered motion a different take.
+            kept_motion = (project / "motion.bvh").read_bytes()
+            (project / "motion.bvh").write_bytes(kept_motion + b"\n")
+            status, moved = call("GET", "/api/projects/demo/vmd")
+            caught = (status == 200 and moved.get("stale") is True
+                      and "motion" in (moved.get("stale_inputs") or []))
+            ok.append(caught)
+            print(f"  a changed motion makes it stale "
+                  f"({moved.get('stale_inputs')}) -> {'OK' if caught else 'FAIL'}")
+            (project / "motion.bvh").write_bytes(kept_motion)
+
+            # The dialog shows the answer it was given, in every locale the page ships.
+            dialog = (ROOT / "web" / "workspace.js").read_text(encoding="utf-8")
+            locales = sorted((ROOT / "web" / "lang").glob("*.js"))
+            shown = ('receipt.stale' in dialog and 't("dialog.export.vmdStale")' in dialog
+                     and all('"dialog.export.vmdStale"' in path.read_text(encoding="utf-8")
+                             for path in locales))
+            ok.append(shown)
+            print(f"  the dialog says so, in {len(locales)} locales -> "
+                  f"{'OK' if shown else 'FAIL'}")
+
             # The two stages together, on real footage: `face_track` over the close-up, then the
             # route. Nothing else exercises that pair, and the expression track has a frame count
             # of its own — a longer face take than body take is legal in VMD and used here.

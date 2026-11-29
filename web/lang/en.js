@@ -238,6 +238,7 @@ window.RGB.I18n.register("en", {
   "dialog.export.vmdNote": "Writes motion.vmd beside the take, with the expression track when the face stage has run",
   "dialog.export.vmdRunning": "Exporting the VMD…",
   "dialog.export.vmdDone": "motion.vmd written ({bytes} bytes)",
+  "dialog.export.vmdStale": "Out of date: the motion or face parameters changed since; export again",
   "dialog.export.fileName": "File name",
   "dialog.export.stale": "The exported BVH is out of date; it will be rebuilt first.",
   "dialog.system": "Check System",

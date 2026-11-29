@@ -186,6 +186,7 @@ window.RGB.I18n.register("zh", {
   "dialog.export.vmdNote": "在动作旁写出 motion.vmd；若已跑过人脸阶段，同时写入表情轨",
   "dialog.export.vmdRunning": "正在导出 VMD…",
   "dialog.export.vmdDone": "已写出 motion.vmd（{bytes} 字节）",
+  "dialog.export.vmdStale": "已过期：动作或人脸参数此后有改动，请重新导出",
   "dialog.export.fileName": "文件名",
   "dialog.export.stale": "已导出的 BVH 已过期，会先重新导出。",
   "dialog.system": "检查系统",

@@ -686,6 +686,13 @@ PMX field and a button for it. `check_vmd_route_cpp.py` drives the route, and it
 **`face_track` over the close-up and exports that**: 1827 morph keys for 203 frames whose まばたき
 weights follow the channel, which is the only place the two stages are exercised together.
 
+The receipt also answers whether the file still describes its inputs, the contract the character
+take has had since it was written: `inputs` records the motion, the PMX and the face parameters
+when a track was written, and GET compares them into `stale` (with `stale_inputs` naming what
+moved). Without it a re-run face stage or a re-exported take left `motion.vmd` loading in MMD and
+animating the take it no longer was, silently. The export dialog's VMD status line reads that
+answer, and the check drives fresh → face re-run → re-export → motion changed.
+
 Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction,
 ±Z handedness and whether the expressions read as intended are unverified; the PMX's grants are
 honoured by *not keying* granted bones rather than by solving them; there is no camera or light
@@ -776,3 +783,8 @@ the checks that promise them.
   hypotheses are recorded rather than deleted, so the next attempt starts past them.
 - Nothing is claimed as "done" without a gate, and a gate the plan promises but nobody wrote is
   better recorded as missing than assumed.
+- A route the page cannot reach is a defect, not an API nicety: give it a control, or delete it.
+  A check that drives a route also asserts the page offers it.
+- A `from: <stage>` job ends where the stage it names ends unless a later stage reads its
+  output. The face stage feeds nothing but an export, so a face-only run returns before the
+  motion chain — a stage that changes no motion must not rewrite the delivered take.
