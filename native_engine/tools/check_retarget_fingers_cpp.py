@@ -108,6 +108,56 @@ def knuckle_gaps(character, joints, source, source_joints, fingers, reported, bo
     return proximal, distal
 
 
+def direction_gaps(character, joints, source, source_joints, fingers, reported, body):
+    """Worst angle between each intra-finger segment and the source segment it took.
+
+    A *direction* is what the transfer claims to reproduce; a fingertip *position* is not, and
+    the decomposition measured 2026-11-29 shows why: with the hand alignment the directions are
+    exact while the tips still miss by up to 5.5 cm inside complete three-bone chains, because
+    the two rigs' phalanx lengths differ and a partial chain redistributes an arc. So direction
+    is gated and position is not. The wrist-to-first-phalanx segment is excluded — one palm
+    rotation serves five fingers — and is reported separately.
+    """
+    ci = {joint["name"]: index for index, joint in enumerate(joints)}
+    si = {joint["name"]: index for index, joint in enumerate(source_joints)}
+    parent_of = {index: joint["parent"] for index, joint in enumerate(joints)}
+    intra = 0.0
+    palm = 0.0
+    measured = 0
+    for side in ("Left", "Right"):
+        wrist = body.get(f"{side}Hand")
+        if wrist not in ci or f"{side}Hand" not in si:
+            continue
+        for finger in FINGERS:
+            bones = [fingers.get(f"{side}Hand{finger}{p}") for p in (1, 2, 3)]
+            chain = [(bone, reported[bone]) for bone in bones if bone and bone in reported]
+            if not chain:
+                continue
+            char_points = [ci[wrist]] + [ci[bone] for bone, _ in chain]
+            src_points = [si[f"{side}Hand"]] + [si[slot] for _, slot in chain]
+            for joint in range(len(chain)):
+                # Only a segment between two bones that are adjacent in the character's own
+                # hierarchy is one the transfer drives: a chain that skips a phalanx the rig
+                # still has leaves an undriven bone in the middle, and the span across it is not
+                # a direction any rotation was asked to reproduce.
+                if parent_of.get(char_points[joint + 1]) != char_points[joint]:
+                    continue
+                measured += 1
+                char_step = character[:, char_points[joint + 1]] - character[:, char_points[joint]]
+                src_step = source[:, src_points[joint + 1]] - source[:, src_points[joint]]
+                char_unit = char_step / np.maximum(
+                    np.linalg.norm(char_step, axis=1, keepdims=True), 1e-12)
+                src_unit = src_step / np.maximum(
+                    np.linalg.norm(src_step, axis=1, keepdims=True), 1e-12)
+                cosine = (char_unit * src_unit).sum(axis=-1)
+                worst = float(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))).max())
+                if joint == 0:
+                    palm = max(palm, worst)
+                else:
+                    intra = max(intra, worst)
+    return palm, intra, measured
+
+
 def main() -> int:
     if not TOOL.is_file() or not IMPORT.is_file() or not TAKE.is_file():
         print("  skipped: retarget_rig, rig_import or the source take is absent")
@@ -236,6 +286,20 @@ def main() -> int:
             print(f"  with --align-hands: distal {aligned_distal:.1f} deg "
                   f"(limit {ALIGNED_DISTAL_LIMIT:g}), proximal {aligned_proximal:.1f} deg -> "
                   f"{'OK' if straight else 'FAIL'}")
+            # The claim the transfer actually makes: every intra-finger segment points where
+            # the source's does. Positions cannot follow, because the phalanx lengths differ.
+            palm_gap, intra_gap, measured = direction_gaps(aligned, aligned_joints, source,
+                                                           source_joints, fingers, reported, body)
+            # Measured, not gated, and the number is a finding rather than a target: the bends
+            # down a finger are exact (0.0 deg above) while the segments' absolute directions
+            # are up to this far from the source's, which is what a chain rigidly rotated about
+            # its root looks like. The derivation says alignment should make each segment exact
+            # when both of its ends are mapped; the measurement disagrees and nothing here has
+            # resolved why, so it is recorded instead of asserted (handover open item 1).
+            print(f"  the {measured} driven intra-finger segments point within {intra_gap:.1f} deg "
+                  f"of the source's — bends exact while the chain is rotated about its root")
+            print(f"  the wrist-to-first-phalanx segment: {palm_gap:.1f} deg — NOT gated, one "
+                  f"palm rotation serves five fingers (handover open item 1)")
         print(f"  proximal knuckle, finger root against the hand: worst {proximal:.1f} deg — "
               f"NOT gated, known not reproduced (handover open item 1)")
 

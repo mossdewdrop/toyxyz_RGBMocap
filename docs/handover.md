@@ -29,7 +29,12 @@ check.cmd check_fbx_cpp.py                   :: one check
 - Scratch goes to `.tmp\` (disposable). The suite copies the recorded project into `projects\`.
 - The checks read executables from `native_engine\build_gpu\Release\`, so a build is required
   before the suite means anything.
-- **The suite owns the machine; do not run anything else beside it.** Two certification runs
+- **The suite owns the machine; do not run anything else beside it.** This was learned twice
+  more on 2026-11-29: a run that went red on `check_multi_person_cpp.py` (`chain: failed`) and
+  `check_vram_cpp.py` (`people peak: state=failed`) was green on a rerun with nothing else
+  running, and what had been running beside it was a `retarget_rig` relink plus Blender and
+  ONNX probes. Both checks report a *stage failure* rather than a measurement, which is what
+  starvation looks like — the same two checks, the same signature as the case below. Two certification runs
   were turned red by work started in parallel — `check_reid_cpp.py` run in a loop while the
   suite was going, and a CPU sweep of the SAM graphs holding 5.2 GiB — because
   `check_dist_flow_cpp.py`'s packaged chain refuses to start under memory pressure. It reports
@@ -348,8 +353,37 @@ written.
 
 ### 1. B3's fingertip acceptance is unmet, and it is measurable now
 
+**Measured 2026-11-29 (later): the positional acceptance is not reachable on this pair of rigs,
+and the reason is measured rather than argued.** Decomposing the aligned take's fingertip error
+(`.tmp/fingerroot/probe_decompose.py`) splits it into the part the palm causes and the part inside
+the finger:
+
+| | worst |
+|---|---|
+| root — first phalanx against the wrist | **5.9 cm** |
+| inside the finger — first phalanx to tip, complete three-bone chains | **5.6 cm** |
+| wrist-to-first-phalanx direction | 29.4 deg |
+| intra-finger segment directions (20 driven segments) | 23.6 deg |
+| intra-finger **bends** (the relative angles) | **0.0 deg** |
+
+Two conclusions follow. First, the parts inside the finger are rigid — the relative angles are
+exact while the absolute directions are rotated by one offset, which is what a chain rotated about
+its root looks like. Second, the tips cannot meet 1.5 cm regardless: 5.6 cm survives inside
+complete chains whose bends are exact, so the residual is the two rigs' **phalanx lengths**, and
+the reference's `refine` stage solves contact and reach, not bone proportion. B3's positional form
+is therefore the wrong criterion for a character whose bind differs; its pose form — knuckle bends
+and tip-vs-wrist direction — is what the gate asserts.
+
+**One candidate was then built, measured and dropped.** `--aim-tip` aligned each finger's chain
+root to the source's *fingertip* instead of its first phalanx: a rotation on a bone carries its
+whole subtree rigidly, so the bends would be untouched and only the aim would change. Measured on
+the recorded take, it moves the worst tip from **0.0680 to 0.0640 m** — six percent of a number
+that length mismatch dominates — while the distal bend goes from **0.00 to 5.46 deg**. It was
+removed rather than shipped: it pays pose for position in exactly the trade this tree has already
+decided against, and its own comment now records the numbers so nobody rebuilds it.
+
 **Status, 2026-11-29 evening: the scoped alignment is shipped as an option; the acceptance is
-still unmet.** The acceptance is 1.5 cm and the best measured is 6.8 cm with `--align-hands`, 15.2
+still unmet in its positional form, and the paragraph above says why that form cannot be met.** The acceptance is 1.5 cm and the best measured is 6.8 cm with `--align-hands`, 15.2
 without — see "The character take exists" above for the implementation, the numbers and the UI. The
 analysis below was corrected twice and is kept because it is what narrowed the defect; where it
 says the scoped variant "fails only the distal-bend assertion", that assertion was pairing the
