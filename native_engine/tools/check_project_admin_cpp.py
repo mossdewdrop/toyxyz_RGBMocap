@@ -8,6 +8,7 @@ usage: check.cmd check_project_admin_cpp.py
 """
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -199,6 +201,43 @@ def main() -> int:
         ok.append(colour_ok)
         print(f"  person colour: status={status} stored={colour} bad={bad_status} -> "
               f"{'OK' if colour_ok else 'FAIL'}")
+
+        # The Blender bundle's zip is the export dialog's only way to get a .blend out. The
+        # route packs the project's own `blend/` folder, streams it and removes the archive,
+        # so nothing about it is observable afterwards — the response is the evidence.
+        status, _ = call("GET", "/api/projects/demo/blend.zip")
+        absent = status == 404
+        bundle = root / "projects" / "demo" / "blend"
+        (bundle / "surfaces").mkdir(parents=True)
+        (bundle / "scene.blend").write_bytes(b"BLENDER-v300" + b"0" * 64)
+        (bundle / "surfaces" / "body.bin").write_bytes(bytes(range(64)))
+        status, packed = call("GET", "/api/projects/demo/blend.zip")
+        names, members = [], {}
+        if status == 200 and isinstance(packed, (bytes, bytearray)):
+            with zipfile.ZipFile(io.BytesIO(packed)) as archive:
+                names = [info.filename for info in archive.infolist()]
+                members = {info.filename: archive.read(info) for info in archive.infolist()}
+        archive = root / "projects" / "demo" / "blend.zip"
+        for _ in range(40):
+            if not archive.exists():
+                break
+            time.sleep(0.05)
+        removed = not archive.exists()
+        zipped = (status == 200 and names == ["scene.blend", "surfaces/body.bin"]
+                  and members.get("surfaces/body.bin") == bytes(range(64))
+                  and members.get("scene.blend") == b"BLENDER-v300" + b"0" * 64
+                  and removed)
+        ok.append(absent and zipped)
+        print(f"  blend.zip: before={404 if absent else '?'} entries={names} "
+              f"removed={removed} -> {'OK' if absent and zipped else 'FAIL'}")
+
+        (bundle / "scene.blend").unlink()
+        (bundle / "surfaces" / "body.bin").unlink()
+        (bundle / "surfaces").rmdir()
+        status, _ = call("GET", "/api/projects/demo/blend.zip")
+        empty = status == 404
+        ok.append(empty)
+        print(f"  an empty bundle is refused: {status} -> {'OK' if empty else 'FAIL'}")
 
         # FlowHMR refuses clips past its temporal context before loading models.
         long_folder = root / "projects" / "long"

@@ -166,6 +166,10 @@ Matches `blend_export_scene.py` so both implementations open the same file:
   half-consistent file.
 * The `.blend` is written to `<name>.blend.partial` and renamed only on success;
   a failed run leaves the previous export untouched.
+* The zip is a route of its own (`GET …/blend.zip`) and is gated by
+  `check_project_admin_cpp.py`: 404 before a bundle, an empty bundle refused, and the packed
+  members' names (a nested path included) and bytes matching the folder while the temporary
+  archive is removed once it has been streamed.
 * Bounded reads: bundle metadata ≤ 4 MB, ≤ 4096 rows per request, one Blender
   process at a time (it is a stage, so the job queue serialises it).
 * Progress: `@@BLEND@@` lines with `current`/`total`/`message` are mapped onto the
