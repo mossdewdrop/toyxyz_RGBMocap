@@ -277,6 +277,7 @@ window.RGB.I18n.register("es", {
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",
   "presets.kind.file": "archivo",
+  "presets.preview": "Vista previa del preajuste",
   "assembly.take": "Generar take",
   "assembly.takeNote": "Reorientar el movimiento exportado a este rig y escribir take.bvh",
   "assembly.takeRunning": "Reorientando…",

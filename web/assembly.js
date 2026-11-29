@@ -37,6 +37,7 @@ RGB.Assembly = (function () {
     // fingers but turns the palm.
     alignHands: false,
     presets: [],
+    thumbnailTries: 0,
     armed: GUIDE[0],
     yaw: -0.35,
     zoom: 1,
@@ -353,6 +354,56 @@ RGB.Assembly = (function () {
   }
 
   // -- presets ---------------------------------------------------------------
+  // A card's picture: the rig, at card size. There is no mesh renderer here, so a card shows
+  // its skeleton — which is what the operator is looking at while they assemble it anyway.
+  function thumbnailBlob() {
+    if (!state.skeleton) return Promise.resolve(null);
+    const canvas = document.createElement("canvas");
+    canvas.width = 132;
+    canvas.height = 176;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#1b1f24";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const posed = posedPositions();
+    const flat = state.skeleton.bones.map((bone) => {
+      const rest = posed.get(bone.name) || bone.rest;
+      return {x: rest[0], up: rest[2], parent: bone.parent};
+    });
+    const left = Math.min(...flat.map((point) => point.x));
+    const right = Math.max(...flat.map((point) => point.x));
+    const low = Math.min(...flat.map((point) => point.up));
+    const high = Math.max(...flat.map((point) => point.up));
+    const scale = Math.min((canvas.width * 0.8) / Math.max(right - left, 1e-3),
+                           (canvas.height * 0.88) / Math.max(high - low, 1e-3));
+    const screen = flat.map((point) => ({
+      x: canvas.width / 2 + (point.x - (left + right) / 2) * scale,
+      y: canvas.height / 2 - (point.up - (low + high) / 2) * scale,
+    }));
+    context.strokeStyle = "rgba(96, 176, 255, 0.85)";
+    context.lineWidth = 1.5;
+    flat.forEach((point, index) => {
+      if (point.parent < 0) return;
+      context.beginPath();
+      context.moveTo(screen[point.parent].x, screen[point.parent].y);
+      context.lineTo(screen[index].x, screen[index].y);
+      context.stroke();
+    });
+    return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  }
+
+  function showPresetImage(id) {
+    if (!view || !view.presetImage) return;
+    if (!id) {
+      view.presetImage.hidden = true;
+      return;
+    }
+    // A card saved a moment ago had no picture when the page first asked, and a browser keeps
+    // the failed load; the query is what makes the second question a new one.
+    view.presetImage.src =
+      `/api/presets/${encodeURIComponent(id)}/thumbnail.png?v=${++state.thumbnailTries}`;
+    view.presetImage.hidden = false;
+  }
+
   // A card is a character somebody already assembled: the file it came from and the slot map
   // that was built for it. They live beside the installation rather than in a project, because
   // they are a property of the rig.
@@ -384,6 +435,7 @@ RGB.Assembly = (function () {
       choose.appendChild(option);
     }
     if (view.presetAdd) view.presetAdd.disabled = !cards.some((card) => card.source_exists);
+    if (view.presets && cards.length) showPresetImage(view.presets.value || cards[0].id);
     if (view.presetSave) view.presetSave.disabled = !state.id || !state.map;
   }
 
@@ -412,9 +464,23 @@ RGB.Assembly = (function () {
     const project = currentProject();
     if (!project || !state.id) return;
     try {
-      await RGB.Api.post("/api/presets", {from_project: project, from_character: state.id});
+      const saved = await RGB.Api.post("/api/presets",
+                                       {from_project: project, from_character: state.id});
+      if (saved && saved.id) {
+        const picture = await thumbnailBlob();
+        if (picture) {
+          try {
+            await RGB.Api.upload(
+              `/api/presets/${encodeURIComponent(saved.id)}/thumbnail`, picture);
+          } catch (problem) {
+            // The card is saved; a picture that failed to upload is cosmetic, and the panel
+            // falls back to no preview rather than to an error.
+          }
+        }
+      }
       state.status = t("presets.saved");
       await loadPresets();
+      if (saved && saved.id) showPresetImage(saved.id);
     } catch (problem) {
       state.status = RGB.Api.localize(problem);
     }
@@ -655,6 +721,15 @@ RGB.Assembly = (function () {
         const presetChoose = document.createElement("select");
         presetChoose.className = "assembly-preset";
         presetChoose.id = "assembly-preset";
+        const presetImage = document.createElement("img");
+        presetImage.className = "assembly-preset-image";
+        presetImage.id = "assembly-preset-image";
+        presetImage.alt = t("presets.preview");
+        presetImage.hidden = true;
+        presetImage.addEventListener("error", () => {
+          presetImage.hidden = true;
+        });
+        presetChoose.addEventListener("change", () => showPresetImage(presetChoose.value));
         const presetAdd = document.createElement("button");
         presetAdd.type = "button";
         presetAdd.className = "button";
@@ -669,7 +744,7 @@ RGB.Assembly = (function () {
         presetSave.textContent = t("presets.save");
         presetSave.title = t("presets.saveNote");
         presetSave.addEventListener("click", saveAsPreset);
-        presetRow.append(presetChoose, presetAdd, presetSave);
+        presetRow.append(presetImage, presetChoose, presetAdd, presetSave);
 
         wrap.append(top, takeRow, middle, bottom, presetRow);
         body.appendChild(wrap);
@@ -677,6 +752,7 @@ RGB.Assembly = (function () {
         Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
                              source, align: alignBox, take: takeButton, frame,
                              takeStatus, presets: presetChoose, presetAdd, presetSave,
+                             presetImage,
                              hover: -1, screen: null});
 
         // Drag turns the rig; a click without movement picks the bone under it.

@@ -1934,9 +1934,13 @@
           return shown === RGB.I18n.t("presets.added", {name: card}).trim() ? shown : null;
         }, 30000));
       }
-      presetOk = Boolean(kept) && announced;
+      // The card's picture is the half only the page can make: saving a preset renders the rig
+      // and uploads it, and the panel shows what came back.
+      const picture = document.getElementById("assembly-preset-image");
+      const shown = Boolean(picture && !picture.hidden && picture.src);
+      presetOk = Boolean(kept) && announced && shown;
       presetLabel = `${presetOk ? "ok" : "fail"} cards=${(presetChoose.options || []).length}`
-        + ` announced=${announced}`;
+        + ` announced=${announced} picture=${shown}`;
     }
 
     const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk && presetOk;

@@ -18,9 +18,12 @@ This drives the real server end to end:
     unknown preset is a 404;
   * a card can be removed, and the list drops it.
 
-What this does not establish: a card carries no thumbnail (the panel draws the rig it loads),
-and a card never ships character *files* — only their paths, so a shared card is only useful on
-a machine that has the mesh at the same place.
+  * a card's picture is uploaded by the page (nothing here renders a mesh) and served back
+    byte for byte, and a body that is not a PNG is refused.
+
+What this does not establish: a card never ships character *files* — only their paths and a
+picture of the skeleton — so a shared card is only useful on a machine that has the mesh at the
+same place.
 
 usage: check.cmd check_character_presets_cpp.py
 """
@@ -43,6 +46,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_workspace_cpp import SERVER, fixture  # noqa: E402
 
 FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+# The smallest real PNG there is (1x1, alpha only): the route checks the signature and
+# the size, and what it must not do is invent a picture of its own.
+PNG = (b"\x89PNG\r\n\x1a\n" b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01" b"\x08\x06\x00\x00\x00" b"\x1f\x15\xc4\x89" b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00" b"\x05\x00\x01\r\n-\xb4" b"\x00\x00\x00\x00IEND\xaeB`\x82")
 PORT = 8894
 
 
@@ -154,8 +160,47 @@ def main() -> int:
                   f"map={card.get('map')} source_exists={card.get('source_exists')} -> "
                   f"{'OK' if shaped else 'FAIL'}")
 
+            # The picture: a card cannot draw one itself, so the page uploads it and the
+            # route stores only what is really a PNG.
+            def upload(raw, path):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{PORT}{path}", data=raw, method="POST",
+                    headers={"Content-Type": "image/png"})
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as reply:
+                        return reply.status, json.loads(reply.read() or b"{}")
+                except urllib.error.HTTPError as failure:
+                    return failure.code, {}
+
+            kept, uploaded = upload(PNG, f"/api/presets/{character}/thumbnail")
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{PORT}/api/presets/{character}/thumbnail",
+                    timeout=30) as reply:
+                served = reply.read()
+                kind = reply.headers.get("Content-Type", "")
+            # The page asks for `thumbnail.png` because an <img> wants an extension; both
+            # spellings are the same resource and both have to answer.
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{PORT}/api/presets/{character}/thumbnail.png",
+                    timeout=30) as reply:
+                spelled = reply.read()
+            fine = (kept == 200 and uploaded.get("bytes") == len(PNG) and served == PNG
+                    and spelled == PNG and kind.startswith("image/png"))
+            ok.append(fine)
+            print(f"  the card's thumbnail goes in and comes back ({len(served)} bytes, {kind}) "
+                  f"-> {'OK' if fine else 'FAIL'}")
+
+            missing, _ = upload(b"not a png at all", f"/api/presets/{character}/thumbnail")
+            refused = missing == 400
+            ok.append(refused)
+            print(f"  a body that is not a PNG is refused ({missing}) -> "
+                  f"{'OK' if refused else 'FAIL'}")
+
             status, listed = call("GET", "/api/presets")
             found = status == 200 and [item["id"] for item in listed.get("presets", [])] == [character]
+            pictured = any(item.get("thumbnail") is True for item in listed.get("presets", []))
+            ok.append(pictured)
+            print(f"  the list says the card has a picture -> {'OK' if pictured else 'FAIL'}")
             ok.append(found)
             print(f"  the card is listed -> {'OK' if found else 'FAIL'}")
 

@@ -277,6 +277,7 @@ window.RGB.I18n.register("ko", {
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",
   "presets.kind.file": "파일",
+  "presets.preview": "프리셋 미리보기",
   "assembly.take": "테이크 생성",
   "assembly.takeNote": "내보낸 모션을 이 리그에 리타기팅해 take.bvh를 씁니다",
   "assembly.takeRunning": "리타기팅 중…",

@@ -182,7 +182,8 @@ struct Crop {
 // falls back to the whole body square.
 Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs,
                  const uint8_t* bgr, int width, int height, const Square& square,
-                 double centre, double normalise, double margin, bool fixed_anchors) {
+                 double centre, double normalise, double margin, bool fixed_anchors,
+                 float* scores_out) {
     constexpr int kInput = 128;
     std::vector<float> input(static_cast<size_t>(kInput) * kInput * 3, 0.0f);
     const double step = square.side / kInput;
@@ -236,6 +237,11 @@ Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs
     Crop best;
     if (regressors == nullptr || scores == nullptr) return best;
     const std::vector<Anchor> anchors = face_anchors(fixed_anchors);
+    // Every classifier value, so the anchor ordering can be solved instead of guessed
+    // (`--detector-scores`): the argmax picks one anchor while the box that explains the face
+    // belongs to another, and which index holds the face's own score is what tells them apart.
+    if (scores_out != nullptr)
+        for (size_t index = 0; index < anchors.size(); ++index) scores_out[index] = scores[index];
     for (size_t index = 0; index < anchors.size(); ++index) {
         const double score = 1.0 / (1.0 + std::exp(-scores[index]));
         if (score <= best.score || score < 0.5) continue;
@@ -323,6 +329,8 @@ int main(int argc, char** argv) {
     // supplied close-up, see the C1c note.
     const bool fixed_anchors = option(argc, argv, "--detector-anchors") != "scaled";
     const std::string raw_text = option(argc, argv, "--detector-raw");
+    const std::string scores_text = option(argc, argv, "--detector-scores");
+    std::vector<float> scores_store;
     const std::string presence_text = option(argc, argv, "--presence-out");
     std::vector<float> presence_store;
     std::vector<float> raw_store;
@@ -420,6 +428,9 @@ int main(int argc, char** argv) {
     const int height = reader.height();
 
     if (!raw_text.empty()) raw_store.assign(static_cast<size_t>(frames) * 6, 0.0f);
+    if (!scores_text.empty())
+        scores_store.assign(static_cast<size_t>(frames) * face_anchors(fixed_anchors).size(),
+                            -1e30f);
     const std::vector<std::string>& keys = face::names();
     std::vector<float> values(static_cast<size_t>(frames) * keys.size(), 0.0f);
     std::vector<uint8_t> valid(static_cast<size_t>(frames), 0);
@@ -453,9 +464,12 @@ int main(int argc, char** argv) {
                                         width, height, side_share, centre_share);
         // The detector's face when it finds one, the whole body square when it does not:
         // a landmarker shown the body square can still succeed on a close-up clip.
-        const Crop found_face = detect_face(detector, detector_ptrs, pixels.data(), width,
-                                            height, body, detector_centre, detector_scale,
-                                            face_margin, fixed_anchors);
+        const size_t per_frame = face_anchors(fixed_anchors).size();
+        const Crop found_face = detect_face(
+            detector, detector_ptrs, pixels.data(), width, height, body, detector_centre,
+            detector_scale, face_margin, fixed_anchors,
+            scores_store.empty() ? nullptr
+                                 : scores_store.data() + static_cast<size_t>(frame) * per_frame);
         if (found_face.score > 0.0) {
             ++detected;
             best_detection = std::max(best_detection, found_face.score);
@@ -669,6 +683,16 @@ int main(int argc, char** argv) {
         std::memcpy(cloud.bytes.data(), landmark_store.data(),
                     landmark_store.size() * sizeof(float));
         if (!artifacts::save_npy(landmarks_text, cloud, error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    if (!scores_text.empty()) {
+        const int64_t per_frame = static_cast<int64_t>(face_anchors(fixed_anchors).size());
+        artifacts::Array table = artifacts::Array::make_f32("scores", {frames, per_frame});
+        std::memcpy(table.bytes.data(), scores_store.data(),
+                    scores_store.size() * sizeof(float));
+        if (!artifacts::save_npy(scores_text, table, error)) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return 1;
         }

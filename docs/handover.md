@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (106 at handover)
+check.cmd                                   :: every check (107 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -45,7 +45,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **106 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **107 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote).
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
@@ -597,11 +597,15 @@ PMX rig — see "VMD export exists" above for what is and is not established. Ca
 adds and lists them; `check_character_presets_cpp.py` proves a card-added character retargets to
 the same bytes as one assembled by hand.
 
+A card also carries a picture: saving a preset renders the rig in the page (nothing here renders a
+mesh), uploads the PNG, and the panel shows what came back — gated on both sides, by the route
+(`POST/GET .../thumbnail`, PNG signature only) and by the panel selftest (`picture=true`).
+
 Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction
 and ±Z handedness are unverified; the PMX's grants are honoured by *not keying* granted bones
-rather than by solving them; there is no morph/camera/light track; **cards have no thumbnail**
-(the panel draws the skeleton it loads), and **no built-in card can ship** — a card carries a
-path, not a mesh, and every character fixture in this tree is user data on a network drive.
+rather than by solving them; there is no morph/camera/light track; and **no built-in card can
+ship** — a card carries a path and a skeleton picture, not a mesh, and every character fixture in
+this tree is user data on a network drive.
 
 ### 5. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
 

@@ -821,12 +821,18 @@ After the repair the same check reports, on the same clip:
 
 Two things the repair deliberately did not settle, recorded rather than papered over:
 
-- **The detector's decode is still a cell off on this conversion.** The anchor whose box
-  explains the Haar face is 114-146, while the score's argmax picks 724 — and no permutation of
-  the anchor grid tried here explains the gap. So the stage no longer *depends* on the box: the
-  detector's crop and the reference's own body square are both offered to the landmarker, and
-  its presence logit decides, which is the one judge measured to be right on both a face (93)
-  and a background crop (-24). The box remains a better initialiser than nothing.
+- **The detector's box disagrees with a Haar proxy by ~40 px, and the proxy turned out to be the
+  weaker witness.** A first measurement read that as "the decode is a cell off": the anchor whose
+  box explains the Haar face was 114-146 while the score's argmax picks 724, and no permutation
+  of the anchor grid tried here explained the gap. A second measurement weakens the claim: the
+  disagreement is **42 px whatever the crop is** (0.20, 0.44 and 0.80 crop shares; 501 and 680 px
+  squares), and a bias in the *anchor decode* would scale with the crop instead. A constant
+  image-space offset is what a Haar box whose centre sits off the face produces, so the detector is
+  not proven wrong — the claim is withdrawn rather than reversed, because neither side has a better
+  witness on this clip. What is measured and does not depend on it: with the crop chosen by
+  presence, the landmarker tracks 203/203 frames and its channels respond correctly, and the stage
+  deliberately does not *depend* on the box — both crops are offered and the presence logit
+  decides, which is the one judge measured to be right on a face (93) and on background (-24).
 - **Squint and blink are the same measurement from 478 landmarks.** `squint` is now the
   narrowing that is *not* a blink — narrowing times `(1 - blink)`, peaking at a half-shut eye.
   That is a convention, not a trained distinction; the blendshape head (`face_blendshapes.onnx`)

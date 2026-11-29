@@ -1114,11 +1114,15 @@ applies the map in one request; `POST /api/presets` saves a card from an assembl
 `check_character_presets_cpp.py` proves the claim that makes a card worth having: the character
 added from a card and the one assembled by hand **retarget to the same bytes**.
 
-Still open, and the reason this is not "done": **no thumbnails** (the panel draws the skeleton it
-loads with the rig view it already has — an honest preview, but not a thumbnail of the mesh),
-**no built-in cards** (none can ship: the fixtures are user data on a network drive, and a card
-carries a path, not a mesh), and **the proportion-aware re-fit** is what `retarget_rig` already
-does per character from the leg ratio, not a separate stage a card drives.
+A card also carries a picture. Saving a preset renders the rig in the page — nothing in this tree
+renders a mesh — uploads the PNG to `POST /api/presets/<id>/thumbnail`, and the panel shows what the
+route serves back; a body that is not a PNG is refused, and both `/thumbnail` and `/thumbnail.png`
+answer, because an `<img>` wants an extension.
+
+Still open, and the reason this is not "done": **no built-in cards** (none can ship: the fixtures
+are user data on a network drive, and a card carries a path and a skeleton picture, not a mesh), and
+**the proportion-aware re-fit** is what `retarget_rig` already does per character from the leg
+ratio, not a separate stage a card drives.
 
 ---
 
@@ -1796,7 +1800,7 @@ For a successor starting cold, [handover.md](handover.md) carries the same state
 you need on day one: paths, build/verify commands, the open items with their evidence, and the
 environment facts that cost time to learn.
 
-`check.cmd`: **103 checks, all passing**, on the source in this commit; `dist/` is installed
+`check.cmd`: **107 checks, all passing**, on the source in this commit; `dist/` is installed
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
 the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
 existed and was documented but had never been executed by anything until it was wired in on
@@ -1809,13 +1813,13 @@ version.
 |---|---|
 | A. FlowHMR | A1 intrinsics, A3 background refine (estimator → pass → job chain), A4 export floor: **done**. A2 measured and closed as not-transferable |
 | B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts (the sole gate landed 2026-11-29 and the take no longer floats), B5 FBX + remembered dialog, BVH↔FBX agree to 1.5e-6 m on the true positions: **done**. VMD is **written and gated since 2026-11-29** (PMX reader, 51/52 name table, 30 Hz writer with IK-off and grant refusals); visual acceptance in MMD itself is still open, see the B5 note |
-| C. Face | C1 stage, C2 expression bones (169-bone take), C3 driver points + Blender import: **done**. C4 morph targets and B6 presets: blocked, see below |
+| C. Face | C1 stage (and C1c's values, gated on real footage since 2026-11-29), C2 expression bones (169-bone take), C3 driver points + Blender import: **done**. B6 presets: **done** — a card carries a file, its slot map and a picture, and a card-added character retargets to the same bytes as one assembled by hand. C4 morph targets: not written, see below |
 | Reference | `_legacy_python` re-synced to upstream `5a9726c` for every torch-free module the checks use; the five that carry the torch eviction stay as this tree's own |
 
 **Blocked, and on what — nothing else is:**
 
 | Item | Needs |
 |---|---|
-| C1c landmarker/iris validation, C4 MMD morph | a real frontal close-up take (face ≥ ~200 px). The tree's only face clip is a screen recording of the app's own window, so MediaPipe finds no face and the landmarker confabulates |
-| VMD export, B6 built-in character cards | **partly unblocked 2026-11-29.** The PMX reader, the 51-entry take→PMX table, the VMD writer and its gate are in, so a VMD can be written from a take without Blender. Still open: a visual acceptance in MMD itself (facing/handedness unverified), the root-motion on/off option, and the B6 card UI |
+| C4 MMD morph, and iris/gaze on real footage | a PMX with a morph set to drive and a take that exercises it. C1c's own validation is closed: the close-up arrived on 2026-11-29, five defects in `face_track` came out of it, and `check_face_c1c_cpp.py` gates the values — the blink against an independent eye detector included |
+| VMD in MMD itself; B6 built-in cards | the VMD writer, the PMX reader and the cards are in and gated. What remains needs things this machine does not have: **MMD itself** for a visual acceptance (facing and ±Z handedness unverified), and a **shippable character mesh** for a built-in card — a card carries a path and a skeleton picture, never the mesh, and every fixture here is user data on a network drive |
 | Naming the SAM kernel behind the run-to-run drift | a GPU profiler; cuDNN plan, CUDA-graph capture and cuBLAS workspace are already ruled out by measurement |

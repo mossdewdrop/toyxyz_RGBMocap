@@ -3767,7 +3767,8 @@ Response route(const fs::path& root, const std::string& method,
     const bool workspace_route =
         path.rfind("/api/projects/", 0) == 0 && ends_with("/workspace");
     if (method == "POST" && path != "/api/jobs" && path != "/api/models" &&
-        path != "/api/presets" && path != "/api/settings" && path != "/api/shutdown" &&
+        path != "/api/presets" && path.rfind("/api/presets/", 0) != 0 &&
+        path != "/api/settings" && path != "/api/shutdown" &&
         !person_route && !take_route && !contacts_route &&
         !correction_route && !export_route && !copy_route && !open_route && !hands_route &&
         !preview_route && !trim_route && !options_route && !workspace_route)
@@ -4887,6 +4888,8 @@ Response route(const fs::path& root, const std::string& method,
                             fs::is_regular_file(fs::path(source->text()), code)));
             const Value* map = card.find("map");
             entry.set("map", Value(map != nullptr && map->is_object()));
+            entry.set("thumbnail",
+                      Value(fs::is_regular_file(folder / "thumbnail.png", code)));
             return true;
         };
         if (tail.empty()) {
@@ -5009,6 +5012,48 @@ Response route(const fs::path& root, const std::string& method,
             Value document = Value::object();
             document.set("presets", std::move(list));
             return json_response(std::move(document));
+        }
+        // The thumbnail is the one thing a card cannot derive: it is a picture of the
+        // character, and only the page can draw one — there is no mesh renderer here. It is
+        // uploaded as raw PNG bytes and served back as they arrived.
+        // `/thumbnail` and `/thumbnail.png` are the same resource: the upload names no
+        // extension, and an <img> needs one to be sure of the type.
+        const bool is_thumbnail =
+            tail.size() > 10 && (tail.compare(tail.size() - 10, 10, "/thumbnail") == 0 ||
+                                 (tail.size() > 14 &&
+                                  tail.compare(tail.size() - 14, 14, "/thumbnail.png") == 0));
+        if (is_thumbnail) {
+            const std::string id = tail.substr(
+                0, tail.size() - (tail.size() > 14 &&
+                                  tail.compare(tail.size() - 14, 14, "/thumbnail.png") == 0
+                                      ? 14
+                                      : 10));
+            if (!safe(id)) return error_response(403, "forbidden path");
+            const fs::path folder = presets / id;
+            if (!fs::is_regular_file(folder / "card.json", code))
+                return error_response(404, "no preset named " + id);
+            const fs::path image = folder / "thumbnail.png";
+            if (method == "GET") {
+                if (!fs::is_regular_file(image, code))
+                    return error_response(404, "that preset has no thumbnail");
+                return file_response(image, "image/png", asked);
+            }
+            if (method != "POST") return error_response(405, "GET or POST");
+            // A real PNG signature, so a wrong upload fails here rather than as a broken
+            // image in the page.
+            static const unsigned char kPng[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            if (body.size() < 8 || body.size() > 2u * 1024u * 1024u ||
+                std::memcmp(body.data(), kPng, sizeof(kPng)) != 0)
+                return error_response(400, "the thumbnail must be a PNG of at most 2 MiB");
+            std::ofstream stream(image.generic_string(), std::ios::binary);
+            if (!stream) return error_response(500, "cannot write the thumbnail");
+            stream.write(body.data(), static_cast<std::streamsize>(body.size()));
+            stream.close();
+            if (!stream) return error_response(500, "short write to the thumbnail");
+            Value answer = Value::object();
+            answer.set("thumbnail", Value(true));
+            answer.set("bytes", Value(static_cast<int64_t>(body.size())));
+            return json_response(std::move(answer));
         }
         if (!safe(tail)) return error_response(403, "forbidden path");
         const fs::path one = presets / tail;

@@ -180,6 +180,7 @@ window.RGB.I18n.register("en", {
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",
   "presets.kind.file": "file",
+  "presets.preview": "Preset preview",
   "assembly.take": "Bake take",
   "assembly.takeNote": "Retarget the exported motion onto this rig and write take.bvh",
   "assembly.takeRunning": "Retargeting…",

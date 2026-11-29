@@ -277,6 +277,7 @@ window.RGB.I18n.register("ja", {
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",
   "presets.kind.file": "ファイル",
+  "presets.preview": "プリセットのプレビュー",
   "assembly.take": "テイクを生成",
   "assembly.takeNote": "書き出したモーションをこのリグに再ターゲットして take.bvh を書き出します",
   "assembly.takeRunning": "再ターゲット中…",

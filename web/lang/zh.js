@@ -277,6 +277,7 @@ window.RGB.I18n.register("zh", {
   "presets.kind.fbx": "FBX",
   "presets.kind.vrm": "VRM",
   "presets.kind.file": "文件",
+  "presets.preview": "预设预览",
   "assembly.take": "生成角色动作",
   "assembly.takeNote": "把已导出的动作重定向到这套骨架上，写出 take.bvh",
   "assembly.takeRunning": "正在重定向…",
