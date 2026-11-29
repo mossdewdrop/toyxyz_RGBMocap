@@ -778,11 +778,20 @@ track (an expression track exists, above); and **no built-in card can ship** —
 path and a skeleton picture, not a mesh, and every character fixture in this tree is user data on
 a network drive.
 
-### 4. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
+### 4. The sole geometry is gated structurally now; torso fusion still is not
 
-`src/sole_geometry.cpp` and `src/surface_roll.cpp` shipped and are used by `source_animation.cpp`,
-but the two gates the plan names for them (`check_sole_level_cpp.py`, `check_torso_fuse_cpp.py`)
-were never written — and neither was the reference they are specified against:
+`check_sole_geometry_cpp.py` existed and **skipped on every run** — it needs torch and smplx for the
+reference comparison, which this machine does not have — and a skipping gate reads as a pass. Its
+invariant half runs now wherever the SMPL-X model is, this tree or the reference tree beside it
+(`E:	oyxyz_RGBMocap\modelsody_models\smplx`): four sole groups, finite numbers, a root
+translation that carries the probes with it (measured 1.6e-08 m), and a neutral rest pose whose four
+probes sit on the floor (spread 0.000 m, bound 0.05). The value comparison against
+`mocap.correction.SoleGeometry` still needs the ExMR runtime and prints why it skipped. What that
+leaves ungated is `src/surface_roll.cpp` (torso fusion): no probe tool reaches it and the reference
+it was ported from never existed, so there is nothing to compare it with — recorded, not guessed at.
+
+The plan's two gates (`check_sole_level_cpp.py`, `check_torso_fuse_cpp.py`) were never written, and
+neither was the reference they are specified against:
 `_legacy_python/reference_tools/` does not exist, so `sole_level.py` and `torso_fuse.py` are absent
 and `third_party/` carries FlowHMR, KimodoMotionCorrection, OSNet and eigen only. The upstream objects
 were searched too — every path in the history, and `git ls-tree -r 5a9726c`, the state this round
