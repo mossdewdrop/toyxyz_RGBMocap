@@ -236,6 +236,21 @@ This is the largest piece and the one [blender-export.md](blender-export.md) ite
 explicitly deferred ("Missing, out of scope for now"). This plan lifts that scope
 and splits it, so each milestone ships something usable.
 
+**Status (2026-11-29): this section is the plan, and round 2 shipped it differently — read
+[round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md) as the record.** Two places
+below are superseded and would mislead a reader who took them at face value:
+
+- **"What exists"** says user rigs, the mapping UI and presets are *none*. They exist now:
+  `src/rig_map.{h,cpp}` (geometric slot inference), `tools/rig_infer.cpp`,
+  `tools/rig_import_stage.cpp` with `rig_import.py` inside Blender, `tools/retarget_rig.cpp` (the
+  character retarget), and the assembly panel with its HTTP surface (B2b in the round-2 document).
+- **B.3's `retarget::fit` / `retarget::solve` / `retarget::unreachable` API was not built**, and
+  neither was `src/rig.{h,cpp}`: the shipped design is per-bone rotation transfer with hinge
+  solving inside `tools/retarget_rig.cpp`, keyed by the inferred slot map rather than by a
+  generalised `Rig` type. The reasoning in B.3 is still worth reading — it is why the retarget
+  applies a bone's rotation *delta* to the target's rest frame — but the signatures are not there
+  to call.
+
 ### What exists
 
 | Capability | State |
@@ -463,6 +478,13 @@ header preserved): identical spans, applied mask, and ankle targets to `1e-6`;
 plus a no-op assertion at strength 0 and an "intentional pivot untouched" case
 built from a synthetic fast-roll probe.
 
+**Not written, and not startable (2026-11-29): the reference module the gate names does not
+exist.** `src/sole_geometry.cpp` shipped and is used by `source_animation.cpp`, but this gate was
+never written, and the file it is specified against — `_legacy_python/reference_tools/sole_level.py`
+— is absent: `reference_tools/` is not in the tree at all. So this is a disclosed gap rather than a
+to-do someone can pick up; it needs that transcription first. `third_party/` has FlowHMR,
+KimodoMotionCorrection, OSNet and eigen, and no sole reference.
+
 **Risk.** The thresholds are empirical. Ship them as constants in one header with
 the reference's numbers, not scattered through the solve, so they can be tuned
 without touching the pipeline.
@@ -510,6 +532,13 @@ explanation when the base graphs are missing.
 module): fused locals, ankle positions to `2e-3 m`, no bone-length change, and
 identity when the two inputs are the same array. Plus an end-to-end run on the
 recorded project comparing frame counts and exportability.
+
+**Not written, and not startable (2026-11-29): the reference module the gate names does not
+exist.** `src/surface_roll.cpp` shipped and is used by `source_animation.cpp`, but this gate was
+never written, and the file it is specified against — `_legacy_python/reference_tools/torso_fuse.py`
+— is absent: `reference_tools/` is not in the tree at all. So this is a disclosed gap rather than a
+to-do someone can pick up; it needs that transcription first. `third_party/` has FlowHMR,
+KimodoMotionCorrection, OSNet and eigen, and no sole reference.
 
 **Risks.** The quality claim is subjective — do not put "better" in the UI, put
 "composed from the base checkpoint" and let the user compare. Doubling generation

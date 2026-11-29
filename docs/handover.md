@@ -1,4 +1,4 @@
-# Handover — 2026-11-28
+# Handover — 2026-11-28, updated 2026-11-29
 
 Everything a successor needs to pick this tree up: where things are, what is verified, what is
 open, and which environment facts cost time to learn. The authoritative record for the last
@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (100 at handover)
+check.cmd                                   :: every check (103 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -29,51 +29,309 @@ check.cmd check_fbx_cpp.py                   :: one check
 - Scratch goes to `.tmp\` (disposable). The suite copies the recorded project into `projects\`.
 - The checks read executables from `native_engine\build_gpu\Release\`, so a build is required
   before the suite means anything.
+- **The suite owns the machine; do not run anything else beside it.** Two certification runs
+  were turned red by work started in parallel — `check_reid_cpp.py` run in a loop while the
+  suite was going, and a CPU sweep of the SAM graphs holding 5.2 GiB — because
+  `check_dist_flow_cpp.py`'s packaged chain refuses to start under memory pressure. It reports
+  that as `packaged chain: failed in Ns` plus `artifacts: 3/6 missing`, which reads exactly like
+  a packaging regression. Both times the code was fine and the run was the problem.
+- A full suite run is an hours-long GPU job on this machine. One failure that looked like
+  starvation was **not**: `check_retarget_face_cpp.py` reported a bare `retarget failed:` because
+  the child had printed nothing, and reporting the child's **exit code** turned that into
+  `0xC0000005` — an access violation that reproduced once in forty runs and is fixed in the
+  section below. The lesson held up: make a failed child say how it failed, and keep a Debug
+  configuration, because checked iterators found the same bug 40 times out of 40. The five
+  retarget checks report the exit code and stdout for exactly this reason.
 
 ## State at handover
 
-- **100 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **103 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote).
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
 - The Round-2 port is complete: A1/A3/A4 (FlowHMR), B1–B5 (retarget), C1–C3 (face). A2 was
-  measured and closed as not transferable.
+  measured and closed as not transferable. "B5 complete" means the FBX half and the remembered
+  dialog — **VMD is not written**, which is open item 3 below.
 - The parity reference (`_legacy_python`) was re-synced to upstream `5a9726c` for every
   torch-free module the checks use; five modules stay as this tree's own torch-eviction fork
   because upstream's versions call `torch` (`flow_correction`, `flow_export`, `flow_placement`,
   `models`, `person_tracking`).
 
+## Closed since this handover (2026-11-29)
+
+### The retargeted take no longer lifts the character off the floor
+
+Knee flexion transfers to the source to the digit — the character's is
+`1.000 × source` with `r = 1.000` on both legs, and every thigh and shin direction
+matches to **0.00°** — and the lowest foot bone now sinks **1.0 mm** below its bind
+(limit 2 mm) with frames that put it back on the floor. Measured on the recorded take +
+Anna, 12 frames.
+
+Three defects, all in `tools/retarget_rig.cpp`, and none of them where the previous
+analysis pointed. The previous reading ("extension rises monotonically, so the leg
+transfer is wrong in its axis or its rest reference") was measuring a rigid rotation of
+the whole right leg: a rigid rotation preserves the *relative* knee angle, which is why
+flexion looked right while the leg pointed somewhere else.
+
+1. **The BVH reader unparented everything after the first `End Site`.** The `}` closing
+   an `End Site` block popped the joint that owned it, and the corruption cascaded:
+   `RightUpLeg` and `Spine` both came out `parent -1` (measured by dumping the parsed
+   hierarchy), so the right leg and the whole spine were driven by absolute rotations
+   with the hips' motion dropped. Worst thigh error 79.7°. `check_retarget_rig_cpp.py`
+   had the same fix long ago — its own comment says "an `End Site` block must not pop its
+   owning joint" — the tool never got it.
+2. **Positions and channels were built from the absolute bone frame.** The offsets the
+   file carries are in the *global rest* frame, so a reader multiplies them by the
+   accumulated rotation measured from the rest pose; feeding it the absolute frame
+   charged every child its parent's rest rotation a second time. Invisible on a bone
+   whose rest rotation maps its own axis onto itself (the left thigh's is exactly 180°
+   about Y — which is why the left leg looked exact and masked the bug) and worth 53° on
+   the right. `delta[]` (already computed for the FBX) is the frame both need.
+3. **The root ignored the take's absolute height, and the scale compared two different
+   quantities.** The reference (`_legacy_python/mocap/retarget/pipeline.py:31`) scales the
+   source's hips *relative to the source's own rest* and adds the target's rest height:
+   `root = points[:,0] * ratio; root[:,1] += rest[0,1] - source_rest[0,1] * ratio`. The
+   tool anchored on the take's **first frame** instead, so a take whose hips start
+   0.10 m below its bind (bent knees) left the character's hips at their bind height and
+   its feet 0.11 m up. Its `leg_length` also summed four offsets to the toe on the source
+   and one straight hip-to-foot hop on the target: **0.8168 against an honest 1.0745**.
+   Both now follow the reference (thigh + shin, averaged over both legs).
+
+The other two BVH readers in the tree were audited for the same class of mistake and are
+clean: `src/bvh_symmetric.cpp` models `End Site` as a stack marker of its own (it even rejects
+an End Site as a parent), and `src/biped_bvh.cpp` is a line rewriter that keeps no stack.
+`check_mixamo_retarget_cpp.py` already avoids the BVH↔FBX blindness because it diffs the C++
+against `mocap/mixamo_rig.py` on identical inputs rather than against another reader of ours.
+
+Consequence for B5a: the BVH↔FBX agreement that step declared is now real rather than two
+readers sharing one wrong convention. Both files hold the same rest-relative frames and
+agree to **1.5e-6 m** over 149 bones × 12 frames, and the FBX row was switched from the
+absolute frame to `delta[]` to match — the writer's own offset invariant rejects the
+absolute one as soon as the positions are the true ones.
+
+### Two gates were skipping, and a skipping gate reads as a pass
+
+Auditing the suite's own log for `skipped` lines (which the conventions below require a check
+to do only when its fixture is absent) turned up two that were measuring nothing on a machine
+where Blender *is* installed:
+
+- `check_rig_infer_cpp.py` reported "no descriptor and the fixture import is unavailable" on
+  every run. Its `import_fixture` searched two environment variables and two folders under the
+  tree instead of calling `blender_path.locate`, which is the exact trap recorded under
+  "Environment facts" — so the gate that is supposed to hold "≥18/22 slots from geometry alone,
+  stable across re-import" never ran, while the check beside it imported the same fixture
+  through the same script. Fixed; it now measures 20/22, mirrored, repeatable.
+- `check_rig_import_cpp.py` skipped with "give --descriptor or --source" because the suite
+  passes no argument. It now defaults to the Anna fixture, so the descriptor contract (buffer
+  table, rest chain, inverse binds, skin, triangles, deterministic re-import) is checked on
+  every run instead of none.
+
+Both are the same failure mode as the retarget gate: green because nothing was asked. The lesson
+generalises — when auditing, read the log for what *did not* run, not only for what failed.
+
+### `check_reid_cpp.py` was measuring the detector's drift, not the crops
+
+The same audit found a third gate whose numbers were not about the code it names. Its
+docstring says the feature comparison "isolates the crop and resize code", but it runs
+`detect_video` each time, and the detector's cuDNN plan is not reproducible per process — so
+the *boxes* changed between runs, the crops changed with them, and the feature difference came
+out at 3.07e-3 on most runs and 6.26e-3 on others against a 5e-3 bound. The suite failed about
+one run in ten for a reason outside the code under test.
+
+It now sets `RGB_MOCAP_CUDNN_ALGO=DEFAULT` for its own process — the same knob
+`check_detect_cpp.py` already used — and four consecutive runs are bit-identical to the last
+digit: 227972 differing crop bytes, max 1 grey level, features 3.072e-3. The product still
+leaves the plan open, deliberately: a fixed plan costs about half the detector's throughput.
+
+Sibling of open item 1 in the *failure mode*, not in the cause — and the difference is the
+useful part. The detector's drift **is** the plan, and pinning it fixes the detector exactly.
+Item 1 already measured that SAM's spread is *unchanged* by pinning
+([round2](round2-flowhmr-retarget-face.md): 4.8e-3 then 8.5e-3 with the plan pinned in both the
+denoise service and SAM's provider), so SAM's kernel is unfixed by every standard switch that
+was tried — which is why the thread count was the first thing ruled out (measured, negative:
+item 1), and why a plan pin is not the answer there.
+
+One more fact from the same audit, so it is not re-derived: `native_engine/tools` also holds
+**20 `check_*.py` that the suite never runs** — `check.cmd` takes `check_*_cpp.py` and
+`check_*_import.py` only. Twelve of them import `torch` and cannot run on this tree by design
+(they are the pre-port parity checks). Of the eight that do not, `check_sam_service.py` needs a
+golden `native_engine/data/sam_token.npz` that is not in the tree, so it cannot pass; the rest
+are the VGGT/viewer/preprocess investigation probes of the rounds that closed A2 and the viewer.
+None of them is claimed as a gate anywhere in these docs.
+
+### `retarget_rig --face` crashed once in forty runs, and the cause was a stale child list
+
+Two certification runs went red on `check_retarget_face_cpp.py` with a child that printed
+nothing. The exit code the checks now report made it a fact rather than a shrug:
+**3221225477 = 0xC0000005**, an access violation. Measured with a loop over the tool
+(`.tmp/resync/repro_face_crash.py`): 1 crash in 40 runs of the *same* input, so what varied was
+not the data.
+
+A **Debug build** (configured into `native_engine/build_dbg`, never installed) turned it into
+40 failures out of 40 with the message `vector subscript out of range`, because checked iterators
+test what Release only reads: `rig_map::load` builds `rig.children` with one entry per loaded
+bone, and the face path appends twenty bones to `rig.bones` **without growing `children`**. The
+leaf test then indexed `children[149..168]` — one past the end of a
+`std::vector<std::vector<int>>`, whose garbage `size()`/pointer happened to be dereferenceable
+most of the time and not always. The append now pushes a child list per face bone and registers
+it under the head, which changes nothing else: the head already has ten children, so its own
+leaf status is unchanged.
+
+After the fix: 0 of 15 in Debug, 0 of 60 in Release, and all five retarget gates pass. Two
+lessons earned twice over in this round: **report the child's exit code** (an empty failure
+string is not an empty cause) and **keep a Debug configuration around** — a 2.5% heap fault is
+minutes of guesswork and one build of certainty.
+
+`face_valid` is parsed at load and then never consulted — checked, and it costs nothing: the
+mask is informational. `face_track` already repeats the last good sample into `values` for a
+gap and records 1 tracked / 2 held / 0 unseen (the last is neutral before the first detection),
+so applying every row is exactly the intended behaviour and a hold is already in the data.
+
+### The retarget is gated on every distinct recorded motion, not one take
+
+`check_retarget_takes_cpp.py`. Both existing retarget gates drive `motion.bvh` alone. The recorded
+project holds five BVH files but only **two distinct motions** — `motion.bvh` is byte-identical in
+its MOTION section to `corrected_initial_motion.bvh` and to `corrected_initial_flow-*.bvh`, and the
+two `initial_*` files are the pre-correction pass — so the gate dedupes by that digest and runs one
+representative of each, twice, with the face take attached: 169 joints, finite positions, and a
+swing above 0.1 m.
+
+Why it exists: the face path crashed once in forty runs *on one take*, and a gate that only ever
+sees one take cannot tell a data-dependent fault from a lucky sample.
+
+It also caught a mistake in its own first version worth keeping: the "not a still take" bound was
+`worst |position| > 0.1`, which passes for any take because the recorded actor stands ten metres
+down the z axis. It measures the **swing** now — and reports 0.778 m on the corrected motion,
+independently agreeing with the 0.778 m `check_retarget_rig_cpp.py` prints for the same take.
+
+### The retargeted FBX is read back by Blender (`check_retarget_fbx_import.py`)
+
+B5 accepts that the take "exports to FBX and re-imports in Blender with bone count, names,
+hierarchy and animated endpoints intact", and nothing executed it: `check_retarget_rig_cpp.py`
+compares the written FBX with the BVH of the same take through *our own* parsers — precisely the
+blindness that let the leg defect stand for a round. The new gate drives Blender over the file and
+asserts the half Blender can be trusted for:
+
+- **149 bones** matching the descriptor, and `<bone>_end` leaf markers are the importer's own
+  convention: the take imports as **248** bones, which is 149 plus one per leaf and would look
+  like a defect to anyone who did not know.
+- **names and hierarchy** equal to the descriptor, in order.
+- **one action**, 1490 curves, frames 1-12 (Blender numbers from 1 where the take starts at 0).
+- **the root moves 0.190 m and the next-largest mover is 0.000** — FBX node translations are
+  local, so this is what an animated rig looks like and a still one cannot fake it.
+
+Bone *positions* are deliberately not compared: the importer re-derives a head from its own roll
+and length, which is why `fbx_probe_positions.py` was abandoned after reporting 0.62 m on the
+known-good pair.
+
+### There is a sole gate now (`check_retarget_soles_cpp.py`)
+
+It was blocked on the float; with the float gone it measures. The metric is bone-relative
+(lowest six bones at rest, i.e. ankles and toes), which is what makes it measurable
+without skinning the character — so it is a lower bound on sole penetration, not a mesh
+measurement. It fails if the feet never come back to the floor, so a floating take
+cannot pass it vacuously. Suite is **103 checks**.
+
 ## Open work, in priority order
 
-### 1. The retargeted take lifts the character off the floor — **a defect, not a tolerance**
+### 1. B3's fingertip acceptance is unmet, and it is measurable now
 
-With Anna retargeted from the recorded take, the lowest non-root bone starts at **0.2146 m**
-against a **0.126 m** bind (88 mm high) and rises to **0.3842 m**, staying there, while the
-source's feet leave the floor by at most 137 mm and come back. Confirmed twice — the probe's
-forward kinematics and a Blender import of the same BVH agree to the digit.
+**Status, and read this before the rest: the analysis was corrected twice.** The acceptance is
+unmet at 9.6-15.2 cm; the cause is that `retarget_rig` never aligns the two rigs' rest directions,
+which the reference does for every bone (`solver.py`'s `baseline`); applying that alignment cuts the
+error to **3.3-7.3 cm** but breaks three gates on its own, because alignment is only the
+| alignment on the **hand and its fingers only** | **3.5-7.3 cm** | distal 15.1°, proximal 82.4° | only the distal-bend assertion fails |
+reference's *first* stage. **Current conclusion: "The missing piece is identified" below**, with
+the porting cost itemised after it. The two earlier attempts — conjugation and the palm-frame
+form — are recorded because they were measured, and both were wrong for instructive reasons.
 
-The legs are not reproducing the source's knee flexion: hip-to-ankle extension rises
-monotonically (0.522 → 0.669 m) where the source dips then recovers (0.570 → 0.564 → 0.694,
-scaled by the retarget's 0.8168).
+"Fingertip positions stay within 1.5 cm of the source fingertip" was never gated because the BVH
+and FBX disagreed at the time. Measured on 2026-11-29 (`probe_fingertips.py`): **9.6-15.2 cm**, and
+**10 cm joint-for-joint even on the two fingers with a complete three-bone chain**, so it fails by
+an order of magnitude and is not merely the unmapped phalanges.
 
-Ruled out so far: root placement (it is anchored to `root_rest + scaled displacement`), the
-inferred map's duplicated `Spine1`/`Spine2` slot (the legs hang from `Hips`, the root). The
-inference map is still wrong on its own account — `rig_infer` maps two spine slots to one bone,
-leaves both toe slots unmapped at confidence 0, and returns finger slots at 0.6 with duplicates.
+**Cause measured, and it is not the code.** For all 20 mapped finger bones the *animated*
+direction error equals the rigs' *rest* disparity to two decimals (46.5-70.0°): the transfer
+applies the source's rotation to the character's rest direction, and the two binds differ. The fix
+that follows from the leg precedent — conjugate by the per-bone rest alignment — was implemented
+and made the acceptance's own metric **worse** (worst disparity 70° → 169°), so it was reverted.
 
-Next: compare the knee flexion angle (`UpLeg → Leg` against `Leg → Foot`) on both sides per
-frame. If the character's is a scaled or rest-displaced version of the source's, the
-delta-from-rest transfer for legs is wrong in its axis or its rest reference.
-`check_retarget_rig_cpp.py` does not catch this because it compares BVH against FBX — two
-readers sharing one convention — not source against character.
+**The missing piece is identified, and it is the reference's, not a new idea (2026-11-29).** The
+reference does not have this problem because its baseline aligns the rest directions before
+transferring anything — `solver.py`: `offsets[j] = align(trest[k]-trest[j], srest[k]-srest[j])`,
+then `desired = source_world @ offsets`, for every bone. `retarget_rig` has no such step, which is
+why its legs and spine transfer exactly (their rest directions already agree, so the alignment is
+the identity) and its fingers do not.
 
-### 2. No sole gate exists (`check_retarget_soles_cpp.py`)
+Tried, measured, reverted — the numbers say the rule is right and that it cannot be adopted alone:
 
-B4's "whole-body sole penetration ≤ 2 mm" is asserted only for the FBX bind. A bone-relative
-probe measures it, but against a take that floats a third of a metre any threshold would measure
-nothing, so nothing was added. Blocked on item 1.
+| Variation | Fingertip error | Knuckle bends | Gates |
+|---|---|---|---|
+| shipped | 9.6-15.2 cm | distal 10.1°, proximal 46.6° | all pass |
+| alignment on fingers only | 6.5-13.6 cm | distal 33.4°, proximal 79.0° | the distal-bend gate fails |
+| alignment on **every** mapped bone, as the reference does | **3.3-7.3 cm** | distal 15.1°, proximal 82.4° | **three fail** |
 
-### 3. SAM's inference is not reproducible across runs
+Aligning everything gives a three-to-four-fold better fingertip, and breaks the leg direction, sole
+and finger gates — because the spine's rest direction differs too, so aligning it moves the whole
+body. The reference can do this because the aligned baseline is only its first step:
+`characterize`, `refine` and the contact correction repair what alignment distorts. This tree's
+character retarget is a rotation transfer with a hinge solve and nothing after it.
+
+So the criterion is **reachable in principle** — the best measured fingertip is 3.3 cm, and a
+hand-aware version could plausibly reach 1.5 — but only as part of the reference's pipeline, which
+is a piece of work rather than a knob. That is the choice to make: port the reference's align +
+repair stages, or accept 10-15 cm on a character whose bind differs, with the curl gated at 12°.
+
+The scoped variant is worth naming: aligning the hand and its fingers passes the rig, sole and
+clavicle gates and fails **only** the distal-bend assertion I set from the unaligned behaviour — so
+the choice is cleanly *placement against pose*, and that 12° bound was tied to one side of it rather
+than being a fact about the retarget. Whoever takes the decision has the four rows above and two
+probes (`probe_fingertips.py`, `probe_finger_bends.py`) to re-measure with.
+
+If that work is taken on, these are the stages `retarget_rig` does not have, in the order
+`pipeline.py` runs them — each is what makes the aligned baseline usable rather than a distortion:
+
+- `corrected_world` (+ the per-rig calibration record) — the offsets and clavicle corrections that
+  keep the collar and the per-chain scale sane;
+- `characterize` — measures what the transfer produced against the source so the next stage has a
+  target to correct towards;
+- `desired` — per-joint world rotations from the neutral calibration, which is where the limbs get
+  snapped to the intended direction rather than inheriting the baseline's drift;
+- `refine` / `solve` — the bounded optimisation against contact and reach goals, the stage that
+  actually recovers fingertip placement;
+- `foot_calibration` and `stabilize` — the sole and root passes this tree already has in spirit
+  (`sole_geometry`, `scene_floor`) but not wired into the character retarget.
+
+The honest estimate is days, not hours, and it would replace most of the current transfer rather
+than extend it — which is why the shipped behaviour was left as measured and reverted.
+
+**Two more things measured on 2026-11-29, which narrow that decision.** First, the *bend at each
+knuckle* — an angle between consecutive segments, so it needs no frame convention and no scale:
+the distal knuckle already reproduces (46.2° source against 46.0° character; 39.5 against 39.8,
+worst frame 6.8-10.1°), while the **proximal knuckle at the palm does not** (10.5-36.7° off). So
+the curl down a finger is right and the finger's *root angle relative to the hand* is what is
+wrong — a much narrower defect than "the fingers are 60° out".
+
+Second, the natural fix for that is closed on this rig: transferring in the palm's frame,
+`R_target = target_world(hand) * R_src(hand)^T * R_src(finger) * R_rest`, is **algebraically
+identical to what the code already does** whenever the hand's rest rotation is the identity, which
+it is for Anna — implemented and measured byte-identical before being reverted. It would differ
+only on a rig whose hand rest is not identity, and nothing here can judge whether it would then be
+better. So the open question is not "implement the palm-frame transfer"; it is *what the criterion
+should measure*, and the knuckle table above is the evidence for choosing it.
+
+### 2. SAM's inference is not reproducible across runs
+
+**Status: characterised, and the recommendation is to stop — this is not a product problem.**
+The drift is one graph (`token_init.onnx`), one output (`image_features`), **one ULP**, and it
+happens between two launches inside the service with the same feed. It costs **0.016-0.029 px** on
+the hand boxes, two orders of magnitude below a pixel and a hundred times below the 3.3 px this
+tree already carries against the reference recording. Naming the kernel needs a profiler or ONNX
+surgery, and neither is worth that. The durable value is the oracle: `sam_service
+--repeat-graph token_init.onnx` (or `RGB_MOCAP_REPEAT_GRAPH`) answers "does this service reproduce
+itself?" in four seconds on one frame — use it if the drift ever grows or a parity gate trips.
+The evidence behind each of those statements follows; the shape of the difference, the eliminated
+mechanisms and the tools are all below.
 
 `sam_tokens` on *identical* frames and boxes moves `tokens` by 0.22–0.54 and hand boxes by
 0.026 px; the reconstruction moves ~0.33° in `rot6d` and 1.2 mm in `trans`. Ruled out by
@@ -81,24 +339,187 @@ measurement: the cuDNN plan, CUDA-graph capture, cuBLAS workspace, backend fallb
 and the camera are bit-identical. Naming the kernel needs a profiler — the Nsight install here
 is 2019.5.2, far older than the driver.
 
-### 4. C1c: the face stage is unvalidated
+**Narrowed by measurement on 2026-11-29, and the cheapest hypothesis is dead.** Three runs, all
+on `.tmp/resync/samfix/` (4 frames, one box per frame, from the recorded detections), with the
+probe written for it (`probe_sam_repeat.py`):
+
+| Experiment | Result |
+|---|---|
+| 3 runs, default threads | tokens move `1.66e-1` and `8.9e-2`; `cam_t` 5.0e-4; hips 6.1e-5; hand boxes 1.6e-2 px — the drift reproduces on 4 frames |
+| 3 runs, `RGB_MOCAP_WORKER_THREADS=1` | tokens move `1.0e-1` and `1.6e-1` — **unchanged**. The child's own argv was read back and carries `--threads 1`, so the knob was live and intra-op **CPU** reduction order is *not* the cause |
+| the same 4 frames sent **twice inside one process** (rows 0-3 vs 4-7) | tokens differ by `1.71e-1`, `cam_t` 3.5e-4, hand boxes 1.8e-2 px |
+
+The third row is the useful one: it rules out everything that is decided once per process — the
+cuDNN plan, the TRT/CUDA fallback, session setup — because two identical requests in one process
+still disagree. The drift is **per kernel launch**. And SAM's graphs carry no fused attention op
+(grepping `models/graphs/sam/*.onnx` finds no `Attention` node at all, so `attn_probe`'s subject
+is the VGGT graphs, not these), which leaves a standard op whose accumulation varies between
+launches — a cuBLAS split-k reduction accumulating through atomics being the obvious one of those.
+ORT exposes no atomics-mode switch, and `CUBLAS_WORKSPACE_CONFIG` was already measured as having
+no effect.
+
+**The bisection tool is in (`tools/graph_determinism`, 2026-11-29) — and it eliminated the
+graphs.** It loads one graph or a whole directory, feeds a **fixed-seed** input (zeros would hide
+the defect: a reduction over zeros is order-independent), runs each graph `--runs` times and
+reports which stop reproducing. Measured:
+
+| Run | Result |
+|---|---|
+| CPU EP, 2 runs | all 30 loadable graphs bit-identical |
+| CUDA EP, 3 runs | all 30 bit-identical |
+| CUDA EP, seeds 7 / 1234 / 99991, 2 runs each | no graph differs on any input |
+
+So **no single session is nondeterministic**, on either provider, for any input tried. That is
+the opposite of the obvious suspect and it moves the question: two identical *requests* to the
+service still differ (measured above), while every graph they run reproduces itself, so what
+differs between the requests is **the tensors the service feeds the graphs**, not the graphs.
+The strongest candidate left is a per-request input buffer that is only partly written and
+reused across requests — a padding region or a stale arena slice — which would leave each graph
+internally deterministic while handing it slightly different data each time.
+
+**The root is one graph, and it is `token_init` (2026-11-29).** `sam_service` takes
+`--dump-graphs <dir>` (or `RGB_MOCAP_DUMP_GRAPHS`, since `sam_tokens` spawns the child with no
+arguments) and writes every graph's inputs *and outputs* per request as
+`<graph>__<in|out>_<name>_<shape>_run<N>.f32`. Feeding four frames and then the same four again,
+and comparing all 153 tensors of a frame against its repeat:
+
+- **47 tensors are bit-identical**, including the body `backbone` output and the whole hand
+  branch's inputs;
+- the **smallest difference is `token_init.onnx`'s output `image_features_1x1280x32x32`, at
+  9.537e-07 — while all four of its inputs are 0.000e+00** and its other three outputs are
+  identical too. Its `augment`, `pose` and `tokens` outputs do not move; only `image_features`;
+- that tensor is what `decoder_layer0..5` receive as `image` and what `keypoint_update` receives
+  as `image_feature` — all of them differ by the same 9.537e-07, so one divergence propagates
+  everywhere and everything else is downstream of it.
+
+Every same-frame pair differs — 0↔4, 1↔5, 2↔6 by 9.537e-07 and 3↔7 by 4.768e-07 — and those are
+**exactly one ULP** at magnitudes 8 and 4. It is per launch and it is the smallest representable
+difference, in one tensor.
+
+**Two corrections to earlier notes, both from the output dump.** First, the "divergence inside
+`backbone`" reading was wrong: the tensor measured as `decoder_layer0`'s input is `token_init`'s
+output, not backbone's, and the body `backbone` output is bit-identical. Second, every earlier
+elimination was measured on `backbone` — a graph that never drifts — so none of them counted.
+
+**Everything cheap is now eliminated on the culprit itself.** With `token_init`'s four exact
+dumped tensors as `--feed` arguments, the probe reconstructs the service's configuration a step at
+a time, and every step is bit-identical over six runs:
+
+| On `token_init`, real feeds | Result |
+|---|---|
+| 6 runs, nothing else loaded | identical |
+| a second session (`backbone.onnx`) held open, as the service holds every session | identical |
+| that companion **run** three times first, to fragment the arena | identical |
+| `--threads 8`, the count the services pin | identical |
+| `--arena 0` (ORT's `kNextPowerOfTwo`, the service's real setting) and `--gpu-mem-limit` 6 GiB | identical |
+
+Meanwhile the service differs on *every* repeat pair — 0↔4, 1↔5, 2↔6 at 9.537e-07, 3↔7 at
+4.768e-07, each exactly one ULP. So the decisive fact is established from inside: **two calls with
+identical inputs, four requests apart, do differ in the service, and the same two calls do not
+differ outside it**, even with its session options, its thread count and its arena strategy
+copied. `token_init` is also not in the capture list (`body_loop`, `hand_loop`, `backbone`,
+`hand_backbone`, `hand_image_cond`, `hand_token_pieces`, `hand_box_head`), so it runs through the
+plain path in both places.
+
+**The service can now answer from inside, and the answer is per launch.** `sam_service` takes
+`--repeat-graph <name>` (or `RGB_MOCAP_REPEAT_GRAPH`) and runs that graph a second time on the
+same feed, immediately, in the same session, appending `<dump>/repeat.log` with the difference —
+needed because a caller like `sam_tokens` never sees the child's stderr. On `token_init.onnx`:
+
+| Configuration | Second launch against the first |
+|---|---|
+| as shipped | 9.54e-07 / 1.43e-06 / 4.77e-07 / 4.77e-07 (9k-18k of 1.6M values) |
+| `SAM_CUDA_GRAPH=""` (capture off everywhere) | still 4.77e-07-9.54e-07 |
+| `SAM_SEQUENTIAL=1` (ORT sequential execution) | still 4.77e-07-9.54e-07 |
+
+So the drift is **between two launches of one graph in one session, with the same feed** — not
+between requests, not capture, and not ORT's parallel node scheduling. It is a kernel inside
+`token_init.onnx` whose reduction order varies per launch, and the standalone probe not
+reproducing it remains an open gap in the reconstruction (same ORT DLL, same provider, same
+threads, arena strategy and memory limit copied).
+
+**Where the difference lives, as far as measurement goes.** In `image_features` (1280x32x32) it
+is spread over **all 1280 channels** (4-20 values each, median 11), sparse over the 32x32 grid
+(13 of 32 rows, 23 of 32 columns), with magnitudes from 1e-11 up to 9.5e-7 — the small ones are
+values near zero, where an ulp is that small. That shape says *a reduction over the spatial grid
+whose order varies*, not a per-channel normalisation, and it is as far as a data-only analysis
+can narrow it.
+
+**Recommendation: stop here, and say so out loud.** Naming the kernel needs either a profiler
+(Nsight 2019.5.2 is too old for this driver) or cutting `token_init`'s ops, which needs an ONNX
+editor in the project runtime that the tree does not have. The measured cost of not knowing is
+**1.5 ULP in the tokens and 0.016-0.029 px on the hand boxes**, two orders of magnitude below a
+pixel and a hundred times below the 3.3 px median this tree already carries against the reference
+recording. That is not worth a new dependency and a day of graph surgery. The value of what
+exists is the *oracle*: `--repeat-graph` answers "does this service reproduce?" in four seconds,
+so if the drift ever grows, or a parity gate starts failing on it, the tools to chase it are
+already in place.
+
+`--gpu` also needs the CUDA/cuDNN folders on PATH (the services get them from `services.cpp`'s
+builder, a bare process does not, and the provider otherwise fails with `LoadLibrary ... error
+126`); the tool's header records the two folders on this machine.
+
+The same sweep found that `body_decoder.onnx`, `head_core.onnx` and `head_static.onnx` **cannot be
+loaded at all** — ONNX Runtime rejects a node whose first input has an empty name — and
+`head_filled.onnx` rejects a synthesized shape. None of the four is named anywhere in
+`sam_service.cpp`, so they are unused exports sitting in the model store, which is why nothing
+noticed; they also ship in `dist/models`, so removing them is a packaging decision.
+
+### 3. C1c: the face stage is unvalidated
 
 The only face clip in either tree is a screen recording of the application's own window, so the
 landmarker confabulates geometry on it (MediaPipe finds no face anywhere in it). Everything the
 round landed in `face_track` is gated on contract, not on values. **Needs a real frontal
 close-up**: a few seconds, face ≥ ~200 px, ideally a blink and a jaw opening.
 
-### 5. VMD export and B6's built-in character cards
+### 4. VMD export and B6's built-in character cards
 
 Neither is written. Upstream's VMD exporter runs inside Blender against a **PMX** rig, and the
 additional-transform grants and root-cancellation bones are what make the file animate
 correctly — a container without them loads and animates wrongly. Needs a PMX character and the
 PMX side of the character path.
 
+### 5. The sole-levelling and torso-fusion passes are ungated, and cannot be gated yet
+
+`src/sole_geometry.cpp` and `src/surface_roll.cpp` shipped and are used by `source_animation.cpp`,
+but the two gates the plan names for them (`check_sole_level_cpp.py`, `check_torso_fuse_cpp.py`)
+were never written — and neither was the reference they are specified against:
+`_legacy_python/reference_tools/` does not exist, so `sole_level.py` and `torso_fuse.py` are absent
+and `third_party/` carries FlowHMR, KimodoMotionCorrection, OSNet and eigen only. Both passes are
+therefore running on their own say-so: nothing compares them against anything. Recorded rather than
+guessed at, per this tree's convention, and disclosed in `camera-character-and-quality.md` beside
+the checks that promise them.
+
 ## Environment facts worth knowing
 
 - **The card is 8 GiB.** SAM (5.3 GiB) and VGGT (5.7 GiB) do not both fit; the pipeline loads
   them one after the other. Watch for provider fallbacks under pressure.
+- **System RAM is a second, quieter constraint.** The machine has 64 GiB, but
+  `check_dist_flow_cpp.py` (the packaged chain) refuses to start when Windows' allocation
+  headroom is small, and reports it as `packaged chain: failed in 91s -> FAIL` followed by
+  `artifacts: 3/6 missing motion.fbx,motion_mesh.json,motion_vertices.f32` — which reads like a
+  packaging regression. It is not: the `log tail:` line under it names the holders (measured
+  once: msedge 9.4 GiB, the chain's own `sam_service` 7.9 GiB, VS Code 4.2, Blender 2.8). Read
+  that line before believing the artifact list, and re-run when the machine is quiet.
+- **The desktop shares the card, and one check notices.** `check_camera_policy_cpp.py`'s
+  tight-budget case runs the stage against a simulated 6 GiB of VRAM, so on an 8 GiB card it needs
+  about that much *actually free*. Measured 2026-11-29: it failed inside a suite run with 2065 MiB
+  held by other processes and passed alone at 1916 MiB, with identical code. It now prints the
+  stage's own last lines when it cannot run — and those lines say it is **not** always the card:
+  one run failed with `error: camera: corrupt camera response`, which means the vggt service's reply
+  header did not match (wrong magic or frame count, or a non-positive dimension) rather than an
+  allocation failure. Seen twice on 2026-11-29 — once in a suite run, once alone — and not
+  reproduced in three consecutive runs after that. Both of those errors used to be raised with an
+  empty child tail, so the cause was invisible; they now carry `child_.tail()` like their siblings,
+  which is what the next occurrence should be read from.
+- **Editing sources from a shell heredoc mangles backslashes.** A heredoc that should emit two
+  backslashes sometimes arrives with one, and a Windows path's separator can arrive as a tab. In
+  this round that silently produced a C++ character literal holding a lone backslash (a syntax
+  error), a path whose separator was a tab, and a Blender path carrying a backspace character —
+  each one costing a rebuild. Build every backslash with `chr(92)` and print what was written, or
+  use the editor tools instead of a script. Check the file's line endings first as well:
+  `retarget_rig.cpp` and `check_retarget_rig_cpp.py` are CRLF while most Python is LF, so a
+  search-and-replace written for one silently matches nothing in the other.
 - **`.gitattributes` is `* -text`** — bytes are stored verbatim and line endings differ per
   file (many sources are CRLF, most Python is LF). When editing with a script, preserve each
   file's own ending: a whole-file flip shows up as thousands of changed lines and obscures the
@@ -106,14 +527,23 @@ PMX side of the character path.
 - **`_legacy_python/` has no git history to fall back on.** The pre-re-sync copies of the modules
   that changed are in `.tmp/resync/legacy_backup/` — which disappears with `.tmp`.
 - **Blender is located by `native_engine/tools/blender_path.py`**, which mirrors `src/blender.cpp`.
-  On this machine it resolves to `D:\SteamLibrary\steamapps\common\Blender\blender.EXE` (5.0).
+  On this machine it resolves to `D:\SteamLibrary\steamapps\common\Blender\blender.EXE`, which now reports **5.3.0** (it was 5.0 when the round-2 checks were written; the suite is green on the newer one).
   Use that function rather than re-implementing a search: a check that cannot find Blender the
   way the application does reports "not configured" and skips, which says nothing about the
   machine.
 - **ONNX Runtime** is `sdk/onnxruntime` (recorded in the CMake cache as `ORT_DIR`).
 - **The probes behind the numbers in this document** live in `.tmp/resync/*.py` — `measure_detect`,
   `measure_sam`, `probe_retarget_soles`, `lowest_noroot` (Blender) and the line-ending-safe edit
-  scripts. They are disposable; re-create from the doc if `.tmp` is gone.
+  scripts. 2026-11-29 added `probe_orders.py` (forward kinematics that honours each joint's
+  declared rotation order — the one that disproved "the legs do not reproduce the flexion"),
+  `probe_hip.py`, `probe_knee.py`, `repro_face_crash.py`, `probe_sam_repeat.py`,
+  `probe_fingertips.py` and `probe_finger_bends.py`, plus the
+  four-frame SAM inputs in `.tmp/resync/samfix/`. They are disposable; re-create from the doc if
+  `.tmp` is gone. One artefact is worth keeping until the SAM question is settled: `.tmp/sam_dump`
+  is the 153-tensor, eight-run dump the `token_init` finding rests on (2.4 GB — inputs and
+  outputs for every graph, `_run0..7`, where frames 0-3 repeat as 4-7). Regenerate it with
+  `RGB_MOCAP_DUMP_GRAPHS=<dir> sam_tokens --frames .tmp/resync/samfix/frames8.npz --boxes
+  .tmp/resync/samfix/boxes8.npz --gpu`.
 - `native_engine/.tmp_face_track_backup.cpp` is an untracked leftover from earlier work. Nobody
   has claimed it; delete or keep deliberately.
 

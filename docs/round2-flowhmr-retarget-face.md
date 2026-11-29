@@ -573,7 +573,8 @@ and writes a BVH on the character's **own** hierarchy:
 `check_retarget_rig_cpp.py` gates it on the recorded take + Anna: 149 joints,
 hierarchy equal to the descriptor, **bone offsets equal to the character's to
 5e-10 m**, timing preserved, root travel ratio equal to the reported scale
-(0.8168), and every bone finite with a real swing (0.188 m). It passes.
+(0.8168 at the time; **1.0745** and a 0.778 m swing after the 2026-11-29 fixes below), and every
+bone finite with a real swing (0.188 m). It passes.
 
 Three bugs the gate caught, all in parsing rather than maths: the BVH `Frame Time`
 label is **two** tokens; an `End Site` block must not pop its owning joint; and the
@@ -760,7 +761,96 @@ Two things this step does **not** claim. The 1.5 cm fingertip acceptance is not 
 through the written take: exported joint positions still read 1.32 m apart between the BVH
 and the FBX (the parked B5a question), so a positional gate would be measuring the decoder.
 What is asserted instead is the binding — the rule — and the per-bone transfer it feeds is
-already gated. And "mirroring fills empty opposite slots only" is still open, but not on this fixture:
+already gated.
+
+**The obstacle above expired on 2026-11-29** — the BVH and FBX now agree to 1.5e-6 m on frames
+that are the true ones, so a positional gate would measure the retarget rather than a decoder.
+B3's "fingertip within 1.5 cm of the source's" is therefore writable now, and it is *not* written:
+what it should compare has to be decided first, because the character is scaled by the leg ratio
+(1.0745 on Anna) and placed at the source path, so neither absolute world positions nor raw
+distances are the same quantity on the two sides. The honest candidates are the fingertip's offset
+from the wrist divided by each rig's own hand size, or the fingertip direction from the wrist. That
+is a design decision, not a measurement, which is why it is recorded rather than guessed.
+
+**Measured on 2026-11-29, and the acceptance is not met — by an order of magnitude.** The probe
+(`.tmp/resync/probe_fingertips.py`) compares each finger's deepest mapped bone against the source's
+phalanx 3, both taken from the wrist and normalised by that finger's own rest length, over the
+certified take's 12 frames:
+
+| Finger | median | max |
+|---|---:|---:|
+| Thumb, both hands (2/3 mapped) | 9.6-9.7 cm | 9.9-10.0 cm |
+| Index, Middle, Ring, Pinky (1-3 of 3) | 11.1-14.9 cm | 12.2-15.2 cm |
+
+Even the two fingers with a complete three-bone chain measure **10 cm joint-for-joint**, which is
+most of a finger's length, so unmapped phalanges are not the whole story — though they contribute:
+the map names 20 of 30 finger bones, 1-3 per finger.
+
+**The likely cause, stated as a hypothesis rather than a finding:** the finger transfer applies the
+source's world rotation to the *character's* rest direction, exactly as the leg transfer did, and
+Anna's rest hand is a relaxed A-pose hand while the source's is Mixamo's flat one. For the legs both
+rests pointed straight down, so the transfer came out exact; finger rest directions differ per
+finger, so the transferred direction differs by that disparity. That is the same class of defect
+the leg fix addressed and it is **not verified** — the next step is the cheap one that settled the
+legs: compare rest directions per finger, the way `probe_orders.py` compares them.
+
+**Both of those are now measured, and the obvious fix makes it worse.** For all 20 mapped finger
+bones the animated direction error equals the rest disparity to two decimals — 46.5° to 70.0° — so
+the rotation transfer does exactly what it says and the fingers point wrong only because the binds
+differ. The fix that follows from the leg precedent, conjugating the transfer by the per-bone
+alignment `A` (`R_target = A R_source A^T R_rest`), was implemented and measured: the worst
+animated disparity rose from **70° to 169°** and two fingers got further from the source (right
+middle 14.5 → 18.1 cm median). **Reverted.**
+
+The reason is about the acceptance rather than the code. Conjugating preserves the finger's
+rotation *relative to its own rest* — the curl — and deliberately lets the finger point elsewhere
+than the source's, because co-directing would reshape the character's hand into the source's. A
+probe that compares absolute directions and absolute fingertip offsets scores the correct
+behaviour as worse, so **"within 1.5 cm" is under-specified for two rigs with different binds**
+until it says what it measures. The measured numbers stand; the criterion does not yet have a
+meaning both sides can meet.
+
+**The knuckle bends narrow it further.** Measured the same day (`probe_finger_bends.py`), as
+angles between consecutive
+segments — no frame convention, no scale: the distal knuckle already matches (source 46.2° against
+character 46.0°, 39.5 against 39.8; worst frame 6.8-10.1° apart) while the **proximal knuckle at the
+palm is 10.5-46.6° off**. So the curl transfers and the finger's *root angle to the hand* does not.
+And the palm-frame form of the transfer, `R_target = target_world(hand) R_src(hand)^T R_src(finger)
+R_rest`, is algebraically identical to the shipped formula whenever the hand's rest rotation is the
+identity — which it is on Anna — so it was implemented, measured byte-identical and reverted rather
+than kept as a second code path with no effect.
+
+**The missing piece is the reference's rest-direction alignment, and it cannot be adopted alone
+(2026-11-29).** `solver.py`'s `baseline` aligns every bone's rest direction before transferring
+(`offsets[j] = align(trest[k]-trest[j], srest[k]-srest[j])`, `desired = source_world @ offsets`);
+`retarget_rig` has no such step, which is why its legs and spine transfer exactly — their rest
+directions already agree, so the alignment is the identity — and its fingers do not. Measured on
+the recorded take:
+
+| Variation | Fingertip error | Knuckle bends | Gates |
+|---|---|---|---|
+| shipped | 9.6-15.2 cm | distal 10.1°, proximal 46.6° | all pass |
+| alignment on fingers only | 6.5-13.6 cm | distal 33.4°, proximal 79.0° | the distal-bend assertion fails |
+| alignment on every mapped bone | **3.3-7.3 cm** | distal 15.1°, proximal 82.4° | three fail |
+| alignment on the **hand and its fingers only** | **3.5-7.3 cm** | distal 15.1°, proximal 82.4° | only the distal-bend assertion fails |
+
+The three failures are the leg-direction, sole and finger gates, and the cause is that the spine's
+rest direction differs as well: aligning it moves the whole body. The reference gets away with it
+because the aligned baseline is only its first stage — `characterize`, `refine` and the contact
+correction repair what it distorts — while this tree's character path is a rotation transfer plus a
+hinge solve.
+
+So B3's criterion is reachable in principle (3.3 cm measured, and a hand-aware alignment could
+plausibly reach 1.5) but only by porting the reference's align-and-repair stages. Both variations
+were measured and reverted; the shipped behaviour and all seven retarget gates stand.
+
+The scoped variant is worth naming: aligning the hand and its fingers passes the rig, sole and
+clavicle gates and fails **only** the distal-bend assertion I set from the unaligned behaviour — so
+the choice is cleanly *placement against pose*, and that 12° bound was tied to one side of it rather
+than being a fact about the retarget. Whoever takes the decision has the four rows above and two
+probes (`probe_fingertips.py`, `probe_finger_bends.py`) to re-measure with.
+
+And "mirroring fills empty opposite slots only" is still open, but not on this fixture:
 measured 2026-11-28, Anna's `jnt_024` (right index 1) and `jnt_023` (left pinky 1) have no
 children at all — the rig itself is asymmetric, so those phalanges cannot be filled on
 either hand and mirroring would have nothing to mirror onto. The open item only applies to
@@ -863,6 +953,37 @@ Also open: upstream's comment says the lift "keeps the Unreal receiver's rest-po
 blend" — a receiver-side blend this pipeline does not have. The lift is applied to the
 bind-relative delta directly, which is the only reading available here; if the character
 path ever grows a rest-pose blend, this is the line to revisit.
+
+**The take no longer floats, and B4's sole half is gated (2026-11-29).** The whole-body
+sole acceptance was asserted only for the FBX bind because the retargeted take stood tens
+of centimetres off the floor. Three defects in `tools/retarget_rig.cpp` — none of them
+where the earlier analysis pointed — are recorded with their measurements in
+[handover.md](handover.md):
+
+1. the BVH reader popped a joint at every `End Site`, so `RightUpLeg` and `Spine` came out
+   `parent -1` and the hips' motion was dropped from the right leg and the whole spine
+   (worst thigh error 79.7°, and the rigid rotation left the *knee* angle correct, which is
+   why flexion looked right);
+2. positions and channels were built from the absolute bone frame where the file's offsets
+   are in the global rest frame, charging every child its parent's rest rotation twice
+   (invisible on the left thigh, whose rest rotation is 180° about Y, and 53° on the right);
+3. the root was anchored on the take's first frame instead of the source's rest, and the leg
+   scale compared a four-segment chain against one straight hop — 0.8168 against an honest
+   1.0745. `leg_length` and the root rule now follow `pipeline.py`'s.
+
+Measured after the fix: knee flexion `1.000 × source`, `r = 1.000` on both legs, every
+thigh and shin direction 0.00°, the lowest foot bone 1.0 mm below its bind (limit 2 mm) with
+frames that put it back on the floor. `check_retarget_soles_cpp.py` gates the sink *and*
+asserts a foot returns to the floor, so a floating take cannot pass it vacuously.
+`check_retarget_rig_cpp.py` gained the comparison it never made — the character's leg
+directions against the source's, four segments, worst 0.000° against a 0.5° bound — which is
+the gate that would have caught the original defect; its own `forward()` also reads each
+joint's declared rotation order now instead of assuming ZXY everywhere.
+
+The paragraph above is superseded twice over: the BVH and FBX no longer read 1.32 m apart,
+and the 2.06e-06 that closed B5a was two files agreeing on one shared *wrong* convention.
+Both now carry the same rest-relative frames over positions that are the true ones, and
+agree to 1.5e-6 m across 149 bones × 12 frames.
 
 ### B5. Export targets
 
@@ -1382,7 +1503,7 @@ older than 2026-11-09, while the state this round actually ported is `5a9726c` (
 That commit is reachable as git objects in the upstream clone even though the clone's *working
 tree* sits at 2026-11-07, so the sync reads `5a9726c` and never the checkout.
 
-The 100 checks import 31 reference modules. Four are this tree's own and have no upstream
+The checks import 31 reference modules. Four are this tree's own and have no upstream
 counterpart — `native_cuda`, `native_hamer`, `smpl_numpy`, `tracker_numpy` — and stay as they
 are. Of the other 27, seventeen were already byte-identical to `5a9726c`. The ten that had
 moved split on one question: *does upstream's version still run without torch?*
@@ -1472,12 +1593,14 @@ New:
 | `check_camera_policy_cpp.py` (extended) | low-memory branch, identical camera output |
 | `check_camera_refine_cpp.py` | pipeline refinement, rejection keeps saved rotation |
 | `check_export_floor_cpp.py` | exported root height matches the shared floor |
-| `check_rig_import.py` | Anna descriptor reproduces the fixture table |
-| `check_rig_infer_cpp.py` | ≥18/22 slots from geometry alone on Anna; stable across re-import |
+| `check_rig_import.py`, `check_rig_import_cpp.py` | Anna descriptor reproduces the fixture table; the C++ one also validates the buffer table, inverse binds, skin and a deterministic re-import, and since 2026-11-29 defaults to the fixture so the suite actually runs it |
+| `check_rig_infer_cpp.py` | ≥18/22 slots from geometry alone on Anna; stable across re-import. **Actually ran for the first time on 2026-11-29** — it had been skipping on every run because its own Blender search did not find the one `blender_path.locate()` does |
 | `check_retarget_generic_cpp.py` | **not written, and nothing is missing.** There is no second source path to compare: the source is always the 52-joint take, and the target side is already arbitrary — `check_retarget_rig_cpp.py` retargets onto a 149-bone character |
-| `check_retarget_soles_cpp.py` | **not written, and this is a real gap.** B4's "≤ 2 mm" is asserted only for the FBX bind. A probe now measures it bone-relatively, and the measurement raised a question that has to be answered first — see the note under this table |
+| `check_retarget_soles_cpp.py` | **written 2026-11-29.** The lowest six bones at rest (ankles and toes) never sink more than 2 mm below their bind, *and* some frame puts a foot back on the floor so a floating take cannot pass vacuously. It found the float rather than a threshold — see the note under this table |
 | `check_vmd_export_cpp.py` | **not written, because there is no VMD exporter.** See the B5 note: a file that loads and animates wrongly is worse than no file, and correctness needs the PMX side first |
 | `check_retarget_rig_cpp.py` | source take → character BVH: hierarchy, rigid offsets, root scaling, motion |
+| `check_retarget_fbx_import.py` | the written take re-imported by **Blender**: 149 bones matching the descriptor with the importer's `<bone>_end` markers accounted for, names and hierarchy equal, one action over the take's frames, and the root carrying the travel — added 2026-11-29, B5's stated acceptance had no gate |
+| `check_retarget_takes_cpp.py` | every **distinct** recorded motion (the project's five files are two), twice each with the face take: 169 joints, finite positions, a real swing — added 2026-11-29 after the face path crashed on one take |
 | `check_retarget_clavicle_cpp.py` | A-pose shoulder behaviour vs upstream reference |
 | `check_empty_contacts_cpp.py` | an empty saved contact set locks no frame, and differs from the automatic plan |
 | `check_retarget_fingers_cpp.py` | every mapped finger bone samples the source at its own place on the chain |
@@ -1543,6 +1666,24 @@ the floor rather than placing them on it.
 — a ≤ 2 mm threshold against a take that floats a third of a metre would be measuring nothing.
 The probe is `probe_retarget_soles.py` in this session's scratch, deliberately not in the suite.
 
+**Resolved 2026-11-29, and the diagnosis above was wrong.** The feet did float — that observation
+reproduces to the digit (frame 0, 0.2146 m) — but not because the legs failed to reproduce the
+source's flexion. Knee flexion was already being transferred exactly (`character = 1.000 ×
+source`, `r = 1.000`, both legs); what the extension column above measured was a **rigid rotation
+of the whole right leg**, which preserves the relative knee angle and so looks like a flexion
+problem only from the outside. The real causes were three defects in `tools/retarget_rig.cpp` —
+an `End Site` that unparented every joint after the first toe, positions and channels built from
+the absolute bone frame, and a root anchored on the take's first frame with a scale comparing two
+different lengths — recorded with their measurements in [handover.md](handover.md).
+
+Neither table above reproduces. This gate's own `forward()` assumed ZXY for every joint while the
+take declares `X Z Y` for the hips and `X Y Z` for the knees, so the source column is mis-composed;
+and the "character" column is a hips-to-foot **vertical drop**, not the hip-to-ankle distance the
+source column measures — 0.5219 is exactly what the sole probe prints for `chr L dy` at frame 0.
+The gate that landed (above) asserts the sink and the return to the floor, and
+`check_retarget_rig_cpp.py` now compares the character's leg directions against the source's, which
+is the assertion whose absence let this stand for a round.
+
 ### Risks
 
 - **Blender version split.** The local authoring Blender is 5.1.2, the shipped one
@@ -1568,18 +1709,19 @@ For a successor starting cold, [handover.md](handover.md) carries the same state
 you need on day one: paths, build/verify commands, the open items with their evidence, and the
 environment facts that cost time to learn.
 
-`check.cmd`: **100 checks, all passing**, on the source in this commit; `dist/` is installed
+`check.cmd`: **103 checks, all passing**, on the source in this commit; `dist/` is installed
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
 the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
 existed and was documented but had never been executed by anything until it was wired in on
-2026-11-28. Blender is not new to the suite — `check_rig_pipeline_cpp.py` already imports Anna
+2026-11-28; the hundred-and-first is the sole gate, added on 2026-11-29 once the retargeted
+take stopped floating. Blender is not new to the suite — `check_rig_pipeline_cpp.py` already imports Anna
 through `rig_import.py` — but two shipped scripts are now exercised on 5.0 and none on a second
 version.
 
 | Track | State |
 |---|---|
 | A. FlowHMR | A1 intrinsics, A3 background refine (estimator → pass → job chain), A4 export floor: **done**. A2 measured and closed as not-transferable |
-| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts, B5 FBX + remembered dialog, BVH↔FBX agree to 0.0000: **done**. VMD is **not written** — its correctness needs the PMX side of the character path, see the B5 note |
+| B. Retarget | B1 import, B2 inference + assembly UI + HTTP, B3 fingers, B4 clavicle/soles/empty contacts (the sole gate landed 2026-11-29 and the take no longer floats), B5 FBX + remembered dialog, BVH↔FBX agree to 1.5e-6 m on the true positions: **done**. VMD is **not written** — its correctness needs the PMX side of the character path, see the B5 note |
 | C. Face | C1 stage, C2 expression bones (169-bone take), C3 driver points + Blender import: **done**. C4 morph targets and B6 presets: blocked, see below |
 | Reference | `_legacy_python` re-synced to upstream `5a9726c` for every torch-free module the checks use; the five that carry the torch eviction stay as this tree's own |
 
@@ -1589,5 +1731,4 @@ version.
 |---|---|
 | C1c landmarker/iris validation, C4 MMD morph | a real frontal close-up take (face ≥ ~200 px). The tree's only face clip is a screen recording of the app's own window, so MediaPipe finds no face and the landmarker confabulates |
 | VMD export, B6 built-in character cards | a PMX character. For VMD that means the whole PMX side — import, MMD bone names, MMD Tools inside Blender — because the container is the easy part and the grants are what make a file animate correctly |
-| `check_retarget_soles_cpp.py` (a real coverage gap) | the character's skinned mesh per frame; `export_mesh` writes the SMPL one, so measuring a *character's* penetration needs the Blender skinning path |
 | Naming the SAM kernel behind the run-to-run drift | a GPU profiler; cuDNN plan, CUDA-graph capture and cuBLAS workspace are already ruled out by measurement |
