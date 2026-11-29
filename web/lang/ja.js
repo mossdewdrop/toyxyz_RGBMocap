@@ -128,6 +128,7 @@ window.RGB.I18n.register("ja", {
   "dialog.models.import": "選択したモデルへ取り込み",
   "dialog.models.url": "ファイルの URL（https://…）",
   "dialog.models.sha": "ファイルの sha256（16 進 64 文字）",
+  "dialog.models.endpoint": "ダウンロード元: {host}",
   "dialog.models.download": "選択したモデルへダウンロード",
   "dialog.models.verify": "ファイルを検証",
   "message.modelsVerified": "モデルファイルを検証しました。",

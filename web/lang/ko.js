@@ -128,6 +128,7 @@ window.RGB.I18n.register("ko", {
   "dialog.models.import": "선택한 모델로 가져오기",
   "dialog.models.url": "파일 URL(https://…)",
   "dialog.models.sha": "파일의 sha256(16진수 64자)",
+  "dialog.models.endpoint": "다운로드 위치: {host}",
   "dialog.models.download": "선택한 모델로 다운로드",
   "dialog.models.verify": "파일 검증",
   "message.modelsVerified": "모델 파일을 검증했습니다.",

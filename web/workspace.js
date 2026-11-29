@@ -1414,6 +1414,12 @@
         note.className = "dialog-text";
         note.textContent = t("note.modelsDownload");
         body.appendChild(note);
+        // Which host a download will ask: the first question when one fails, and the route
+        // already knows the answer.
+        const endpoint = document.createElement("p");
+        endpoint.className = "dialog-text mono";
+        endpoint.id = "models-endpoint";
+        body.appendChild(endpoint);
         let selected = null;
         const target = document.createElement("p");
         target.className = "dialog-text mono";
@@ -1449,6 +1455,8 @@
             const models = await api.get("/api/models");
             const folder = document.getElementById("models-folder");
             if (folder) folder.textContent = models.folder || "";
+            const host = document.getElementById("models-endpoint");
+            if (host) host.textContent = t("dialog.models.endpoint", {host: models.hf_endpoint});
             const job = models.download || {};
             if (job.status === "running") {
               const size = job.bytes ? ` · ${(job.bytes / 1048576).toFixed(1)} MB` : "";
@@ -2339,10 +2347,21 @@
     const warn = rows.filter((row) => row.classList.contains("warn")).length;
     // Import, download and verify must all be reachable from the dialog.
     const buttons = document.querySelectorAll(".dialog-overlay .dialog-actions button").length;
-    const ok = rows.length > 0 && buttons >= 3 && imported !== "fail" &&
+    // The dialog has to show the host the route says it will ask, not a string of its own.
+    const shownHost = ((document.getElementById("models-endpoint") || {}).textContent || "").trim();
+    let askedHost = "";
+    try {
+      const answer = await RGB.Api.get("/api/models");
+      askedHost = answer.hf_endpoint || "";
+    } catch (problem) {
+      askedHost = "";
+    }
+    const hosted = Boolean(askedHost) && shownHost.includes(askedHost);
+    const ok = rows.length > 0 && buttons >= 3 && imported !== "fail" && hosted &&
                remoteState !== "failed" && remoteState !== "pending";
     const label = `models-selftest: ${ok ? "ok" : "fail"} rows=${rows.length} warn=${warn}` +
-                  ` buttons=${buttons}` + (imported ? ` import=${imported}` : "") +
+                  ` buttons=${buttons} host=${hosted}` +
+                  (imported ? ` import=${imported}` : "") +
                   (remoteState ? ` remote=${remoteState}` : "");
     document.getElementById("status").textContent = label;
     document.title = label;

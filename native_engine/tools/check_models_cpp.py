@@ -254,7 +254,10 @@ def main() -> int:
             shown = (found is not None and found.group(1) == "ok"
                      and int(found.group(2)) > 0 and int(found.group(4)) >= 3)
             ok.append(shown)
-            print(f"  dialog: {found.group(0) if found else 'no report'} -> "
+            # The whole label: `host=`, `import=` and `remote=` are what diagnose a failure here,
+            # and the verdict regex stops at `buttons=`.
+            whole = re.search(r"models-selftest: [^<\"]*", dom)
+            print(f"  dialog: {(whole.group(0) if whole else None) or 'no report'} -> "
                   f"{'OK' if shown else 'FAIL'}")
 
             # The dialog's Import button, driven the way an operator would: select

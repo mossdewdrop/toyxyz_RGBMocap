@@ -128,6 +128,7 @@ window.RGB.I18n.register("en", {
   "dialog.models.import": "Import into the selected model",
   "dialog.models.url": "File URL (https://…)",
   "dialog.models.sha": "sha256 of the file (64 hex characters)",
+  "dialog.models.endpoint": "Downloads from {host}",
   "dialog.models.download": "Download into the selected model",
   "dialog.models.verify": "Verify files",
   "message.modelsVerified": "Model files verified.",

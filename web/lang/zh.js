@@ -128,6 +128,7 @@ window.RGB.I18n.register("zh", {
   "dialog.models.import": "导入到选中模型",
   "dialog.models.url": "文件下载链接（https://…）",
   "dialog.models.sha": "文件的 sha256（64 位十六进制）",
+  "dialog.models.endpoint": "下载来源：{host}",
   "dialog.models.download": "下载到选中模型",
   "dialog.models.verify": "校验文件",
   "message.modelsVerified": "模型文件已校验。",
