@@ -182,8 +182,22 @@ int main(int argc, char** argv) {
     }
 
     fs::remove(staging / "blender.log", code);
-    fs::remove_all(out, code);
-    fs::rename(staging, out, code);
+    // Publish *over* the folder instead of replacing it. A character that has been assembled
+    // before owns a slot map, a baked take and their receipts, and none of them belongs to the
+    // import: replacing the folder took all three with it, silently, every time somebody
+    // re-imported the same file — which adding a character from a card does. What the import
+    // owns (rig.json, rig.bin) is overwritten, and the receipts then say the rig they were made
+    // from no longer matches.
+    fs::create_directories(out, code);
+    if (!code) {
+        for (const auto& entry : fs::directory_iterator(staging, code)) {
+            if (code) break;
+            if (!entry.is_regular_file(code)) continue;
+            fs::copy_file(entry.path(), out / entry.path().filename(),
+                          fs::copy_options::overwrite_existing, code);
+        }
+    }
+    fs::remove_all(staging, code);
     if (code) {
         std::fprintf(stderr, "error: cannot publish the rig: %s\n", code.message().c_str());
         return 1;

@@ -1982,7 +1982,30 @@
         + ` announced=${announced} picture=${shown}`;
     }
 
-    const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk && presetOk;
+    // The staleness warning has to reach the screen, not just the receipt: edit the map through
+    // the panel, reload the character, and the take line must say the file no longer matches.
+    let staleOk = false;
+    let staleLabel = "missing";
+    const flipAgain = document.getElementById("assembly-flip");
+    const saveAgain = document.getElementById("assembly-save");
+    const reloadAgain = document.getElementById("assembly-reload");
+    if (flipAgain && saveAgain && reloadAgain &&
+        document.getElementById("assembly-take-status")) {
+      flipAgain.click();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (!saveAgain.disabled) saveAgain.click();
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      reloadAgain.click();
+      const warned = RGB.I18n.t("assembly.takeStale");
+      staleOk = Boolean(await waitFor(() => {
+        const shown = (document.getElementById("assembly-take-status") || {}).textContent || "";
+        return shown.includes(warned) ? shown : null;
+      }, 30000));
+      staleLabel = staleOk ? "ok" : "fail";
+    }
+
+    const ok = opened && Boolean(assigned) && dirty && flipped && saved && takeOk && presetOk &&
+      staleOk;
     const panel = RGB.Assembly.state();
     // What the panel itself saw: the id it asked for and what the server answered.
     // Shell state carries the id string itself.
@@ -1998,7 +2021,7 @@
     }
     const label = `assembly-selftest: ${ok ? "ok" : "fail"} slots=${filled}/22 ` +
                   `assigned=${assigned} dirty=${dirty} flip=${flipped} saved=${saved}` +
-                  ` take=${takeLabel} preset=${presetLabel}` +
+                  ` take=${takeLabel} preset=${presetLabel} stale=${staleLabel}` +
                   ` container=${Boolean(document.getElementById("assembly-slots"))}` +
                   ` skeleton=${Boolean(panel.skeleton)} map=${Boolean(panel.map)}` +
                   ` id=${panel.id || "-"} status=${panel.status || "-"}` +

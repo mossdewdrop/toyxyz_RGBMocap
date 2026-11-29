@@ -292,4 +292,5 @@ window.RGB.I18n.register("es", {
   "assembly.alignHands": "Alinear las direcciones de reposo de los dedos",
   "assembly.alignHandsNote": "Girar las direcciones de reposo de mano y dedos hacia las de la captura antes de transferir: las puntas aciertan mejor, la palma cambia de orientación",
   "assembly.aligned": "alineado",
+  "assembly.takeStale": "obsoleto: el mapa o el movimiento cambió",
 });

@@ -189,6 +189,7 @@ window.RGB.I18n.register("en", {
   "assembly.alignHands": "Align finger rest directions",
   "assembly.alignHandsNote": "Turn the hand and finger rest directions onto the capture's before the transfer: the fingertips land closer, the palm's orientation changes",
   "assembly.aligned": "aligned",
+  "assembly.takeStale": "stale — the map or the motion changed",
   "dialog.ok": "OK",
   "dialog.cancel": "Cancel",
   "dialog.close": "Close",

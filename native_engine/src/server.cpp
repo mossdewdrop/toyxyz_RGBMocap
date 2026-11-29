@@ -3575,6 +3575,33 @@ Response route(const fs::path& root, const std::string& method,
                     !stored || !receipt.is_object())
                     return error_response(404, "no take yet");
                 receipt.set("exists", Value(fs::is_regular_file(one / "take.bvh", code)));
+                // Stale means an input no longer matches what the file was built from: the map
+                // was edited, the motion re-exported, or the rig re-imported. Saying so is the
+                // difference between a receipt and a claim.
+                bool stale = false;
+                if (const Value* inputs = receipt.find("inputs")) {
+                    if (inputs->is_object()) {
+                        for (const auto& entry : inputs->members()) {
+                            fs::path where;
+                            if (entry.first == "motion") where = folder / "motion.bvh";
+                            else if (entry.first == "map") where = one / "map.json";
+                            else if (entry.first == "rig") where = one / "rig.json";
+                            else continue;
+                            project::Stat stat;
+                            if (!project::file_stat(where.generic_string(), stat)) {
+                                stale = true;
+                                continue;
+                            }
+                            const auto& items = entry.second.items();
+                            if (items.size() != 2 || !items[0].is_integer() ||
+                                !items[1].is_number() ||
+                                items[0].integer64() != stat.size ||
+                                items[1].number() != stat.modified)
+                                stale = true;
+                        }
+                    }
+                }
+                receipt.set("stale", Value(stale));
                 return json_response(std::move(receipt));
             }
             if (method != "POST") return error_response(405, "GET or POST");
@@ -3637,6 +3664,24 @@ Response route(const fs::path& root, const std::string& method,
                 written.push(Value(stat.modified));
             }
             receipt.set("take_stat", std::move(written));
+            {
+                // What this take was made from: the delivered motion, the slot map and the rig.
+                // A map edited afterwards makes every number in the file unanswered by the
+                // character it claims to show.
+                Value inputs = Value::object();
+                for (const auto& entry : {std::pair<const char*, fs::path>{"motion", source},
+                                          {"map", map_path},
+                                          {"rig", one / "rig.json"}}) {
+                    project::Stat stat;
+                    Value kept = Value::array();
+                    if (project::file_stat(entry.second.generic_string(), stat)) {
+                        kept.push(Value(stat.size));
+                        kept.push(Value(stat.modified));
+                    }
+                    inputs.set(entry.first, std::move(kept));
+                }
+                receipt.set("inputs", std::move(inputs));
+            }
             if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
                 return error_response(500, error);
             receipt.set("exists", Value(true));

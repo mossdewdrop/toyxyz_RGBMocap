@@ -292,4 +292,5 @@ window.RGB.I18n.register("ja", {
   "assembly.alignHands": "指の初期方向を合わせる",
   "assembly.alignHandsNote": "転送の前に手と指の初期方向をキャプチャ側へ回します。指先は近くなり、手のひらの向きは変わります",
   "assembly.aligned": "整列済み",
+  "assembly.takeStale": "古い — 割り当てかモーションが変わっています",
 });

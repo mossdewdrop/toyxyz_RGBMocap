@@ -259,7 +259,10 @@ RGB.Assembly = (function () {
         ? t("assembly.takeReady", {frames: state.take.parsed.frames.length,
                                    bones: state.take.parsed.joints.length}) +
           (state.take.receipt && state.take.receipt.align_hands ? " · " + t("assembly.aligned")
-                                                                : "")
+                                                                : "") +
+          // The map or the motion changed since this file was written: it is still on disk and
+          // still draws, which is exactly why it has to say so.
+          (state.take.receipt && state.take.receipt.stale ? " · " + t("assembly.takeStale") : "")
         : t("assembly.takeMissing");
     if (live.arm) live.arm.textContent = t("assembly.armed", {slot: state.armed});
     if (live.save) live.save.disabled = !state.dirty;

@@ -292,4 +292,5 @@ window.RGB.I18n.register("fr", {
   "assembly.alignHands": "Aligner les directions de repos des doigts",
   "assembly.alignHandsNote": "Tourner les directions de repos de la main et des doigts vers celles de la capture avant le transfert : les bouts de doigts tombent mieux, l'orientation de la paume change",
   "assembly.aligned": "aligné",
+  "assembly.takeStale": "périmé : la table ou le mouvement a changé",
 });

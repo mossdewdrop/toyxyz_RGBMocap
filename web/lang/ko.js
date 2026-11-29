@@ -292,4 +292,5 @@ window.RGB.I18n.register("ko", {
   "assembly.alignHands": "손가락 초기 방향 정렬",
   "assembly.alignHandsNote": "전달 전에 손과 손가락의 초기 방향을 캡처 쪽으로 돌립니다. 손끝은 더 정확해지고 손바닥 방향은 달라집니다",
   "assembly.aligned": "정렬됨",
+  "assembly.takeStale": "오래됨 — 매핑이나 모션이 바뀌었습니다",
 });

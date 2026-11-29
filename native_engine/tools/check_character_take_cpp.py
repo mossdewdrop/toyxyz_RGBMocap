@@ -211,6 +211,30 @@ def main() -> int:
             if not shaped:
                 return 1
 
+            # A take says what it was made from — the motion, the map, the rig — and says when
+            # one of them has moved since. Editing the slot map and not re-baking leaves a file
+            # that looks current and is not.
+            status, fresh = call("GET", base + "/take")
+            made = status == 200 and fresh.get("stale") is False and bool(fresh.get("inputs"))
+            ok.append(made)
+            print(f"  a fresh take reports its inputs and is not stale -> "
+                  f"{'OK' if made else 'FAIL'}")
+            _, current = call("GET", base + "/map")
+            used = set((current.get("body") or {}).values()) | set(
+                (current.get("fingers") or {}).values())
+            _, skeleton = call("GET", base + "/skeleton")
+            spare = next((bone["name"] for bone in skeleton.get("bones", [])
+                          if bone["name"] not in used), None)
+            if spare is None:
+                print("  every bone is already mapped: the staleness case was not exercised")
+            else:
+                status, _ = call("POST", base + "/map", {"body": {"LeftToeBase": spare}})
+                status, drifted = call("GET", base + "/take")
+                reported = status == 200 and drifted.get("stale") is True
+                ok.append(reported)
+                print(f"  and the map being edited makes it stale -> "
+                      f"{'OK' if reported else 'FAIL'}")
+
             slots = json.loads((project / "characters" / name / "map.json")
                                .read_text(encoding="utf-8"))
             fingers = slots["fingers"]

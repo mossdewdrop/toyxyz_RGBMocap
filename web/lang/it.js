@@ -292,4 +292,5 @@ window.RGB.I18n.register("it", {
   "assembly.alignHands": "Allinea le direzioni di riposo delle dita",
   "assembly.alignHandsNote": "Ruota le direzioni di riposo di mano e dita su quelle della ripresa prima del trasferimento: le punte cadono più vicine, l'orientamento del palmo cambia",
   "assembly.aligned": "allineato",
+  "assembly.takeStale": "obsoleto: la mappa o il movimento è cambiato",
 });

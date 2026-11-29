@@ -292,4 +292,5 @@ window.RGB.I18n.register("de", {
   "assembly.alignHands": "Ruhe-Richtungen der Finger ausrichten",
   "assembly.alignHandsNote": "Hand- und Finger-Ruhe-Richtungen vor der Übertragung auf die der Aufnahme drehen: die Fingerspitzen treffen genauer, die Handfläche dreht sich",
   "assembly.aligned": "ausgerichtet",
+  "assembly.takeStale": "veraltet — Zuordnung oder Bewegung geändert",
 });

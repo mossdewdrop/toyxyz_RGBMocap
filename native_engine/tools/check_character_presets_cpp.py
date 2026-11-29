@@ -273,6 +273,20 @@ def main() -> int:
             print(f"  both characters retarget to the same take "
                   f"({len(takes['demo'])} bytes) -> {'OK' if identical else 'FAIL'}")
 
+            # Adding a card over a character that already exists re-imports it, and the import
+            # used to replace the folder: the operator's slot map and the take they baked went
+            # with it, silently. Both have to survive, and the take has to report that the rig it
+            # was made from has been rewritten since.
+            status, _ = call("POST", "/api/projects/second/characters", {"preset": character})
+            folder = second / "characters" / character
+            survived = status == 200 and (folder / "map.json").is_file() and                 (folder / "take.bvh").is_file()
+            status, drifted = call("GET", f"/api/projects/second/characters/{character}/take")
+            told = status == 200 and drifted.get("stale") is True
+            ok.append(survived and told)
+            print(f"  adding a card over an existing character keeps its map and take, and the "
+                  f"take turns stale ({survived}/{told}) -> "
+                  f"{'OK' if survived and told else 'FAIL'}")
+
             # A card whose file has moved says so instead of failing at import time.
             card_path = room / "presets" / character / "card.json"
             saved = json.loads(card_path.read_text(encoding="utf-8"))
