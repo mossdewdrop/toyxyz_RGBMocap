@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -20,6 +21,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _DEBUG
+#include <crtdbg.h>
+#endif
 
 #include "../src/artifacts.h"
 #include "../src/bvh.h"
@@ -282,6 +287,12 @@ bool read_bvh(const std::string& path, SourceTake& take, std::string& error) {
     }
     std::vector<int> stack;
     std::string token;
+    // `End Site { OFFSET ... }` sits inside its joint's block and adds no joint to the
+    // hierarchy, so its closing brace must not pop the joint that owns it. Popping it
+    // emptied the stack at the first toe and made every joint parsed afterwards a root:
+    // measured on the recorded take, `RightUpLeg` and `Spine` both came out parent -1,
+    // which dropped the hips' motion from the right leg and the whole spine.
+    bool inside_end = false;
     while (text >> token) {
         if (token == "MOTION") break;
         if (token == "ROOT" || token == "JOINT") {
@@ -297,6 +308,7 @@ bool read_bvh(const std::string& path, SourceTake& take, std::string& error) {
         } else if (token == "End") {
             std::string site;
             text >> site;   // "Site"
+            inside_end = true;
             SourceJoint end;
             end.end_site = true;
             end.name = "End_Site_" + std::to_string(take.joints.size());
@@ -326,7 +338,8 @@ bool read_bvh(const std::string& path, SourceTake& take, std::string& error) {
                 if (order.size() == 3) joint.order = order;
             }
         } else if (token == "}") {
-            if (!stack.empty()) stack.pop_back();
+            if (inside_end) inside_end = false;
+            else if (!stack.empty()) stack.pop_back();
         }
     }
     std::string label;
@@ -380,17 +393,46 @@ bool read_map(const std::string& path, const char* section, const char* const* n
     return true;
 }
 
-// Distance from the root down the left leg at rest, used to scale root travel.
+// Thigh plus shin, averaged over the legs the take has, which is the length the root
+// travel is scaled by. The reference measures exactly this (`pipeline.py`:
+// `rest[[4,5]] - rest[[1,2]]` plus `rest[[7,8]] - rest[[4,5]]`), so both rigs get
+// compared like with like. The previous version summed four offsets down to the toe on
+// the source and one straight hip-to-foot hop on the target, which is why the scale
+// came out at 0.8168 against an honest 1.07.
 double leg_length(const std::vector<SourceJoint>& joints, const std::map<std::string, int>& by_name) {
-    static const char* chain[4] = {"LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase"};
+    static const char* sides[2] = {"Left", "Right"};
+    static const char* segments[2] = {"Leg", "Foot"};
     double total = 0.0;
-    for (const char* name : chain) {
-        const auto found = by_name.find(name);
-        if (found == by_name.end()) continue;
-        const std::array<double, 3>& offset = joints[static_cast<size_t>(found->second)].offset;
-        total += std::sqrt(offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]);
+    int counted = 0;
+    for (const char* side : sides) {
+        if (by_name.find(std::string(side) + "UpLeg") == by_name.end()) continue;
+        double length = 0.0;
+        bool complete = true;
+        for (const char* segment : segments) {
+            const auto found = by_name.find(std::string(side) + segment);
+            if (found == by_name.end()) {
+                complete = false;
+                break;
+            }
+            const std::array<double, 3>& offset = joints[static_cast<size_t>(found->second)].offset;
+            length += std::sqrt(offset[0] * offset[0] + offset[1] * offset[1] +
+                                offset[2] * offset[2]);
+        }
+        if (!complete) continue;
+        total += length;
+        ++counted;
     }
-    return total;
+    return counted > 0 ? total / static_cast<double>(counted) : 0.0;
+}
+
+// The source's rest position of a joint, accumulated from the root's offset down.
+std::array<double, 3> rest_position(const std::vector<SourceJoint>& joints, int joint) {
+    std::array<double, 3> at{0.0, 0.0, 0.0};
+    for (int index = joint; index >= 0; index = joints[static_cast<size_t>(index)].parent) {
+        const std::array<double, 3>& offset = joints[static_cast<size_t>(index)].offset;
+        at = {at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]};
+    }
+    return at;
 }
 
 // The clavicle calibration, constant per rig: upstream `mocap/retarget/calibration.py`
@@ -412,6 +454,21 @@ struct ClavicleRest {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _DEBUG
+    // A checked-iterator or runtime-check failure in a debug build otherwise opens a modal
+    // dialog, which blocks a headless run forever instead of failing it: one intermittent
+    // access violation in the face path cost twenty minutes of a stuck process before this
+    // was added. Report and abort, the way the release build does.
+    // Opt-in, because a file-only report also stops the assertion from breaking into an
+    // attached debugger: a script wants the text on stderr, a debugger session wants the
+    // stack.
+    if (std::getenv("RGBMOCAP_CRT_STDERR") != nullptr) {
+        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+        _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    }
+#endif
     const std::string source_path = option(argc, argv, "--source");
     const std::string rig_path = option(argc, argv, "--rig");
     const std::string map_path = option(argc, argv, "--map");
@@ -622,6 +679,15 @@ int main(int argc, char** argv) {
             // The per-bone source table was built before they existed, so it grows too.
             target_count = static_cast<int>(rig.bones.size());
             source_of_target.resize(rig.bones.size(), -1);
+            // The child lists were built by `rig_map::load` and have to grow with the bones:
+            // the leaf test below indexes them by every bone, and reading one past the end
+            // of a `std::vector<std::vector<int>>` is what made this tool die with an access
+            // violation in roughly one run in forty (0xC0000005 — the garbage it read as a
+            // child list happened to be dereferenceable most of the time). The head already
+            // has children, so its own leaf status does not change.
+            rig.children.push_back({});
+            rig.children[static_cast<size_t>(head)].push_back(
+                static_cast<int>(rig.bones.size()) - 1);
         }
     }
     std::vector<int> face_of_bone(rig.bones.size(), -1);
@@ -743,31 +809,35 @@ int main(int argc, char** argv) {
 
     const double source_leg = leg_length(take.joints, take.by_name);
     const int hips = take.by_name.count("Hips") ? take.by_name.at("Hips") : 0;
+    const std::array<double, 3> source_root_rest = rest_position(take.joints, hips);
     std::array<double, 3> root_rest{0.0, 0.0, 0.0};
     for (int bone = 0; bone < target_count; ++bone)
         if (rig.bones[static_cast<size_t>(bone)].parent < 0)
             root_rest = rig.bones[static_cast<size_t>(bone)].rest;
     double target_leg = 0.0;
     {
-        // Hip to foot, straight from the descriptor's rest positions.
-        std::array<double, 3> hip{0.0, 0.0, 0.0};
-        std::array<double, 3> foot{0.0, 0.0, 0.0};
-        bool have_hip = false;
-        bool have_foot = false;
-        for (const rig_map::Bone& bone : rig.bones) {
-            if (bone.name == mapped[1]) {
-                hip = bone.rest;
-                have_hip = true;
-            } else if (bone.name == mapped[7]) {
-                foot = bone.rest;
-                have_foot = true;
-            }
+        // The same thigh + shin, averaged over both legs, from the descriptor's rest
+        // positions: slots 1-2 hips-to-knee, 4-5 knee-to-ankle.
+        const auto at = [&](int slot, std::array<double, 3>& into) {
+            if (mapped[static_cast<size_t>(slot)].empty()) return false;
+            for (const rig_map::Bone& bone : rig.bones)
+                if (bone.name == mapped[static_cast<size_t>(slot)]) {
+                    into = bone.rest;
+                    return true;
+                }
+            return false;
+        };
+        double total = 0.0;
+        int counted = 0;
+        for (int side = 0; side < 2; ++side) {
+            std::array<double, 3> hip{0.0, 0.0, 0.0};
+            std::array<double, 3> knee{0.0, 0.0, 0.0};
+            std::array<double, 3> ankle{0.0, 0.0, 0.0};
+            if (!at(1 + side, hip) || !at(4 + side, knee) || !at(7 + side, ankle)) continue;
+            total += length(subtract(knee, hip)) + length(subtract(ankle, knee));
+            ++counted;
         }
-        if (have_hip && have_foot) {
-            target_leg = std::sqrt((hip[0] - foot[0]) * (hip[0] - foot[0]) +
-                                   (hip[1] - foot[1]) * (hip[1] - foot[1]) +
-                                   (hip[2] - foot[2]) * (hip[2] - foot[2]));
-        }
+        if (counted > 0) target_leg = total / static_cast<double>(counted);
     }
     const double scale = (source_leg > 1e-6 && target_leg > 1e-6) ? target_leg / source_leg : 1.0;
 
@@ -864,8 +934,9 @@ int main(int argc, char** argv) {
         take_fbx.fps = 1.0 / take.frame_time;
         take_fbx.rig_name = "CharacterRetarget";
         // Axis-aligned display frames, so `PreRotation` stays zero and the node
-        // translations are plain rest offsets; the animated frames then carry the
-        // absolute bone orientation, which is the same convention the BVH uses.
+        // translations are plain rest offsets. The stored rotations are then the delta
+        // from the rest pose — the BVH's own convention, so the two files of one take
+        // place every bone in the same place.
         display.assign(static_cast<size_t>(target_count) * 9, 0.0);
         take_fbx.tip.assign(static_cast<size_t>(target_count), std::array<double, 3>{0, 0, 0});
         for (int bone = 0; bone < target_count; ++bone) {
@@ -889,7 +960,6 @@ int main(int argc, char** argv) {
     animation.values.assign(static_cast<size_t>(take.frames) * channels, 0.0);
 
     std::vector<Mat3> target_world(static_cast<size_t>(target_count), kIdentity);
-    std::array<double, 3> source_root_start{0.0, 0.0, 0.0};
     for (int frame = 0; frame < take.frames; ++frame) {
         const double* row = take.values.data() + static_cast<size_t>(frame) * take.channels;
         // Source frames first: a joint's rotation is applied in its parent's frame.
@@ -912,8 +982,6 @@ int main(int argc, char** argv) {
                     ? local
                     : multiply(source_world[static_cast<size_t>(entry.parent)], local);
         }
-        if (frame == 0) source_root_start = root_path[0];
-
         for (int bone = 0; bone < target_count; ++bone) {
             const rig_map::Bone& entry = rig.bones[static_cast<size_t>(bone)];
             const int source = source_of_target[static_cast<size_t>(bone)];
@@ -1009,11 +1077,18 @@ int main(int argc, char** argv) {
         size_t cursor = static_cast<size_t>(frame) * channels;
         for (int bone = 0; bone < target_count; ++bone) {
             const rig_map::Bone& entry = rig.bones[static_cast<size_t>(bone)];
-            const Mat3 world = target_world[static_cast<size_t>(bone)];
+            // The channel is parent-relative *and* rest-relative. The OFFSET the file
+            // carries is written in the global rest frame, so a reader multiplies it by
+            // the accumulated channel rotation measured from the rest pose; feeding the
+            // absolute bone frame here charged every bone its own rest rotation a second
+            // time. That is invisible on a bone whose rest rotation maps its own axis
+            // onto itself (the left thigh's is exactly 180 degrees about Y) and worth
+            // 53 degrees on one that does not (the right thigh).
             const Mat3 local =
                 entry.parent < 0
-                    ? world
-                    : multiply(transpose(target_world[static_cast<size_t>(entry.parent)]), world);
+                    ? delta[static_cast<size_t>(bone)]
+                    : multiply(transpose(delta[static_cast<size_t>(entry.parent)]),
+                               delta[static_cast<size_t>(bone)]);
             double angles[3] = {0.0, 0.0, 0.0};
             // The BVH composes its three channels as `Rz * Rx * Ry`, which is what
             // `matrix_from_order("ZXY")` and every reader of "Zrotation Xrotation
@@ -1039,19 +1114,25 @@ int main(int argc, char** argv) {
             }
             if (entry.parent < 0) {
                 for (int axis = 0; axis < 3; ++axis) {
-                    const double value =
-                        root_rest[static_cast<size_t>(axis)] +
+                    // Anchored on the source's *rest* root, not on its first frame: the
+                    // reference (`pipeline.py`: `root = points[:,0] * ratio;
+                    // root[:,1] += rest[0,1] - source_rest[0,1] * ratio`) scales the
+                    // height the take's hips sit at relative to the source's own bind.
+                    // Anchoring on frame 0 threw that away, so a take whose hips start
+                    // 0.10 m below its bind (bent knees) left the character's hips at
+                    // their bind height and its feet 0.11 m off the floor.
+                    const double value = root_rest[static_cast<size_t>(axis)] +
                         (root_path[static_cast<size_t>(frame)][static_cast<size_t>(axis)] -
-                         source_root_start[static_cast<size_t>(axis)]) * scale;
+                         source_root_rest[static_cast<size_t>(axis)]) * scale;
                     placed[static_cast<size_t>(bone)][static_cast<size_t>(axis)] = value;
                     animation.values[cursor++] = value;
                 }
             } else {
-                // Forward kinematics on the character's own offsets. The offset is a
-                // vector: reading one axis of it and reusing that number for every
-                // component moved every bone by the wrong amount.
+                // Forward kinematics on the character's own offsets, moved by the
+                // parent's rotation *from rest* — the offset is a vector in the global
+                // rest frame, so the absolute bone frame turns it once too far.
                 const int parent = entry.parent;
-                const double* parent_world = target_world[static_cast<size_t>(parent)].data();
+                const double* parent_world = delta[static_cast<size_t>(parent)].data();
                 for (int axis = 0; axis < 3; ++axis) {
                     double moved = 0.0;
                     for (int step = 0; step < 3; ++step) {
@@ -1140,7 +1221,11 @@ int main(int argc, char** argv) {
             }
             if (fbx_row != nullptr) {
                 double* cell = fbx_row + static_cast<size_t>(bone) * 16;
-                const double* frame = target_world[static_cast<size_t>(bone)].data();
+                // The rest-relative frame, the same one the BVH channels carry: the
+                // writer's own offset invariant turns the *stored* frame's parent into
+                // the basis the rest offset is measured in, so an absolute bone frame
+                // here would demand positions rotated twice and reject the true ones.
+                const double* frame = delta[static_cast<size_t>(bone)].data();
                 for (int row = 0; row < 3; ++row)
                     for (int column = 0; column < 3; ++column)
                         cell[row * 4 + column] = frame[row * 3 + column];

@@ -25,6 +25,7 @@ TOOL = RELEASE / "retarget_rig.exe"
 IMPORT = RELEASE / "rig_import.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 PROBE = ROOT / "native_engine" / "tools" / "fbx_probe_positions.py"
+INFER = RELEASE / "rig_infer.exe"
 FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 
@@ -45,7 +46,7 @@ def read_bvh(path: Path) -> tuple[list[dict], int, float, np.ndarray]:
             break
         if token in ("ROOT", "JOINT"):
             joints.append({"name": tokens[at], "parent": stack[-1] if stack else -1,
-                           "offset": np.zeros(3), "channels": 0})
+                           "offset": np.zeros(3), "channels": 0, "order": ""})
             at += 1
             stack.append(len(joints) - 1)
         elif token == "End":
@@ -57,8 +58,14 @@ def read_bvh(path: Path) -> tuple[list[dict], int, float, np.ndarray]:
                 joints[-1]["offset"] = np.array([float(tokens[at + i]) for i in range(3)])
             at += 3
         elif token == "CHANNELS":
-            joints[-1]["channels"] = int(tokens[at])
-            at += 1 + int(tokens[at])
+            count = int(tokens[at])
+            joints[-1]["channels"] = count
+            # The take declares a rotation order per joint, and the joints do not all
+            # agree (`Xrotation Zrotation Yrotation` for the hips, `X Y Z` for the knees),
+            # so the order has to travel with the joint rather than be assumed.
+            joints[-1]["order"] = "".join(name[0] for name in tokens[at + 1:at + 1 + count]
+                                          if name.endswith("rotation"))
+            at += 1 + count
         elif token == "}":
             if inside_end:
                 inside_end = False
@@ -75,7 +82,7 @@ def read_bvh(path: Path) -> tuple[list[dict], int, float, np.ndarray]:
 
 
 def forward(joints: list[dict], frames: np.ndarray) -> np.ndarray:
-    """World positions per frame, from an Euler ZXY BVH."""
+    """World positions per frame, in each joint's declared rotation order."""
     positions = np.zeros((frames.shape[0], len([j for j in joints if not j.get("end")]), 3))
     real = [index for index, joint in enumerate(joints) if not joint.get("end")]
     slot = {joint_index: order for order, joint_index in enumerate(real)}
@@ -95,7 +102,7 @@ def forward(joints: list[dict], frames: np.ndarray) -> np.ndarray:
             else:
                 translation = None
                 angles = frames[frame, at:at + 3]
-            rotation = euler_zxy(np.radians(angles))
+            rotation = compose(joint.get("order") or "ZXY", np.radians(angles))
             parent = joint["parent"]
             if parent < 0:
                 offset = np.array(joint["offset"])
@@ -110,17 +117,23 @@ def forward(joints: list[dict], frames: np.ndarray) -> np.ndarray:
     return positions
 
 
-def euler_zxy(angles: np.ndarray) -> np.ndarray:
-    def axis(index: int, angle: float) -> np.ndarray:
-        sine, cosine = np.sin(angle), np.cos(angle)
-        matrix = np.eye(3)
-        a, b = (index + 1) % 3, (index + 2) % 3
-        matrix[a, a] = cosine
-        matrix[a, b] = -sine
-        matrix[b, a] = sine
-        matrix[b, b] = cosine
-        return matrix
-    return axis(2, angles[0]) @ axis(0, angles[1]) @ axis(1, angles[2])
+def axis_rotation(index: int, angle: float) -> np.ndarray:
+    sine, cosine = np.sin(angle), np.cos(angle)
+    matrix = np.eye(3)
+    a, b = (index + 1) % 3, (index + 2) % 3
+    matrix[a, a] = cosine
+    matrix[a, b] = -sine
+    matrix[b, a] = sine
+    matrix[b, b] = cosine
+    return matrix
+
+
+def compose(order: str, angles: np.ndarray) -> np.ndarray:
+    """One joint's rotation, composed in the order its channels declare."""
+    out = np.eye(3)
+    for slot, letter in enumerate(order):
+        out = out @ axis_rotation("XYZ".index(letter), angles[slot])
+    return out
 
 
 def main() -> int:
@@ -173,7 +186,8 @@ def main() -> int:
                                  "--out", str(out), "--out-fbx", str(fbx)],
                                 capture_output=True, text=True)
         if result.returncode != 0:
-            print("  retarget failed: " + (result.stderr or "").strip()[-400:])
+            print(f"  retarget failed (exit {result.returncode}): " +
+                  ((result.stderr or result.stdout or "").strip()[-400:] or "no output"))
             return 1
         print("  " + (result.stdout or "").strip())
         scale = float(result.stdout.split("scale")[1].split("(")[0])
@@ -298,6 +312,48 @@ def main() -> int:
         print(f"  hips vertical travel: source {source_range:.3f} m, target "
               f"{target_range:.3f} m, expected {source_range * scale:.3f} m -> "
               f"{'OK' if followed else 'FAIL'}")
+
+        # Source against character — the comparison this gate did not make. Until
+        # 2026-11-29 it compared the BVH with the FBX written from the same frames: two
+        # readers sharing one convention, so a transfer that put the right leg 80 degrees
+        # from the source's read as green. A leg segment's direction is exact by
+        # construction (the source's rotation is applied to the character's own rest
+        # direction), and it measures 0.00 deg, so the bound is tight enough to catch an
+        # axis or a rest-reference mistake and loose enough for the Euler round trip.
+        if not INFER.is_file():
+            print("  leg directions: skipped, rig_infer is not built")
+        else:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "check_rig_infer", ROOT / "native_engine" / "tools" / "check_rig_infer_cpp.py")
+            infer = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(infer)
+            slots = infer.parse(infer.run(rig_folder)[1])
+            source_index = {joint["name"]: index for index, joint in enumerate(source_joints)}
+            character_index = {joint["name"]: index for index, joint in enumerate(real)}
+            worst_direction = 0.0
+            compared = 0
+            for side in ("Left", "Right"):
+                chain = (side + "UpLeg", side + "Leg", side + "Foot")
+                if not all(slots.get(name) in character_index for name in chain):
+                    continue
+                for first, second in ((chain[0], chain[1]), (chain[1], chain[2])):
+                    if first not in source_index or second not in source_index:
+                        continue
+                    want = (source_positions[:, source_index[second]] -
+                            source_positions[:, source_index[first]])
+                    have = (positions[:, character_index[slots[second]]] -
+                            positions[:, character_index[slots[first]]])
+                    want /= np.maximum(np.linalg.norm(want, axis=1, keepdims=True), 1e-12)
+                    have /= np.maximum(np.linalg.norm(have, axis=1, keepdims=True), 1e-12)
+                    cosine = np.clip((want * have).sum(axis=1), -1.0, 1.0)
+                    worst_direction = max(worst_direction,
+                                          float(np.degrees(np.arccos(cosine)).max()))
+                    compared += 1
+            aligned = compared == 4 and worst_direction <= 0.5
+            ok &= aligned
+            print(f"  leg directions, source vs character: {compared} segments, worst "
+                  f"{worst_direction:.3f} deg (limit 0.5) -> {'OK' if aligned else 'FAIL'}")
 
         # Something on the character has to travel: unmapped accessory bones stay at
         # rest, so the measure is the largest swing any bone makes.
