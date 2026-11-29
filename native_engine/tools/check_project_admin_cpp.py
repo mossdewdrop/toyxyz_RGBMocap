@@ -231,6 +231,27 @@ def main() -> int:
         print(f"  blend.zip: before={404 if absent else '?'} entries={names} "
               f"removed={removed} -> {'OK' if absent and zipped else 'FAIL'}")
 
+        # A project mounted into `projects/` from elsewhere is a real layout on a machine with
+        # big media on another drive. Its id has to be the name it is reachable by: an id built
+        # by resolving the link first reads `../../…`, and every sub-route then refuses it while
+        # the page shows the project open with nothing in it.
+        mounted = root / "mounted"
+        mounted.mkdir(parents=True, exist_ok=True)
+        (mounted / "project.json").write_text(json.dumps({"frames": 4, "fps": 30.0}),
+                                             encoding="utf-8")
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "projects" / "linked"),
+                        str(mounted)], capture_output=True, text=True)
+        status, listing = call("GET", "/api/projects")
+        rows = listing if isinstance(listing, list) else []
+        listed_id = next((row.get("id") for row in rows if row.get("id") == "linked"), None)
+        status, linked = call("GET", "/api/projects/linked")
+        status_contacts, _ = call("GET", "/api/projects/linked/contacts")
+        linked_ok = (listed_id == "linked" and status == 200 and linked.get("id") == "linked"
+                     and status_contacts == 200)
+        ok.append(linked_ok)
+        print(f"  a linked project keeps its name: listed={listed_id} id={linked.get('id')} "
+              f"sub-route={status_contacts} -> {'OK' if linked_ok else 'FAIL'}")
+
         (bundle / "scene.blend").unlink()
         (bundle / "surfaces" / "body.bin").unlink()
         (bundle / "surfaces").rmdir()

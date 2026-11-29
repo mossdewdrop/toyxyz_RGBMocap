@@ -1180,9 +1180,28 @@ std::string download_filename(const fs::path& folder, int slot, const std::strin
 // `id` is the path relative to `root/projects`, so a take reads `demo/takes/30_42`.
 Value describe_project(const fs::path& root, const fs::path& directory) {
     Value project = Value::object();
-    std::error_code rel_code;
-    fs::path relative = fs::relative(directory, root / "projects", rel_code);
-    if (rel_code || relative.empty()) relative = directory.filename();
+    // The id is the path under `projects/` as it was asked for. `fs::relative` resolves
+    // symlinks and junctions first, so a project mounted into `projects/` from another drive
+    // came back as `../../…` — an id every sub-route refuses, handed to a page that then shows
+    // the project as open with nothing in it.
+    fs::path relative;
+    {
+        const fs::path base = (root / "projects").lexically_normal();
+        const fs::path whole = directory.lexically_normal();
+        auto base_it = base.begin();
+        auto whole_it = whole.begin();
+        while (base_it != base.end() && whole_it != whole.end() && *base_it == *whole_it) {
+            ++base_it;
+            ++whole_it;
+        }
+        if (base_it == base.end())
+            for (; whole_it != whole.end(); ++whole_it) relative /= *whole_it;
+    }
+    if (relative.empty()) {
+        std::error_code rel_code;
+        relative = fs::relative(directory, root / "projects", rel_code);
+        if (rel_code || relative.empty()) relative = directory.filename();
+    }
     project.set("id", relative.generic_string());
     project.set("rel", relative.generic_string());
     project.set("path", directory.generic_string());

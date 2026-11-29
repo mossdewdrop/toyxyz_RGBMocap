@@ -368,6 +368,20 @@ either; the route existed here with no caller, which is the defect this tree's c
 it gets the button. Both buttons share one selftest (`stageButtonSelftest`), so neither can rot
 alone.
 
+### A project linked into `projects/` was listed under an id nothing could use
+
+Capturing the page's own requests on a complete project (`_e2e_test`, served through a junction)
+turned up five 403s, all to `/api/projects/..%2F..%2F..%2F…/people/1/thumbnail.png` and its
+siblings. `describe_project` built the id with `fs::relative`, which resolves symlinks and junctions
+first, so a project mounted into `projects/` from another drive named itself `../../…`. The page
+opened it — that is the name it was given — and then every sub-request was refused by
+`project_folder`, which rightly rejects `..`. Nothing said so: a thumbnail that never appears and a
+contacts panel that answers nothing look like a project that has neither.
+
+The id is now the path under `projects/` as it was asked for, built lexically, with `fs::relative`
+kept as the fallback for a root that is itself a link. `check_project_admin_cpp.py` mounts a
+junction pointing outside `projects/` and asserts the listing, the detail and a sub-route.
+
 ### The VMD row was talking to a project that does not exist
 
 `exportDialog()` closes over `state.project`, which is an object, and two lines handed it to
@@ -846,3 +860,7 @@ the checks that promise them.
 - A `from: <stage>` job ends where the stage it names ends unless a later stage reads its
   output. The face stage feeds nothing but an export, so a face-only run returns before the
   motion chain — a stage that changes no motion must not rewrite the delivered take.
+- A request the page makes and swallows is invisible: `catch(() => {})` is how two dead VMD rows
+  and a broken project id survived nine certifications. Capture the browser's own request list,
+  statuses included, against a project that is supposed to have everything; a 4xx there is a bug
+  until it is explained.
