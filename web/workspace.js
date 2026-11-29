@@ -1965,7 +1965,14 @@
       const drawn = (document.getElementById("assembly-take-status") || {}).textContent || "";
       // The panel asks for both formats, so the FBX download has to be there.
       const fbxLink = document.getElementById("assembly-take-fbx");
-      const fbxShown = Boolean(fbxLink && !fbxLink.hidden && fbxLink.href);
+      const shellId = typeof RGB.Shell.state.project === "string"
+        ? RGB.Shell.state.project
+        : (RGB.Shell.state.project || {}).id;
+      const fbxHref = fbxLink ? String(fbxLink.getAttribute("href") || "") : "";
+      // An anchor's href is a string whatever it holds, so the flag has to say where it points:
+      // this project's take, through the route the check already serves.
+      const fbxShown = Boolean(fbxLink && !fbxLink.hidden && shellId &&
+                               fbxHref.endsWith("/take.fbx") && fbxHref.includes(`/${shellId}/`));
       takeOk = runs.every((text) => !text.endsWith(":-")) && drawn.trim().length > 0 && fbxShown;
       takeLabel = `${runs.join(",")} status=${drawn.trim() || "-"} fbx=${fbxShown}`;
     }
@@ -1997,8 +2004,14 @@
       }
       // The card's picture is the half only the page can make: saving a preset renders the rig
       // and uploads it, and the panel shows what came back.
-      const picture = document.getElementById("assembly-preset-image");
-      const shown = Boolean(picture && !picture.hidden && picture.src);
+      // `src` is set by the page whatever the URL is, so "shown" has to mean the browser
+      // fetched it: a wrong route would otherwise look exactly like a right one.
+      const shown = Boolean(await waitFor(() => {
+        const picture = document.getElementById("assembly-preset-image");
+        return picture && !picture.hidden && picture.complete && picture.naturalWidth > 0
+          ? picture
+          : null;
+      }, 8000));
       // The list has to be able to shrink as well as grow: the card made above is removed in
       // two clicks, and the select must fall back to its placeholder.
       const presetDelete = document.getElementById("assembly-preset-delete");
