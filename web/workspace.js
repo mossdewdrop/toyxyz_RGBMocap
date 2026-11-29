@@ -1977,9 +1977,21 @@
       // and uploads it, and the panel shows what came back.
       const picture = document.getElementById("assembly-preset-image");
       const shown = Boolean(picture && !picture.hidden && picture.src);
-      presetOk = Boolean(kept) && announced && shown;
+      // The list has to be able to shrink as well as grow: the card made above is removed in
+      // two clicks, and the select must fall back to its placeholder.
+      const presetDelete = document.getElementById("assembly-preset-delete");
+      let removed = false;
+      if (presetDelete && !presetDelete.disabled) {
+        presetDelete.click();
+        presetDelete.click();
+        removed = Boolean(await waitFor(() => {
+          const options = Array.from(presetChoose.options || []);
+          return options.length === 1 && options[0].value === "" ? options : null;
+        }, 60000));
+      }
+      presetOk = Boolean(kept) && announced && shown && removed;
       presetLabel = `${presetOk ? "ok" : "fail"} cards=${(presetChoose.options || []).length}`
-        + ` announced=${announced} picture=${shown}`;
+        + ` announced=${announced} picture=${shown} removed=${removed}`;
     }
 
     // The staleness warning has to reach the screen, not just the receipt: edit the map through

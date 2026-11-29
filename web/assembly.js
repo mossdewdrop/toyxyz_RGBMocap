@@ -82,6 +82,7 @@ RGB.Assembly = (function () {
       takeStatus: document.getElementById("assembly-take-status"),
       presetChoose: document.getElementById("assembly-preset"),
       presetAdd: document.getElementById("assembly-preset-add"),
+      presetDelete: document.getElementById("assembly-preset-delete"),
       presetSave: document.getElementById("assembly-preset-save"),
     };
   }
@@ -269,6 +270,7 @@ RGB.Assembly = (function () {
     if (live.presetSave) live.presetSave.disabled = !state.id || !state.map;
     if (live.presetAdd)
       live.presetAdd.disabled = !state.presets.some((card) => card.source_exists);
+    if (live.presetDelete) live.presetDelete.disabled = !state.presets.length;
     if (live.matches) live.matches.replaceChildren();
     const needle = state.filter.trim().toLowerCase();
     if (needle && state.skeleton) {
@@ -461,6 +463,18 @@ RGB.Assembly = (function () {
       state.status = RGB.Api.localize(problem);
       refresh();
     }
+  }
+
+  async function removePreset(id) {
+    if (!id) return;
+    try {
+      await RGB.Api.del(`/api/presets/${encodeURIComponent(id)}`);
+      state.status = t("presets.removed", {name: id});
+      await loadPresets();
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    refresh();
   }
 
   async function saveAsPreset() {
@@ -740,6 +754,33 @@ RGB.Assembly = (function () {
         presetAdd.textContent = t("presets.add");
         presetAdd.title = t("presets.addNote");
         presetAdd.addEventListener("click", () => addFromPreset(presetChoose.value));
+        // Two steps, because a card is somebody's saved work and a stray click should not take
+        // it: the first click arms the button, the second one removes.
+        const presetDelete = document.createElement("button");
+        presetDelete.type = "button";
+        presetDelete.className = "button";
+        presetDelete.id = "assembly-preset-delete";
+        presetDelete.textContent = t("presets.remove");
+        presetDelete.title = t("presets.removeNote");
+        let armed = false;
+        const disarm = () => {
+          armed = false;
+          presetDelete.classList.remove("armed");
+          presetDelete.textContent = t("presets.remove");
+        };
+        presetDelete.addEventListener("click", () => {
+          const id = presetChoose.value;
+          if (!id) return;
+          if (!armed) {
+            armed = true;
+            presetDelete.classList.add("armed");
+            presetDelete.textContent = t("presets.removeConfirm");
+            return;
+          }
+          disarm();
+          removePreset(id);
+        });
+        presetChoose.addEventListener("change", disarm);
         const presetSave = document.createElement("button");
         presetSave.type = "button";
         presetSave.className = "button";
@@ -747,7 +788,7 @@ RGB.Assembly = (function () {
         presetSave.textContent = t("presets.save");
         presetSave.title = t("presets.saveNote");
         presetSave.addEventListener("click", saveAsPreset);
-        presetRow.append(presetImage, presetChoose, presetAdd, presetSave);
+        presetRow.append(presetImage, presetChoose, presetAdd, presetSave, presetDelete);
 
         wrap.append(top, takeRow, middle, bottom, presetRow);
         body.appendChild(wrap);
@@ -755,7 +796,7 @@ RGB.Assembly = (function () {
         Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
                              source, align: alignBox, take: takeButton, frame,
                              takeStatus, presets: presetChoose, presetAdd, presetSave,
-                             presetImage,
+                             presetImage, presetDelete,
                              hover: -1, screen: null});
 
         // Drag turns the rig; a click without movement picks the bone under it.
