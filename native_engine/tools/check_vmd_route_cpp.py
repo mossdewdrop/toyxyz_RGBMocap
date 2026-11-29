@@ -282,7 +282,7 @@ def main() -> int:
 
             # The row a user reads, not just the JSON: the project's receipt is stale by
             # construction here (the motion was just rewritten and put back), so the dialog
-            # has to say so.
+            # has to say so, fill the PMX it remembered, and export when the button is clicked.
             panel = browser()
             if panel is None:
                 print("  no browser installed: the VMD row was not driven")
@@ -291,8 +291,8 @@ def main() -> int:
                            budget=60000)
                 said = "vmd-selftest: ok" in dom
                 ok.append(said)
-                print(f"  the dialog says the file is out of date -> "
-                      f"{'OK' if said else 'FAIL'}")
+                print(f"  the dialog says the file is out of date, remembers the PMX and "
+                      f"exports from the row -> {'OK' if said else 'FAIL'}")
 
             # The dialog shows the answer it was given, in every locale the page ships.
             dialog = (ROOT / "web" / "workspace.js").read_text(encoding="utf-8")

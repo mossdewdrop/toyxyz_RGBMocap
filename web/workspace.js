@@ -2170,9 +2170,24 @@
     // was dead for the same reason, so it is asserted here too.
     const field = document.getElementById("export-pmx");
     const remembered = Boolean(field && field.value.trim());
-    const ok = Boolean(expected) && said === expected && remembered;
+    // And the button: with the field filled, a click is a real export through the dialog. It
+    // rewrites the receipt, so it goes last — the note above was read before it.
+    let wrote = false;
+    const button = document.getElementById("export-vmd");
+    if (button && remembered) {
+      button.click();
+      // `waitFor` belongs to the assembly selftest's own scope, so this polls the line
+      // directly — the status turns into the exported byte count or into an error.
+      for (let attempt = 0; attempt < 80 && !wrote; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const line = document.getElementById("export-vmd-status");
+        const text = line ? line.textContent.trim() : "";
+        wrote = Boolean(text && text !== expected);
+      }
+    }
+    const ok = Boolean(expected) && said === expected && remembered && wrote;
     const label = `vmd-selftest: ${ok ? "ok" : "fail"} remembered=${remembered} ` +
-                  `status=${JSON.stringify(said)}`;
+                  `export=${wrote} status=${JSON.stringify(said)}`;
     document.getElementById("status").textContent = label;
     document.title = label;
   }

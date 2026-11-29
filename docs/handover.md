@@ -372,8 +372,9 @@ nothing had ever clicked it with a path in the field, because the field was alwa
 
 It came out of giving the note a browser assertion, which is the point of that exercise: the
 source said `receipt.stale`, the receipt said `stale: true`, and the status line stayed empty. All
-three lines take `project.id` now; `?selftest=vmd` asserts the remembered path *and* the note, and
-`check_vmd_route_cpp.py` drives it on a project whose receipt is stale by construction.
+three lines take `project.id` now, and `check_vmd_route_cpp.py` drives the row on a project whose
+receipt is stale by construction: the note has to appear, the PMX field has to carry the path the
+server remembered, and clicking the button has to write the file and say how many bytes.
 
 ### The page's BVH reader is gated against the reference parser
 
