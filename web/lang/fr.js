@@ -298,6 +298,8 @@ window.RGB.I18n.register("fr", {
   "assembly.alignHands": "Aligner les directions de repos des doigts",
   "assembly.alignHandsNote": "Tourner les directions de repos de la main et des doigts vers celles de la capture avant le transfert : les bouts de doigts tombent mieux, l'orientation de la paume change",
   "assembly.aligned": "aligné",
+  "assembly.takeFbx": "FBX",
+  "assembly.takeFbxNote": "Le même take en FBX pour un DCC",
   "assembly.takeStale": "périmé : la table ou le mouvement a changé",
   "assembly.remove": "Supprimer le personnage",
   "assembly.removeConfirm": "Supprimer ce personnage ?",

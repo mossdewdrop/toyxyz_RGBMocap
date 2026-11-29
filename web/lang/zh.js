@@ -298,6 +298,8 @@ window.RGB.I18n.register("zh", {
   "assembly.alignHands": "对齐手指静息方向",
   "assembly.alignHandsNote": "转移动前先把手和手指的静息方向转到捕获的方向：指尖更准，手掌朝向会变",
   "assembly.aligned": "已对齐",
+  "assembly.takeFbx": "FBX",
+  "assembly.takeFbxNote": "同一份动作的 FBX 版本，供 DCC 打开",
   "assembly.takeStale": "已过期——映射或动作已改动",
   "assembly.remove": "删除角色",
   "assembly.removeConfirm": "确认删除这个角色？",

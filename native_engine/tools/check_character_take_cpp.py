@@ -261,6 +261,24 @@ def main() -> int:
             posed_aligned = rig.forward(aligned_joints, aligned_values)
             moved = [joint["name"] for index, joint in enumerate(plain_joints)
                      if float(np.abs(posed_plain[:, index] - posed_aligned[:, index]).max()) > 1e-4]
+            # The FBX is the same take in the other format: the route wrote it, nothing served
+            # it, and no check asked for it — an option that existed and could not be used.
+            status, fbx_receipt = call("POST", base + "/take",
+                                       {"align_hands": True, "fbx": True})
+            local = project / "characters" / name / "take.fbx"
+            wrote = (status == 200 and fbx_receipt.get("fbx") is True and local.is_file()
+                     and local.stat().st_size > 0)
+            served_fbx = b""
+            if wrote:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{PORT}{base}/take.fbx", timeout=60) as reply:
+                    served_fbx = reply.read()
+            real = bool(wrote and served_fbx == local.read_bytes() and b"FBX" in served_fbx[:32])
+            ok.append(wrote and real)
+            print(f"  the FBX half: written and served "
+                  f"({local.stat().st_size if local.is_file() else 0} bytes) -> "
+                  f"{'OK' if wrote and real else 'FAIL'}")
+
             stray = [bone for bone in moved if bone not in allowed]
             scoped = bool(moved) and not stray
             ok.append(scoped)

@@ -3728,18 +3728,22 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(receipt));
         }
 
-        // The take as a file, for the panel that draws it: the receipt only says what is on
-        // disk, and the page has its own BVH reader.
-        if (tail.size() > 9 && tail.compare(tail.size() - 9, 9, "/take.bvh") == 0) {
-            tail.resize(tail.size() - 9);
-            if (tail.size() < 2 || tail[0] != '/')
-                return error_response(404, "unknown character route");
-            const std::string id = tail.substr(1);
+        // The take as a file: the panel draws the BVH with its own reader, and the FBX is for
+        // handing the character to a DCC. Both are what the take route writes.
+        for (const std::pair<const char*, const char*> served :
+             {std::pair<const char*, const char*>{"/take.bvh", "take.bvh"},
+              {"/take.fbx", "take.fbx"}}) {
+            const std::string suffix(served.first);
+            if (tail.size() <= suffix.size() ||
+                tail.compare(tail.size() - suffix.size(), suffix.size(), suffix) != 0)
+                continue;
+            const std::string id = tail.substr(1, tail.size() - 1 - suffix.size());
             if (id.empty() || id == "." || id == ".." ||
                 fs::path(id).filename().generic_string() != id)
                 return error_response(403, "forbidden path");
-            const fs::path file = characters / id / "take.bvh";
-            if (!fs::is_regular_file(file, code)) return error_response(404, "no take yet");
+            const fs::path file = characters / id / served.second;
+            if (!fs::is_regular_file(file, code))
+                return error_response(404, "no " + std::string(served.second) + " yet");
             return file_response(file, "application/octet-stream", asked);
         }
 

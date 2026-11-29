@@ -298,6 +298,8 @@ window.RGB.I18n.register("de", {
   "assembly.alignHands": "Ruhe-Richtungen der Finger ausrichten",
   "assembly.alignHandsNote": "Hand- und Finger-Ruhe-Richtungen vor der Übertragung auf die der Aufnahme drehen: die Fingerspitzen treffen genauer, die Handfläche dreht sich",
   "assembly.aligned": "ausgerichtet",
+  "assembly.takeFbx": "FBX",
+  "assembly.takeFbxNote": "Derselbe Take als FBX für eine DCC",
   "assembly.takeStale": "veraltet — Zuordnung oder Bewegung geändert",
   "assembly.remove": "Charakter entfernen",
   "assembly.removeConfirm": "Diesen Charakter entfernen?",

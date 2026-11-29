@@ -340,6 +340,13 @@ RGB.Assembly = (function () {
       view.frame.disabled = !state.take || frames < 2;
     }
     if (view && view.take) view.take.disabled = !state.id;
+    if (view && view.takeFbx) {
+      const written = Boolean(state.take && state.take.receipt && state.take.receipt.fbx);
+      view.takeFbx.hidden = !written;
+      if (written)
+        view.takeFbx.href =
+          `${base(project)}/${encodeURIComponent(state.id)}/take.fbx`;
+    }
   }
 
   async function exportTake() {
@@ -348,7 +355,8 @@ RGB.Assembly = (function () {
     state.status = t("assembly.takeRunning");
     refresh();
     try {
-      await RGB.Api.post(takeUrl(project, state.id), {align_hands: state.alignHands});
+      await RGB.Api.post(takeUrl(project, state.id),
+                         {align_hands: state.alignHands, fbx: true});
       await loadTake();
       state.status = state.take
         ? t("assembly.takeReady", {frames: state.take.parsed.frames.length,
@@ -708,6 +716,13 @@ RGB.Assembly = (function () {
           state.alignHands = alignBox.checked;
           if (state.take) exportTake();
         });
+        const takeFbx = document.createElement("a");
+        takeFbx.className = "button";
+        takeFbx.id = "assembly-take-fbx";
+        takeFbx.textContent = t("assembly.takeFbx");
+        takeFbx.title = t("assembly.takeFbxNote");
+        takeFbx.download = "take.fbx";
+        takeFbx.hidden = true;
         const frame = document.createElement("input");
         frame.type = "range";
         frame.id = "assembly-frame";
@@ -725,7 +740,7 @@ RGB.Assembly = (function () {
         takeStatus.className = "assembly-take-status";
         takeStatus.id = "assembly-take-status";
         top.append(choose, flipButton, reload, saveButton, removeButton);
-        takeRow.append(takeButton, alignLabel, frame, takeStatus);
+        takeRow.append(takeButton, takeFbx, alignLabel, frame, takeStatus);
 
         const middle = document.createElement("div");
         middle.className = "assembly-middle";
@@ -842,7 +857,8 @@ RGB.Assembly = (function () {
 
         Object.assign(view, {canvas, arm, slots, status, matches, choose, save: saveButton,
                              source, align: alignBox, take: takeButton, frame,
-                             takeStatus, presets: presetChoose, presetAdd, presetSave,
+                             takeStatus, takeFbx, presets: presetChoose, presetAdd,
+                             presetSave,
                              presetImage, presetDelete, removeButton,
                              hover: -1, screen: null});
 

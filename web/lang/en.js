@@ -193,6 +193,8 @@ window.RGB.I18n.register("en", {
   "assembly.alignHands": "Align finger rest directions",
   "assembly.alignHandsNote": "Turn the hand and finger rest directions onto the capture's before the transfer: the fingertips land closer, the palm's orientation changes",
   "assembly.aligned": "aligned",
+  "assembly.takeFbx": "FBX",
+  "assembly.takeFbxNote": "The same take as FBX, for a DCC to open",
   "assembly.takeStale": "stale — the map or the motion changed",
   "assembly.remove": "Remove character",
   "assembly.removeConfirm": "Remove this character?",

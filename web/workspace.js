@@ -1959,8 +1959,11 @@
         runs.push(take ? `${want}:${take.parsed.frames.length}f` : `${want}:-`);
       }
       const drawn = (document.getElementById("assembly-take-status") || {}).textContent || "";
-      takeOk = runs.every((text) => !text.endsWith(":-")) && drawn.trim().length > 0;
-      takeLabel = `${runs.join(",")} status=${drawn.trim() || "-"}`;
+      // The panel asks for both formats, so the FBX download has to be there.
+      const fbxLink = document.getElementById("assembly-take-fbx");
+      const fbxShown = Boolean(fbxLink && !fbxLink.hidden && fbxLink.href);
+      takeOk = runs.every((text) => !text.endsWith(":-")) && drawn.trim().length > 0 && fbxShown;
+      takeLabel = `${runs.join(",")} status=${drawn.trim() || "-"} fbx=${fbxShown}`;
     }
 
     // Presets: the panel can keep the character somebody assembled and add it back in one
