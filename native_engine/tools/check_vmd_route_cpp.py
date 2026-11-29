@@ -137,6 +137,16 @@ def main() -> int:
             print(f"  a PMX that does not exist is refused ({status}) -> "
                   f"{'OK' if refused else 'FAIL'}")
 
+            # Asking for the expression track and not getting one used to be a silent
+            # downgrade: a bone-only file reported as success. The request is explicit, so the
+            # refusal has to be too.
+            status, refused_face = call("POST", "/api/projects/demo/vmd",
+                                        {"pmx": str(PMX), "face": True})
+            told = status == 400 and "face" in refused_face.get("error", "").lower()
+            ok.append(told)
+            print(f"  asking for an expression track with no parameters is refused ({status}) -> "
+                  f"{'OK' if told else 'FAIL'}")
+
             status, receipt = call("POST", "/api/projects/demo/vmd", {"pmx": str(PMX)})
             if status != 200:
                 print(f"  the export failed ({status}): {receipt.get('error', '')}")

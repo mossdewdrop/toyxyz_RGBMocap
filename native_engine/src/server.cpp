@@ -4826,6 +4826,7 @@ Response route(const fs::path& root, const std::string& method,
         if (!Value::parse(body, request, parse_error) || !request.is_object())
             return error_response(400, "invalid json");
         bool face = true;
+        bool face_asked = false;
         // The model-name field is left alone by default: `vmd_export` writes the PMX's own name,
         // which is what MMD shows and what a user expects. A `name` overrides it.
         std::string name;
@@ -4842,6 +4843,7 @@ Response route(const fs::path& root, const std::string& method,
             if (!member.second.is_bool())
                 return error_response(400, "face must be true or false");
             face = member.second.boolean();
+            face_asked = true;
         }
         const Value* pmx_value = request.find("pmx");
         if (pmx_value == nullptr || !pmx_value->is_string())
@@ -4851,6 +4853,13 @@ Response route(const fs::path& root, const std::string& method,
             return error_response(400, "no such file on the server: " + pmx_value->text());
         const fs::path face_path = folder / "face_params.npz";
         const bool have_face = face && fs::is_regular_file(face_path, code);
+        // A caller that asked for the expression track and did not get one has to be told: the
+        // route used to write a bone-only file and report success, which is a silent downgrade —
+        // the dialog shows the size and nothing else. Leaving `face` out stays lenient, because
+        // that is the caller saying "use it if it is there".
+        if (face_asked && face && !have_face)
+            return error_response(400, "no face parameters at " + face_path.generic_string() +
+                                           "; run the face stage first, or set face to false");
         const fs::path out = folder / "motion.vmd";
         // No `--quiet`: the writer has no such flag, and its report is already captured in the
         // stage log below. Passing a flag the tool does not read would be a caller pretending to
