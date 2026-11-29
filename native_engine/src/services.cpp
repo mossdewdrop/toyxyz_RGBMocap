@@ -613,13 +613,16 @@ bool Vggt::pose_encoding(const float* images, int frames, int height, int width,
         error = "camera service exited" + child_.tail();
         return false;
     }
+    // Both of these carry the child's own output: without it, a service that refused the request
+    // (an error frame has a different magic) is indistinguishable from a truncated pipe, and the
+    // diagnosis is a guess. Measured 2026-11-29: this failure was reported as nothing at all.
     if (response[0] != kVggtResponseMagic || response[1] != static_cast<uint32_t>(frames)) {
-        error = "corrupt camera response";
+        error = "corrupt camera response" + child_.tail();
         return false;
     }
     dimension = static_cast<int>(response[2]);
     if (dimension <= 0) {
-        error = "corrupt camera response";
+        error = "corrupt camera response: dimension " + std::to_string(dimension) + child_.tail();
         return false;
     }
     out.resize(static_cast<size_t>(frames) * dimension);

@@ -6,7 +6,17 @@
 // 3072-d flow_features token (body 1024 + left hand 1024 + right hand 1024).
 //
 // usage: sam_service --models <dir> --constants <constants.bin>
-//                    [--gpu] [--threads 8] [--probe]
+//                    [--gpu] [--threads 8] [--probe] [--trace]
+//                    [--layout auto|fused|split]
+//                    [--dump-graphs <dir>] [--repeat-graph <name>]
+//
+// `--dump-graphs` writes every graph's input and output tensors per request as
+// `<graph>__<in|out>_<name>_<shape>_run<N>.f32`; `--repeat-graph` runs that one graph a second
+// time on the same feed and appends the difference to `<dir>/repeat.log`. Both are diagnostics
+// for the one-ULP drift in `token_init` (handover, open item 1), and both also read an
+// environment variable (`RGB_MOCAP_DUMP_GRAPHS`, `RGB_MOCAP_REPEAT_GRAPH`) because a caller that
+// only spawns this service, like `sam_tokens`, passes no arguments. `SAM_SEQUENTIAL` in the
+// environment switches ONNX Runtime to sequential node execution, for the same investigation.
 //
 // Protocol (binary, little-endian, stdin/stdout). Frames are BGR uint8.
 //   request : u32 'SAM1' u32 count u32 width u32 height
@@ -26,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -69,6 +80,10 @@ struct Options {
     // "auto" takes whatever fused loops are on disk; "fused" and "split" force a
     // set, which is how the stage trades footprint for run time on a small card.
     std::string layout = "auto";
+    // Where each graph's input tensors are written, empty for none. Diagnostic only.
+    std::string dump_graphs;
+    // One graph to run twice per feed, to ask from inside the process whether a repeat matches.
+    std::string repeat_graph;
 };
 
 bool g_trace = false;
@@ -92,6 +107,48 @@ struct Tensor {
 
     size_t size() const { return data.size(); }
 };
+
+// `--dump-graphs` writes every graph's input tensors for each request. It exists for the one
+// question this service could not answer: two identical requests produce different tokens, and
+// the graphs themselves reproduce bit-identically (`tools/graph_determinism`), so what differs
+// must be the data fed to them. Two runs of the same frame then differ first at the graph whose
+// input files differ, which names the buffer that is not being fully written.
+std::string g_dump;
+int g_dump_index = 0;
+// `--repeat-graph <name>` runs that one graph twice on the same feed, inside the service, and
+// records how far the two disagree. That is the question no outside probe could answer: whether a
+// second identical launch inside this process matches the first. The answer goes to
+// `<dump>/repeat.log`, because the child's stderr is not visible to the caller that spawns it.
+std::string g_repeat;
+
+void write_tensor_file(const std::string& graph, const char* phase, const std::string& name,
+                       const Tensor& tensor) {
+    std::string file = graph + "__" + phase + "_" + name;
+    for (char& letter : file)
+        if (letter == '/' || letter == '\\' || letter == ':') letter = '_';
+    for (size_t axis = 0; axis < tensor.shape.size(); ++axis)
+        file += (axis == 0 ? "_" : "x") + std::to_string(tensor.shape[axis]);
+    file = g_dump + "/" + file + "_run" + std::to_string(g_dump_index) + ".f32";
+    std::ofstream out(file, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(tensor.data.data()),
+              static_cast<std::streamsize>(tensor.data.size() * sizeof(float)));
+}
+
+void dump_inputs(const std::string& graph, const std::map<std::string, Tensor>& feed) {
+    if (g_dump.empty()) return;
+    for (const auto& entry : feed) write_tensor_file(graph, "in", entry.first, entry.second);
+}
+
+// The outputs matter as much as the inputs: comparing the same request twice says whether the
+// drift is per launch, and comparing the *first* request with the rest says whether it is a
+// warm-up instead — two different bugs that a single run-0-versus-run-4 comparison cannot tell
+// apart.
+void dump_outputs(const std::string& graph, const std::vector<std::string>& names,
+                  const std::vector<Tensor>& tensors) {
+    if (g_dump.empty()) return;
+    for (size_t index = 0; index < tensors.size() && index < names.size(); ++index)
+        write_tensor_file(graph, "out", names[index], tensors[index]);
+}
 
 size_t elements(const std::vector<int64_t>& shape) {
     size_t total = 1;
@@ -244,6 +301,11 @@ private:
         Ort::SessionOptions session_options;
         if (std::getenv("SAM_LOG") != nullptr) session_options.SetLogSeverityLevel(0);
         session_options.SetIntraOpNumThreads(options.threads);
+        // A diagnostic, not a shipping default: ORT runs independent nodes in parallel, and the
+        // completion order of the branches feeding a reduction is not fixed. If this env var
+        // removes the one-ULP drift that `--repeat-graph` reports, that order is the mechanism.
+        if (std::getenv("SAM_SEQUENTIAL") != nullptr)
+            session_options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
         // The fused loops are twenty-thousand-node graphs, so full graph
         // optimisation dominates their load time. `SAM_OPT=basic` trades a
         // little run time for a much shorter start-up.
@@ -299,6 +361,7 @@ private:
         if (feed.size() != input_names_.size())
             throw std::runtime_error(name_ + ": expected " + std::to_string(input_names_.size()) +
                                      " inputs, got " + std::to_string(feed.size()));
+        dump_inputs(name_, feed);
         auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         std::vector<Ort::Value> inputs;
         std::vector<const char*> input_ptrs;
@@ -341,6 +404,33 @@ private:
             tensor.data.assign(data, data + total);
             result.push_back(std::move(tensor));
         }
+        dump_outputs(name_, output_names_, result);
+        if (!g_repeat.empty() && name_ == g_repeat) {
+            // The same feed, the same session, one launch later. If this disagrees with the run
+            // just finished, the service is nondeterministic per launch and an outside probe's
+            // stability is about the probe; if it agrees, the drift needs more than one request
+            // to appear, so it lies between requests rather than between launches.
+            auto again = session_->Run(Ort::RunOptions{nullptr}, input_ptrs.data(), inputs.data(),
+                                       inputs.size(), output_names.data(), output_names.size());
+            double worst = 0.0;
+            size_t differing = 0;
+            size_t total = 0;
+            for (size_t index = 0; index < again.size() && index < result.size(); ++index) {
+                const size_t count = again[index].GetTensorTypeAndShapeInfo().GetElementCount();
+                const float* data = again[index].GetTensorData<float>();
+                for (size_t at = 0; at < count && at < result[index].data.size(); ++at) {
+                    const double difference =
+                        std::fabs(static_cast<double>(data[at]) - result[index].data[at]);
+                    worst = std::max(worst, difference);
+                    if (difference != 0.0) ++differing;
+                    ++total;
+                }
+            }
+            std::ofstream log(g_dump.empty() ? "repeat.log" : (g_dump + "/repeat.log"),
+                              std::ios::app);
+            log << "repeat " << name_ << " run" << g_dump_index << ": max|diff|=" << worst
+                << " (" << differing << " of " << total << " values differ)\n";
+        }
         return result;
     }
 
@@ -349,6 +439,7 @@ private:
     std::vector<Tensor> run_captured(const std::map<std::string, Tensor>& feed) {
         const auto began = std::chrono::steady_clock::now();
         if (device_inputs_.empty()) bind(feed);
+        dump_inputs(name_, feed);
         for (size_t i = 0; i < input_names_.size(); ++i) {
             const Tensor& tensor = feed.at(input_names_[i]);
             if (tensor.shape != captured_shapes_[i])
@@ -375,6 +466,7 @@ private:
                 throw std::runtime_error(name_ + ": cannot copy the output to the host");
             result.push_back(std::move(tensor));
         }
+        dump_outputs(name_, output_names_, result);
         return result;
     }
 
@@ -1242,6 +1334,8 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--probe") options.probe = true;
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--threads") options.threads = std::stoi(next());
+        else if (arg == "--dump-graphs") options.dump_graphs = next();
+        else if (arg == "--repeat-graph") options.repeat_graph = next();
         else if (arg == "--layout") options.layout = next();
         else throw std::runtime_error("unknown option " + arg);
     }
@@ -1259,6 +1353,18 @@ int main(int argc, char** argv) {
     try {
         const Options options = parse_options(argc, argv);
         g_trace = options.trace;
+        // The env fallback is how a caller that only spawns this service (`sam_tokens`)
+        // turns the dump on: the child inherits the parent's environment.
+        g_dump = options.dump_graphs.empty() ? platform::env("RGB_MOCAP_DUMP_GRAPHS")
+                                             : options.dump_graphs;
+        g_repeat = options.repeat_graph.empty() ? platform::env("RGB_MOCAP_REPEAT_GRAPH")
+                                                : options.repeat_graph;
+        if (!g_dump.empty()) {
+            std::error_code code;
+            std::filesystem::create_directories(g_dump, code);
+            if (code) throw std::runtime_error("cannot create --dump-graphs folder: " +
+                                               g_dump + ": " + code.message());
+        }
         Engine engine(options);
         if (options.probe) {
             std::fprintf(stderr, "probe ok ep=%s dim=%d\n", options.gpu ? "cuda" : "cpu", kOutputDim);
@@ -1381,6 +1487,9 @@ int main(int argc, char** argv) {
         Item item;
         std::vector<float> tokens;
         double elapsed_us = 0.0;
+        // `item.index` counts frames *within* a request, and a caller like `sam_tokens` sends
+        // one frame per request, so the dump needs its own ordinal.
+        int dump_ordinal = 0;
         while (true) {
             std::string error;
             if (!pump.take(item, error)) {
@@ -1392,6 +1501,7 @@ int main(int argc, char** argv) {
                 elapsed_us = 0.0;
             }
             tokens.reserve(static_cast<size_t>(item.request) * kOutputDim);
+            g_dump_index = dump_ordinal++;
             const auto began = std::chrono::steady_clock::now();
             std::vector<float> one = engine.run(item.frame, std::move(item.input));
             const auto ended_at = std::chrono::steady_clock::now();

@@ -102,6 +102,7 @@ add_ort_target(flow_dit_service src/flow_dit_service.cpp)
 add_ort_target(vggt_service src/vggt_service.cpp)
 add_ort_target(hamer_service src/hamer_service.cpp)
 add_ort_target(attn_probe tools/attn_probe.cpp)
+add_ort_target(graph_determinism tools/graph_determinism.cpp)
 
 # --- Engine-side helpers ----------------------------------------------------
 add_executable(mhr_test src/mhr_test.cpp)
@@ -327,7 +328,8 @@ set(ENGINE_TARGETS
     make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
     face_track cuda_probe refine_camera)
 set(DEV_TARGETS
-    runner attn_probe mhr_test check_artifacts check_smpl video_probe detect_video
+    runner attn_probe graph_determinism mhr_test check_artifacts check_smpl
+    video_probe detect_video
     track_boxes reid_crops sam_tokens vggt_math vggt_camera identity_probe run_flowhmr
     mixamo_probe bvh_probe biped_probe correct_motion sole_probe correct_take
     face_params_probe face_bones_probe face_points_probe one_euro_probe
