@@ -4852,9 +4852,12 @@ Response route(const fs::path& root, const std::string& method,
         const fs::path face_path = folder / "face_params.npz";
         const bool have_face = face && fs::is_regular_file(face_path, code);
         const fs::path out = folder / "motion.vmd";
+        // No `--quiet`: the writer has no such flag, and its report is already captured in the
+        // stage log below. Passing a flag the tool does not read would be a caller pretending to
+        // configure something.
         std::vector<std::string> arguments{"--pmx", pmx.generic_string(),
                                            "--take", take.generic_string(),
-                                           "--out", out.generic_string(), "--quiet"};
+                                           "--out", out.generic_string()};
         if (!name.empty()) arguments.insert(arguments.end(), {"--label", name});
         if (have_face) arguments.insert(arguments.end(), {"--face", face_path.generic_string()});
         const fs::path log = folder / "log" / "vmd_export.log";

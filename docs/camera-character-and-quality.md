@@ -406,11 +406,19 @@ Assignment is per person: `project.json → chars: {"person_0000": "<char-id>"}`
 persisted so the next take reuses the same character, and multi-person projects
 pick the person first.
 
-Endpoints: `GET/POST /api/projects/<id>/characters`, `GET/POST
-/api/projects/<id>/characters/<char-id>/map`, `GET/POST /api/presets`,
-`GET /api/projects/<id>/characters/<char-id>/thumbnail`. All sizes bounded
-(rig JSON ≤ 8 MB, textures ≤ 64 MB total) and all paths resolved through
-`project::safe_child`.
+Endpoints, as built: `GET/POST /api/projects/<id>/characters` (a `preset` may replace the
+`source` path), `GET /api/projects/<id>/characters/<char-id>/skeleton`, `GET/POST
+/api/projects/<id>/characters/<char-id>/map`, `GET/POST
+/api/projects/<id>/characters/<char-id>/take` (and `take.bvh`), `GET/POST /api/presets`,
+`GET/DELETE /api/presets/<preset-id>`, `GET/POST /api/presets/<preset-id>/thumbnail` (and
+`thumbnail.png`), and `GET/POST /api/projects/<id>/vmd` for the MMD deliverable.
+
+The thumbnail hangs on the *card* rather than on the character, which is the planning note this
+paragraph used to disagree with: a picture belongs to the reusable thing — the card keeps its one
+file, slot map and picture — so a character assembled by hand has no picture until it is saved as
+a card. All sizes are bounded (rig JSON ≤ 8 MB, textures ≤ 64 MB total, a thumbnail ≤ 2 MB and a
+PNG signature required) and all paths are resolved through `project::safe_child` or refused as a
+single path component.
 
 ### B.6 Milestones
 
