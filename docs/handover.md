@@ -355,7 +355,10 @@ through placement, correction and export, which on a project that keeps no motio
 after the stage had succeeded. A `start == "face"` job now leaves the per-person loop and returns
 before the scene camera is published; the check asserts the delivered BVH is *byte-identical*
 afterwards rather than merely present. A project with no tracking table is refused with the same
-409 "run the people stage first" that `flowhmr` gives, not a failure from inside the stage.
+409 "run the people stage first" that `flowhmr` gives, not a failure from inside the stage. The
+button is clicked in a headless browser (`?selftest=face`) rather than only read in the source:
+the fixture there has no engine, so the selftest records the request the click makes — a renamed
+callback or a refusing `startJob` would fail it, where reading the file would not.
 
 ### The page's BVH reader is gated against the reference parser
 

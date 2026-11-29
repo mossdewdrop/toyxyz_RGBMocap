@@ -2444,6 +2444,35 @@
     });
   }
 
+  // Headless check: the sidebar button that asks for a face-only run. The stage needs
+  // models this fixture does not carry, and nothing else proves the click reaches the route,
+  // so the request it makes is what gets recorded.
+  async function faceSelftest() {
+    const button = document.getElementById("action-face");
+    const original = RGB.Api.post;
+    let sent = null;
+    RGB.Api.post = async (path, payload) => {
+      sent = {path, payload};
+      return {id: "selftest", state: "queued"};
+    };
+    try {
+      if (button) button.click();
+    } finally {
+      RGB.Api.post = original;
+    }
+    // The job poller that click started writes the footer a second later; the report goes
+    // last so the dump carries it.
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    const from = sent && sent.payload ? sent.payload.from : "none";
+    const project = sent && sent.payload ? sent.payload.project : "none";
+    const expected = state.project && state.project.id;
+    const ok = Boolean(button) && Boolean(sent) && sent.path === "/api/jobs" &&
+               from === "face" && project === expected;
+    const label = `face-selftest: ${ok ? "ok" : "fail"} from=${from} project=${project}`;
+    document.getElementById("status").textContent = label;
+    document.title = label;
+  }
+
   async function boot() {
     shell.init();
     state.renderer = RGB.StageRenderer(document.getElementById("stage"), {
@@ -2561,6 +2590,7 @@
     else if (initial && selftest === "lang") await languageSelftest(query);
     else if (initial && selftest === "export") await exportSelftest();
     else if (initial && selftest === "assembly") await assemblySelftest();
+    else if (initial && selftest === "face") await faceSelftest();
     else if (initial && selftest === "timeline") await timelineSelftest();
     else if (initial && selftest === "upload") await uploadSelftest();
     else if (initial && selftest === "render") await renderSelftest();

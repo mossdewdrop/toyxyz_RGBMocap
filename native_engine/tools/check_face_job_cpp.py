@@ -10,7 +10,8 @@ does and checks what it wrote.
     take is byte-identical afterwards, because the stage is not followed by the chain);
   * it writes `face_params.npz` with the 24 channels the sinks read;
   * a project with no tracking table is refused (409, naming the stage to run) rather than
-    failing inside the stage.
+    failing inside the stage;
+  * the page's button really posts the job, driven in a headless browser (`?selftest=face`).
 
 usage: check.cmd check_face_job_cpp.py
 """
@@ -32,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_workspace_cpp import SERVER, fixture  # noqa: E402
+from check_workspace_cpp import SERVER, browser, dump, fixture  # noqa: E402
 
 CLOSE_UP = Path(r"U:\toyxyz_RGBMocap\example_data\halfbody\video.mp4")
 PORT = 8905
@@ -138,6 +139,20 @@ def main() -> int:
             kept = motion.read_bytes() == before
             ok.append(kept)
             print(f"  the delivered motion is byte-identical -> {'OK' if kept else 'FAIL'}")
+
+            # The page's own button: clicking it has to reach the route. The fixture cannot
+            # run the stage — there is no engine under this root — so the selftest records the
+            # request the click makes instead of watching a job.
+            executable = browser()
+            if executable is None:
+                print("  no browser installed: the button was not clicked")
+            else:
+                page = dump(executable,
+                            f"http://127.0.0.1:{PORT}/?project=demo&selftest=face")
+                clicked = "face-selftest: ok" in page
+                ok.append(clicked)
+                print("  the sidebar button posts a face job -> "
+                      f"{'OK' if clicked else 'FAIL'}")
 
             # A project with no tracking table is refused, not failed inside the stage.
             # The server's convention for "an earlier stage has not run" is 409, the same
