@@ -202,6 +202,14 @@ def main() -> int:
         print(f"  person colour: status={status} stored={colour} bad={bad_status} -> "
               f"{'OK' if colour_ok else 'FAIL'}")
 
+        # The browser asks for this on its own; answering it is what keeps a swallowed 404
+        # visible in the console instead of buried under a noise line.
+        status, _ = call("GET", "/favicon.ico")
+        favicon = status == 204
+        ok.append(favicon)
+        print(f"  the unprompted favicon request is answered: {status} -> "
+              f"{'OK' if favicon else 'FAIL'}")
+
         # The Blender bundle's zip is the export dialog's only way to get a .blend out. The
         # route packs the project's own `blend/` folder, streams it and removes the archive,
         # so nothing about it is observable afterwards — the response is the evidence.

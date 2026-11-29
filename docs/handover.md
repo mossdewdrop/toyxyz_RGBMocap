@@ -382,6 +382,11 @@ The id is now the path under `projects/` as it was asked for, built lexically, w
 kept as the fallback for a root that is itself a link. `check_project_admin_cpp.py` mounts a
 junction pointing outside `projects/` and asserts the listing, the detail and a sub-route.
 
+The same capture carried one more line: `/favicon.ico` 404, which browsers ask for unprompted. Not
+a defect, but noise is what hides a signal — the server answers it 204 now, and the same page load
+reports 43 responses, none failed and nothing in the console. That is the baseline a successor
+should re-take before believing a new red line in it.
+
 ### The VMD row was talking to a project that does not exist
 
 `exportDialog()` closes over `state.project`, which is an object, and two lines handed it to

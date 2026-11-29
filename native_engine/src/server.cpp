@@ -1649,6 +1649,13 @@ std::string url_decode(const std::string& text) {
 
 Response serve_static(const fs::path& root, std::string path) {
     if (path == "/" || path.empty()) path = "/index.html";
+    // Browsers ask for this unprompted. A 204 keeps a 404 that says nothing about the
+    // application out of the console — which is what lets the next swallowed 404 be seen.
+    if (path == "/favicon.ico") {
+        Response empty;
+        empty.status = 204;
+        return empty;
+    }
     if (path.find("..") != std::string::npos) return error_response(403, "forbidden path");
     const fs::path file = root / "web" / path.substr(1);
     std::error_code code;
