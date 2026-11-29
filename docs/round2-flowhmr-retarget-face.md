@@ -1692,6 +1692,7 @@ New:
 | `check_character_presets_cpp.py` | **written 2026-11-29.** B6's cards: the file, the kind and the assembled map with `source_exists`; a card-added character retargets to the *same bytes* as one assembled by hand; a moved file is reported and refused; traversal is 403; a card's picture goes in and comes back byte for byte and a non-PNG is refused |
 | `check_face_c1c_cpp.py` | **written 2026-11-29**, red on its first run and green after five fixes in `face_track`: 203/203 found and tracked, a blink closed on 15% of frames in runs of at most 6 that follows an independent eye detector (0.91 against 0.55), 100% of frames within 60 deg of frontal, jaw span 0.86 |
 | `check_face_job_cpp.py` | **written 2026-11-29.** The face stage as a job of its own, which the route offered and the page did not: the button, its callback and its label in every locale; `POST /api/jobs {from: "face"}` finishes *without* re-entering the motion chain (the delivered BVH is byte-identical), writes 24 channels, and a project with no tracking table is refused 409 with the stage to run. It found the job running placement after the face stage and failing there |
+| `check_bvh_viewer_cpp.py` | **written 2026-11-30.** `web/bvh.js` — what the viewport plays — against the reference parser `check_mixamo_export_cpp.py` holds the C++ writer to, on a take it builds in the exporter's shapes (position channels before rotations, a grandchild declaring another order): agreement to 2.2e-16 m, and 90.6 m after doctoring the reader to ignore the declared order, so the gate is known to bite. The Python tree's `check_bvh_viewer.py` was one of the nineteen files `check.cmd` never runs |
 
 | `check_vmd_route_cpp.py` | **written 2026-11-29.** The deliverable through the application: 404 before an export, 400 for a missing PMX, the receipt, the served file parsing as 51 bones, the expression track appearing only with parameters, and `face_track` over the close-up exported as 1827 keys whose blink weights follow the channel, plus the receipt's `stale` lifecycle (fresh, face re-run, re-export, motion changed) beside the dialog that shows it |
 | `check_vmd_export_cpp.py` | **written 2026-11-29.** Re-reads the VMD: signature, CP932 bone names that all exist in the PMX, 30 Hz frames matching the take, unit quaternions, motion, no granted/root-cancel/IK bone keyed, IK disabled, FK over the file reproducing the take, each documented refusal, and — since the expression track landed — the morph keys' names, weights (a side pair takes the larger, 1.4 clamps to 1) and that they leave the bone track alone. MMD itself was not run — see the B5 note |
@@ -1806,7 +1807,7 @@ For a successor starting cold, [handover.md](handover.md) carries the same state
 you need on day one: paths, build/verify commands, the open items with their evidence, and the
 environment facts that cost time to learn.
 
-`check.cmd`: **109 checks, all passing**, on the source in this commit; `dist/` is installed
+`check.cmd`: **110 checks, all passing**, on the source in this commit; `dist/` is installed
 from the same build (every shipped engine binary is byte-identical to `build_gpu/Release`,
 the front end is `dist/bin/mocap_server.exe`). The hundredth is the Blender half of C3, which
 existed and was documented but had never been executed by anything until it was wired in on

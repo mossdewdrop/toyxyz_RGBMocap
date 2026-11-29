@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (109 at handover)
+check.cmd                                   :: every check (110 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -50,8 +50,10 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **109 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
-  `check_*_import.py` (Blender read-back of what the export wrote).
+- **110 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+  `check_*_import.py` (Blender read-back of what the export wrote). Nineteen other `check_*.py`
+  files in `tools/` are the Python tree's reference probes and are executed by nothing — see
+  "Nineteen `check_*.py` files are not gates" below.
 - `dist/` is installed from the same build; every shipped engine binary is byte-identical to
   `build_gpu/Release`, the front end is `dist/bin/mocap_server.exe`.
 - The Round-2 port is complete: A1/A3/A4 (FlowHMR), B1–B5 (retarget), C1–C3 (face). A2 was
@@ -354,6 +356,31 @@ after the stage had succeeded. A `start == "face"` job now leaves the per-person
 before the scene camera is published; the check asserts the delivered BVH is *byte-identical*
 afterwards rather than merely present. A project with no tracking table is refused with the same
 409 "run the people stage first" that `flowhmr` gives, not a failure from inside the stage.
+
+### The page's BVH reader is gated against the reference parser
+
+`web/bvh.js` turns the delivered take into the motion the viewport draws, and nothing in the suite
+read it: the one check that did (`check_bvh_viewer.py`) belongs to the Python tree, `check.cmd`
+never discovers it, and its default fixture (`projects/_e2e_test/motion.bvh`) does not exist here,
+so it exits 0 after saying so — a skip that reads as a pass. `check_bvh_viewer_cpp.py` builds the
+file it needs, in the exporter's own shapes: a root with the three position channels before its
+rotations, a child on the standard order, a grandchild that declares another order, three frames.
+The reader and the reference parser (`check_mixamo_export_cpp.py`, which holds the C++ writer to
+that same parser) agree to **2.2e-16 m**; doctoring the reader to ignore the declared order moves
+the identical comparison to **90.6 m**, so the gate is not measuring agreement that would hold
+anyway. `node` is the only dependency, and the check skips cleanly without it.
+
+### Nineteen `check_*.py` files are not gates
+
+Twenty files carry a `check_` name without the `_cpp`/`_import` suffix the suite discovers.
+`check_artifacts.py` is the fixture helper the running checks import; the other nineteen have a
+`main` of their own and are executed by nothing. Run on 2026-11-30 with `check.cmd`'s own
+environment: seventeen fail on a runtime this tree does not ship (torch, onnxruntime, or the
+"Wrong interpreter for flow" guard), and two exit 0 because `projects/_e2e_test/motion.bvh` is
+absent — `check_bvh_viewer` and `check_viewer_render`, both of which then measure nothing. They are
+the Python tree's reference probes (tracker parity, preprocessor parity, the torch VGGT
+footprint); none is coverage here, and the one that mattered has since been given a real gate
+above. Recorded so "110 checks" is not read as a claim over these files.
 
 ### VMD export exists, measured against a real PMX rig
 
