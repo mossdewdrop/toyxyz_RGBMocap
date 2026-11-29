@@ -154,7 +154,7 @@ def main() -> int:
             written = (project / "motion.vmd").is_file()
             plain = (receipt.get("face") is False
                      and Path(receipt.get("pmx", "")).resolve() == PMX.resolve()
-                     and bool(receipt.get("vmd_stat")))
+                     and bool(receipt.get("vmd_stat")) and bool(receipt.get("pmx_stat")))
             ok.append(written and plain)
             print(f"  exporting writes motion.vmd ({receipt.get('vmd_stat')}) -> "
                   f"{'OK' if written and plain else 'FAIL'}")

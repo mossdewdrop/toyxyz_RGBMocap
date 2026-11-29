@@ -4882,6 +4882,15 @@ Response route(const fs::path& root, const std::string& method,
             return error_response(500, "the VMD export failed; see " + log.generic_string());
         Value receipt = Value::object();
         receipt.set("pmx", Value(pmx.generic_string()));
+        {
+            project::Stat stat;
+            Value kept = Value::array();
+            if (project::file_stat(pmx.generic_string(), stat)) {
+                kept.push(Value(stat.size));
+                kept.push(Value(stat.modified));
+            }
+            receipt.set("pmx_stat", std::move(kept));
+        }
         receipt.set("face", Value(have_face));
         receipt.set("name", Value(name));
         // Which parameters were read, so a stale face track is visible from the receipt rather
@@ -5002,9 +5011,23 @@ Response route(const fs::path& root, const std::string& method,
                     if (field->is_string()) entry.set(key, Value(field->text()));
             }
             const Value* source = card.find("source");
-            entry.set("source_exists",
-                      Value(source != nullptr && source->is_string() &&
-                            fs::is_regular_file(fs::path(source->text()), code)));
+            const bool present = source != nullptr && source->is_string() &&
+                                 fs::is_regular_file(fs::path(source->text()), code);
+            entry.set("source_exists", Value(present));
+            bool changed = false;
+            if (present) {
+                project::Stat stat;
+                if (project::file_stat(source->text(), stat)) {
+                    const Value* kept = card.find("source_stat");
+                    if (kept != nullptr && kept->is_array()) {
+                        const auto& items = kept->items();
+                        if (items.size() == 2 && items[0].is_integer() && items[1].is_number())
+                            changed = items[0].integer64() != stat.size ||
+                                      items[1].number() != stat.modified;
+                    }
+                }
+            }
+            entry.set("source_changed", Value(changed));
             const Value* map = card.find("map");
             entry.set("map", Value(map != nullptr && map->is_object()));
             entry.set("thumbnail",
@@ -5107,6 +5130,17 @@ Response route(const fs::path& root, const std::string& method,
                                            : id));
                 card.set("kind", Value(kind));
                 card.set("source", Value(source));
+                // The stat the card was made from: `source_exists` says whether the file is
+                // there, this says whether it is still the same file.
+                {
+                    project::Stat stat;
+                    Value kept = Value::array();
+                    if (project::file_stat(source, stat)) {
+                        kept.push(Value(stat.size));
+                        kept.push(Value(stat.modified));
+                    }
+                    card.set("source_stat", std::move(kept));
+                }
                 if (has_map) card.set("map", std::move(map));
                 if (!project::atomic_json((folder / "card.json").generic_string(), card, error))
                     return error_response(500, error);

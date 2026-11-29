@@ -196,6 +196,29 @@ def main() -> int:
             print(f"  a body that is not a PNG is refused ({missing}) -> "
                   f"{'OK' if refused else 'FAIL'}")
 
+            # A card says whether the file behind it is still the same file. `source_exists`
+            # only answers "is it there"; a rig edited in place would apply the card's map to a
+            # body it was not assembled for.
+            scratch = room / "scratch-source.mmd"
+            scratch.write_bytes(b"first")
+            status, drifting = call("POST", "/api/presets",
+                                    {"source": str(scratch), "id": "scratch"})
+            if status != 200:
+                print(f"  could not make a card from a plain file ({status}): "
+                      f"{drifting.get('error', '')}")
+                return 1
+            _, before = call("GET", "/api/presets")
+            fresh = any(item["id"] == "scratch" and item["source_changed"] is False
+                        for item in before.get("presets", []))
+            scratch.write_bytes(b"first and then some")
+            _, after = call("GET", "/api/presets")
+            stale = any(item["id"] == "scratch" and item["source_changed"] is True
+                        for item in after.get("presets", []))
+            ok.append(fresh and stale)
+            print(f"  a card reports when its file has changed since ({fresh}/{stale}) -> "
+                  f"{'OK' if fresh and stale else 'FAIL'}")
+            call("DELETE", "/api/presets/scratch")
+
             status, listed = call("GET", "/api/presets")
             found = status == 200 and [item["id"] for item in listed.get("presets", [])] == [character]
             pictured = any(item.get("thumbnail") is True for item in listed.get("presets", []))
