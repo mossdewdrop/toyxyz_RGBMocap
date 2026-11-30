@@ -489,7 +489,15 @@ built from a synthetic fast-roll probe.
 **Not written, and not startable (2026-11-29): the reference module the gate names does not
 exist.** `src/sole_geometry.cpp` shipped and is used by `source_animation.cpp`, but this gate was
 never written, and the file it is specified against — `_legacy_python/reference_tools/sole_level.py`
-— is absent: `reference_tools/` is not in the tree at all. So this is a disclosed gap rather than a
+— is absent: `reference_tools/` is not in the tree at all.
+
+**What is gated instead (2026-11-30).** `check_sole_geometry_cpp.py` — the probe this levelling is
+built on — used to print a skip and return 0 on every run: its reference comparison needs the ExMR
+runtime (torch and smplx), which this machine does not have. Its invariant half runs now, wherever
+the SMPL-X model is (this tree, or the reference tree beside it): four sole groups, finite numbers, a
+root translation that carries the probes with it (measured 1.6e-08 m), and a neutral rest pose whose
+four probes sit on the floor (spread 0.000 m). The values remain the absent reference module's
+business. So this is a disclosed gap rather than a
 to-do someone can pick up; it needs that transcription first. `third_party/` has FlowHMR,
 KimodoMotionCorrection, OSNet and eigen, and no sole reference.
 
