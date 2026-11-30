@@ -112,6 +112,18 @@ else
     cmake --build "$BUILD_DIR" --config "$CONFIG" --parallel "$JOBS"
 fi
 
+# The checks name Windows executables (`bvh_probe.exe`) and look for them under a `Release/`
+# directory, because that is what the multi-config generator produces on Windows. A single-config
+# generator on Linux writes the binaries flat into the build directory, so the two expectations are
+# met with a shim: every executable gets a `.exe` alias and `Release` points at its own directory.
+# Without it, every check on a Linux machine reports "not built" and skips, which reads like a pass.
+if [ "$(uname -s)" != "MINGW"* ] && [ "$(uname -s)" != "MSYS"* ] && [ -d "$BUILD_DIR" ]; then
+    (cd "$BUILD_DIR" && [ -e Release ] || ln -s . Release)
+    (cd "$BUILD_DIR" && for f in *; do
+        if [ -f "$f" ] && [ -x "$f" ] && [ ! -e "$f.exe" ]; then ln -sf "$f" "$f.exe"; fi
+    done)
+fi
+
 if [ "$INSTALL" = 1 ]; then
     cmake --install "$BUILD_DIR" --config "$CONFIG" --prefix "$PREFIX"
     echo
