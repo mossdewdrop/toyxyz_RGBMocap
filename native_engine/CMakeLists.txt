@@ -202,6 +202,9 @@ add_executable(face_bones_probe tools/face_bones_probe.cpp src/face_bones.cpp
 # from those landmarks, per-person `face_params.npz`.
 add_executable(face_track tools/face_track.cpp src/face_params.cpp src/one_euro.cpp
                src/artifacts.cpp src/services.cpp)
+# The face stage's channels as ARKit blendshape weights, for a blendshape head.
+add_executable(face_arkit_export tools/face_arkit_export.cpp src/face_arkit.cpp
+               src/face_params.cpp src/artifacts.cpp)
 target_link_libraries(face_track PRIVATE video_reader)
 target_include_directories(face_track PRIVATE "${ORT_DIR}/include")
 target_link_directories(face_track PRIVATE "${ORT_DIR}/lib")
@@ -332,7 +335,7 @@ set(ENGINE_TARGETS
     detector_service reid_service pose_service sam_service flow_dit_service vggt_service
     hamer_service people_stage flowhmr_project correct_flow export_flow export_mesh
     make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
-    vmd_export
+    vmd_export face_arkit_export
     face_track cuda_probe refine_camera)
 set(DEV_TARGETS
     runner attn_probe graph_determinism mhr_test check_artifacts check_smpl

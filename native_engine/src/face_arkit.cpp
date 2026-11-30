@@ -1,0 +1,90 @@
+#include "face_arkit.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "face_params.h"
+
+namespace face_arkit {
+namespace {
+
+int channel_of(const char* wanted) {
+    const std::vector<std::string>& names = face::names();
+    for (size_t index = 0; index < names.size(); ++index)
+        if (names[index] == wanted) return static_cast<int>(index);
+    return -1;
+}
+
+}  // namespace
+
+const std::vector<Weight>& weights() {
+    // A positive scale uses the channel as it is; a negative one uses its mirror, so a channel that
+    // drives a pair of weights in opposite directions (a gaze, a jaw that slides either way) appears
+    // twice and each copy is rectified. A channel that only ever travelled together stays one
+    // weight: the two brows inner-up are the same motion in this stage, and so are the cheek raisers
+    // of a wide mouth.
+    static const std::vector<Weight> table = {
+        {"jawOpen", channel_of("jaw_open"), 1.0},
+        {"jawLeft", channel_of("jaw_side"), -1.0},
+        {"jawRight", channel_of("jaw_side"), 1.0},
+        {"jawForward", channel_of("jaw_forward"), 1.0},
+        {"eyeBlink_L", channel_of("blink_left"), 1.0},
+        {"eyeBlink_R", channel_of("blink_right"), 1.0},
+        {"eyeSquint_L", channel_of("squint_left"), 1.0},
+        {"eyeSquint_R", channel_of("squint_right"), 1.0},
+        {"browOuterUp_L", channel_of("brow_up_left"), 1.0},
+        {"browOuterUp_R", channel_of("brow_up_right"), 1.0},
+        {"browInnerUp", channel_of("brow_inner_left"), 1.0},
+        {"mouthSmile_L", channel_of("mouth_corner_up_left"), 1.0},
+        {"mouthSmile_R", channel_of("mouth_corner_up_right"), 1.0},
+        {"mouthStretch_L", channel_of("mouth_wide"), 1.0},
+        {"mouthStretch_R", channel_of("mouth_wide"), 1.0},
+        {"mouthPucker", channel_of("lip_pucker"), 1.0},
+        {"mouthRollUpper", channel_of("lip_roll_upper"), 1.0},
+        {"mouthRollLower", channel_of("lip_roll_lower"), 1.0},
+        {"cheekSquint_L", channel_of("cheek_up_left"), 1.0},
+        {"cheekSquint_R", channel_of("cheek_up_right"), 1.0},
+        {"eyeLookOut_L", channel_of("gaze_x"), 1.0},
+        {"eyeLookIn_R", channel_of("gaze_x"), 1.0},
+        {"eyeLookIn_L", channel_of("gaze_x"), -1.0},
+        {"eyeLookOut_R", channel_of("gaze_x"), -1.0},
+        {"eyeLookUp_L", channel_of("gaze_y"), 1.0},
+        {"eyeLookUp_R", channel_of("gaze_y"), 1.0},
+        {"eyeLookDown_L", channel_of("gaze_y"), -1.0},
+        {"eyeLookDown_R", channel_of("gaze_y"), -1.0},
+    };
+    return table;
+}
+
+const std::vector<std::string>& pose_channels() {
+    static const std::vector<std::string> names{"head_yaw", "head_pitch", "head_roll"};
+    return names;
+}
+
+std::vector<float> compute(const std::vector<float>& values, int64_t frames) {
+    const size_t channels = face::names().size();
+    const std::vector<Weight>& table = weights();
+    std::vector<float> out(static_cast<size_t>(frames) * table.size(), 0.0f);
+    for (int64_t frame = 0; frame < frames; ++frame) {
+        const size_t row = static_cast<size_t>(frame) * channels;
+        if (row + channels > values.size()) break;
+        for (size_t index = 0; index < table.size(); ++index) {
+            const Weight& weight = table[index];
+            if (weight.channel < 0) continue;
+            const double value = weight.scale * values[row + static_cast<size_t>(weight.channel)];
+            out[static_cast<size_t>(frame) * table.size() + index] =
+                static_cast<float>(std::min(1.0, std::max(0.0, value)));
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> missing(const std::vector<std::string>& model_names) {
+    std::vector<std::string> absent;
+    for (const Weight& weight : weights())
+        if (std::find(model_names.begin(), model_names.end(), weight.name) == model_names.end())
+            absent.push_back(weight.name);
+    return absent;
+}
+
+}  // namespace face_arkit

@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (111 at handover)
+check.cmd                                   :: every check (112 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -53,7 +53,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **111 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **112 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote). Nineteen other `check_*.py`
   files in `tools/` are the Python tree's reference probes and are executed by nothing — see
   "Nineteen `check_*.py` files are not gates" below.
@@ -389,6 +389,15 @@ The same capture carried one more line: `/favicon.ico` 404, which browsers ask f
 a defect, but noise is what hides a signal — the server answers it 204 now, and the same page load
 reports 43 responses, none failed and nothing in the console. That is the baseline a successor
 should re-take before believing a new red line in it.
+
+### The face stage drives an ARKit blendshape head
+
+`example_data/facecap.glb` carries the standard 52 blendshape names and no skeleton, and the stage
+reports its own 24 channels. `face_arkit_export` maps them — 28 named weights, every one of which the
+head has — and `check_face_arkit_cpp.py` holds the mapping to what a reader would expect: weights
+clamped to 0..1, a one-sided blink that stays one-sided, a gaze that turns the two eyes opposite
+ways, and head yaw/pitch/roll kept as a *pose* rather than folded into a weight that would pretend
+to be one. A weight the head cannot show is reported instead of written.
 
 ### A VMD key is a rotation in the bone's own frame, and it was written as a world delta
 
