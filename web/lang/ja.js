@@ -190,6 +190,7 @@ window.RGB.I18n.register("ja", {
   "dialog.export.vmdRunning": "VMDを書き出し中…",
   "dialog.export.vmdDone": "motion.vmd を書き出しました（{bytes} バイト）",
   "dialog.export.vmdStale": "古い内容です。以後モーションまたは顔パラメータが変わっています。もう一度書き出してください",
+  "dialog.export.vmdResampled": "VMD 用に {from} → {to} fps へ再サンプリング",
   "dialog.export.fileName": "ファイル名",
   "dialog.export.stale": "エクスポート済みの BVH は古いため、先に再構築します。",
   "dialog.system": "システムを確認",

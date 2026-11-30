@@ -227,7 +227,7 @@ add_executable(retarget_rig tools/retarget_rig.cpp src/rig_map.cpp src/bvh.cpp
 # The PMX side of the character path: a reader that refuses an unaccounted tail
 # (probe), and a VMD writer for a take retargeted onto the model's own bone names.
 add_executable(pmx_probe tools/pmx_probe.cpp src/pmx.cpp)
-add_executable(vmd_export tools/vmd_export.cpp src/pmx.cpp src/vmd_writer.cpp
+add_executable(vmd_export tools/vmd_export.cpp src/pmx.cpp src/pmx_axes.cpp src/vmd_writer.cpp
                src/sjis.cpp src/mmd_map.cpp src/mixamo.cpp src/artifacts.cpp
                src/face_params.cpp)
 # BVH writer probe.

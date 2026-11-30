@@ -27,6 +27,11 @@ public:
     int height() const { return height_; }
     double fps() const { return fps_; }
     int64_t frames() const { return frames_; }
+    // Decodes the clip once and reports how many frames the decoder actually hands out. The
+    // declared count is a container estimate on both platforms (a duration on Windows, a duration
+    // or a packet count elsewhere) and can be one frame long — which fails the stage that asks for
+    // the last frame before it does any work.
+    bool count_frames(int64_t& out, std::string& error);
     // Byte size of one BGR24 frame.
     size_t frame_bytes() const { return static_cast<size_t>(width_) * height_ * 3; }
 

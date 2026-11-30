@@ -242,6 +242,7 @@ window.RGB.I18n.register("en", {
   "dialog.export.vmdRunning": "Exporting the VMD…",
   "dialog.export.vmdDone": "motion.vmd written ({bytes} bytes)",
   "dialog.export.vmdStale": "Out of date: the motion or face parameters changed since; export again",
+  "dialog.export.vmdResampled": "Resampled {from} → {to} fps for VMD",
   "dialog.export.fileName": "File name",
   "dialog.export.stale": "The exported BVH is out of date; it will be rebuilt first.",
   "dialog.system": "Check System",

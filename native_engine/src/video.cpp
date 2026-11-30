@@ -600,6 +600,36 @@ bool Reader::open(const std::string& path, std::string& error) {
             seconds = static_cast<double>(format->duration) / AV_TIME_BASE;
         }
         frames_ = seconds > 0.0 ? static_cast<int64_t>(std::llround(seconds * fps_)) : 0;
+        // A container without a frame count often rounds its duration up, so the estimate is one
+        // frame longer than what the decoder hands out — and the stage that asks for the last
+        // frame then fails on a clip that is perfectly good ("the clip ended after 203 frames" on
+        // a clip that declared 204). Counting the video packets costs a demux and no decode, and
+        // the reader is put back at the start afterwards.
+        AVPacket* probe = av_packet_alloc();
+        if (probe != nullptr) {
+            int64_t packets = 0;
+            while (av_read_frame(format, probe) >= 0) {
+                if (probe->stream_index == static_cast<int>(stream)) ++packets;
+                av_packet_unref(probe);
+            }
+            av_packet_free(&probe);
+            if (packets > 0 &&
+                av_seek_frame(format, static_cast<int>(stream), 0, AVSEEK_FLAG_BACKWARD) >= 0) {
+                avcodec_flush_buffers(codec);
+                frames_ = packets;
+            }
+        }
+    }
+    // Even a packet count can be one frame longer than the decoder hands out (a held reference
+    // frame), and a clip that declares one frame more than it has fails the stage that asks for
+    // the last frame. Confirm the tail decodes and step back if it does not — a seek and one
+    // frame, not a pass over the clip.
+    for (int adjust = 0; adjust < 4 && frames_ > 1; ++adjust) {
+        std::vector<uint8_t> tail;
+        int tail_stride = 0;
+        std::string why;
+        if (decode(frames_ - 1, 1, tail, true, &tail_stride, why)) break;
+        frames_ -= 1;
     }
     return true;
 }
@@ -719,5 +749,34 @@ bool Reader::decode(int64_t first, int count, std::vector<uint8_t>& out, bool ra
 }
 
 #endif
+
+// One definition for both backends: the loop rides on `decode`, which is the only thing that knows
+// how many frames the platform's decoder really produces.
+bool Reader::count_frames(int64_t& out, std::string& error) {
+    out = 0;
+    if (impl_ == nullptr) {
+        error = "the clip is not open";
+        return false;
+    }
+    const int chunk = 8;
+    std::vector<uint8_t> buffer;
+    int stride = 0;
+    int64_t next = 0;
+    while (next <= frames_) {
+        std::string why;
+        if (!decode(next, chunk, buffer, true, &stride, why)) break;
+        next += chunk;
+    }
+    // The tail is rarely a whole chunk; walk it one frame at a time.
+    while (next <= frames_ + chunk) {
+        std::vector<uint8_t> one;
+        std::string why;
+        if (!decode(next, 1, one, true, &stride, why)) break;
+        next += 1;
+    }
+    out = next;
+    error.clear();
+    return out > 0;
+}
 
 }  // namespace video

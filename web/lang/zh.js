@@ -190,6 +190,7 @@ window.RGB.I18n.register("zh", {
   "dialog.export.vmdRunning": "正在导出 VMD…",
   "dialog.export.vmdDone": "已写出 motion.vmd（{bytes} 字节）",
   "dialog.export.vmdStale": "已过期：动作或人脸参数此后有改动，请重新导出",
+  "dialog.export.vmdResampled": "已为 VMD 重采样 {from} → {to} fps",
   "dialog.export.fileName": "文件名",
   "dialog.export.stale": "已导出的 BVH 已过期，会先重新导出。",
   "dialog.system": "检查系统",

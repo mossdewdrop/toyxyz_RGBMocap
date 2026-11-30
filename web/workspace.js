@@ -1042,8 +1042,14 @@
           try {
             const answer = await RGB.Api.post(`${RGB.Api.projectPath(project.id)}/vmd`,
                                               {pmx: path});
-            vmdStatus.textContent = t("dialog.export.vmdDone",
-                                      {bytes: (answer.vmd_stat || [0])[0]});
+            let done = t("dialog.export.vmdDone", {bytes: (answer.vmd_stat || [0])[0]});
+            // A 60 fps take is resampled onto the 30 Hz VMD clock; say so, or the timing change
+            // is something the user discovers in MMD.
+            if (answer.resampled)
+              done = t("dialog.export.vmdResampled",
+                       {from: Math.round(answer.fps_in || 0),
+                        to: Math.round(answer.fps_out || 30)}) + " · " + done;
+            vmdStatus.textContent = done;
           } catch (problem) {
             vmdStatus.textContent = RGB.Api.localize(problem);
           }

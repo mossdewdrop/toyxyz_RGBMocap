@@ -5047,6 +5047,11 @@ Response route(const fs::path& root, const std::string& method,
                                            "--out", out.generic_string()};
         if (!name.empty()) arguments.insert(arguments.end(), {"--label", name});
         if (have_face) arguments.insert(arguments.end(), {"--face", face_path.generic_string()});
+        // VMD is a fixed 30 Hz format; a take at a whole multiple of it is resampled, and the
+        // report says so — the dialog must not silently change the timing of an export.
+        const fs::path report = folder / "log" / "vmd_report.json";
+        fs::remove(report, code);
+        arguments.insert(arguments.end(), {"--report", report.generic_string()});
         const fs::path log = folder / "log" / "vmd_export.log";
         fs::create_directories(log.parent_path(), code);
         void* process = nullptr;
@@ -5070,6 +5075,22 @@ Response route(const fs::path& root, const std::string& method,
             receipt.set("pmx_stat", std::move(kept));
         }
         receipt.set("face", Value(have_face));
+        {
+            bool stored = false;
+            Value numbers;
+            std::string ignored;
+            if (project::read_json(report.generic_string(), stored, numbers, ignored) && stored) {
+                int64_t stride = 1;
+                if (const Value* value = numbers.find("stride"))
+                    if (value->is_integer()) stride = value->integer64();
+                receipt.set("resampled", Value(stride > 1));
+                receipt.set("fps_in", numbers.find("fps_in") ? *numbers.find("fps_in")
+                                                             : Value(30.0));
+                receipt.set("fps_out", numbers.find("fps_out") ? *numbers.find("fps_out")
+                                                               : Value(30.0));
+                receipt.set("stride", Value(stride));
+            }
+        }
         receipt.set("name", Value(name));
         // Which parameters were read, so a stale face track is visible from the receipt rather
         // than from the file it silently shaped.
@@ -5656,10 +5677,23 @@ Value create_project(const fs::path& root, const std::string& slug, const fs::pa
             return Value();
         if (!reader.open(clip.generic_string(), failure.message)) return Value();
     }
+    // The declared count is a container estimate and can be one frame long. Fix it here, where it
+    // is first written, by counting what the decoder hands out — bounded, because the count is only
+    // worth a second decode pass on a clip somebody is going to reconstruct anyway.
+    int64_t frames = reader.frames();
+    if (frames > 0 && frames <= 3000) {
+        int64_t counted = 0;
+        std::string count_error;
+        if (reader.count_frames(counted, count_error) && counted > 0 && counted != frames) {
+            log_line("clip frames: the container said " + std::to_string(frames) +
+                     ", the decoder hands out " + std::to_string(counted));
+            frames = counted;
+        }
+    }
     Value state = Value::object();
     state.set("version", Value(int64_t{1}));
     state.set("name", Value(original.empty() ? slug : original));
-    state.set("frames", Value(reader.frames()));
+    state.set("frames", Value(frames));
     state.set("fps", Value(reader.fps()));
     state.set("width", Value(reader.width()));
     state.set("height", Value(reader.height()));

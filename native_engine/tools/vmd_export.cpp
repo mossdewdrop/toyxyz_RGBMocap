@@ -39,7 +39,11 @@
 #include "../src/artifacts.h"
 #include "../src/face_params.h"
 #include "../src/mixamo.h"
+#include "../src/json.h"
 #include "../src/mmd_map.h"
+#include "../src/pmx_axes.h"
+
+using jsonlite::Value;
 #include "../src/pmx.h"
 #include "../src/vmd_writer.h"
 
@@ -253,10 +257,16 @@ int main(int argc, char** argv) {
     // `--face` adds the expression track: the morph names are the PMX's own, so a model
     // without them writes none rather than a track MMD would ignore in silence.
     const std::string face_path = option(argc, argv, "--face");
+    // The target model's rest frames, as MMD derives them. Optional: without it the writer
+    // assumes every bone's rest frame is the world frame, which only holds for a model whose
+    // bones all point along the same axis.
+    const std::string axes_path = option(argc, argv, "--axes");
+    const std::string axes_out = option(argc, argv, "--axes-out");
+    const std::string report_path = option(argc, argv, "--report");
     if (pmx_path.empty() || take_path.empty() || out_path.empty()) {
         std::fprintf(stderr,
                      "usage: vmd_export --pmx <model.pmx> --take <take.bvh> --out <out.vmd> "
-                     "[--label <name>] [--face <face_params.npz>]\n");
+                     "[--label <name>] [--face <face_params.npz>] [--axes <bones.json>]\n");
         return 2;
     }
 
@@ -267,6 +277,71 @@ int main(int argc, char** argv) {
         return 1;
     }
     Take take;
+    std::map<std::string, std::array<double, 9>> rest_frames;
+    if (!axes_path.empty()) {
+        std::ifstream axes_file(axes_path, std::ios::binary);
+        const std::string axes_text((std::istreambuf_iterator<char>(axes_file)),
+                                    std::istreambuf_iterator<char>());
+        Value axes;
+        if (!Value::parse(axes_text, axes, error)) {
+            std::fprintf(stderr, "vmd_export: axes: %s\n", error.c_str());
+            return 1;
+        }
+        if (const Value* bones = axes.find("bones")) {
+            for (const Value& row : bones->items()) {
+                const Value* name = row.find("name");
+                const Value* rotation = row.find("rot");
+                if (name == nullptr || !name->is_string() || rotation == nullptr ||
+                    rotation->items().size() != 9)
+                    continue;
+                std::array<double, 9> values{};
+                for (size_t index = 0; index < 9; ++index)
+                    values[index] = rotation->items()[index].number();
+                rest_frames[name->text()] = values;
+            }
+        }
+        if (rest_frames.empty()) {
+            std::fprintf(stderr, "vmd_export: axes: %s holds no usable bone rotations\n",
+                         axes_path.c_str());
+            return 1;
+        }
+    }
+    if (rest_frames.empty()) {
+        // No file: derive the frames from the model the way MMD does. A bone's frame is its own
+        // (Y along the bone, Z up, the fixed/local axes when the file states them) composed with
+        // its parent's — the same thing `mmd_tools` puts in `bone.matrix_local`.
+        std::string axes_error;
+        const std::vector<std::array<double, 9>> derived = pmx::rest_frames(model, axes_error);
+        for (size_t index = 0; index < model.bones.size(); ++index)
+            rest_frames[model.bones[index].name] = derived[index];
+    }
+    if (!axes_out.empty()) {
+        Value document = Value::object();
+        Value rows = Value::array();
+        for (const pmx::Bone& bone : model.bones) {
+            Value row = Value::object();
+            row.set("name", Value(bone.name));
+            Value rotation = Value::array();
+            const std::array<double, 9>& frame = rest_frames[bone.name];
+            for (double value : frame) rotation.push(Value(value));
+            row.set("rot", std::move(rotation));
+            row.set("parent", bone.parent >= 0 ? Value(int64_t{bone.parent}) : Value());
+            Value position = Value::array();
+            for (double value : bone.position) position.push(Value(value));
+            row.set("position", std::move(position));
+            row.set("tail_is_bone", Value(bone.tail_is_bone));
+            row.set("tail_bone", Value(int64_t{bone.tail_bone}));
+            Value tail = Value::array();
+            for (double value : bone.tail_offset) tail.push(Value(value));
+            row.set("tail_offset", std::move(tail));
+            row.set("fixed", Value(bone.has_fixed_axis));
+            row.set("local", Value(bone.has_local_axis));
+            rows.push(std::move(row));
+        }
+        document.set("bones", std::move(rows));
+        std::ofstream out_file(axes_out, std::ios::binary);
+        out_file << document.dump();
+    }
     if (!read_bvh(take_path, take, error)) {
         std::fprintf(stderr, "vmd_export: take: %s\n", error.c_str());
         return 1;
@@ -276,13 +351,27 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double fps = take.frame_time > 0.0 ? 1.0 / take.frame_time : 0.0;
+    // VMD is a fixed 30 Hz format. A take that runs at a whole multiple of it is resampled by
+    // keeping every n-th frame; anything else is refused, because there the frames do not sit on
+    // the grid and dropping them would retime the motion.
+    int stride = 1;
     if (std::fabs(fps - 30.0) > 1e-3) {
-        std::fprintf(stderr,
-                     "vmd_export: the take is %.4f fps; VMD is a fixed 30 Hz format and this "
-                     "writer does not resample. Refusing rather than changing the frame count.\n",
-                     fps);
-        return 1;
+        const double ratio = fps / 30.0;
+        const int rounded = static_cast<int>(std::llround(ratio));
+        const bool clean = rounded >= 1 && rounded <= 8 && std::fabs(fps / rounded - 30.0) <= 1e-3;
+        if (!clean) {
+            std::fprintf(stderr,
+                         "vmd_export: the take is %.4f fps; VMD is a fixed 30 Hz format. This "
+                         "writer resamples whole multiples of 30 (60, 90, 120) and refuses "
+                         "anything else rather than retiming the motion.\n",
+                         fps);
+            return 1;
+        }
+        stride = rounded;
+        std::printf("resampled %.4f -> 30 Hz by keeping every %d%s frame of %d\n", fps, stride,
+                    stride == 2 ? "nd" : stride == 3 ? "rd" : "th", take.frames);
     }
+    const int output_frames = take.frames > 0 ? (take.frames + stride - 1) / stride : 0;
 
     // --- resolve take joints to PMX bones -------------------------------------
     std::vector<int> destination(take.joints.size(), -1);
@@ -407,6 +496,8 @@ int main(int argc, char** argv) {
 
     std::vector<Mat3> source_world(take.joints.size(), kIdentity);
     for (int frame = 0; frame < take.frames; ++frame) {
+        if (stride > 1 && frame % stride != 0) continue;
+        const int key_frame = frame / stride;
         const double* row = take.values.data() + static_cast<size_t>(frame) * take.channels;
         for (size_t index = 0; index < take.joints.size(); ++index) {
             const Joint& joint = take.joints[index];
@@ -460,10 +551,43 @@ int main(int argc, char** argv) {
                 }
                 ancestor = model.bones[static_cast<size_t>(ancestor)].parent;
             }
-            Mat3 parent_inverse{};
-            mixamo::transpose(parent_world.data(), parent_inverse.data());
             Mat3 local{};
-            mixamo::multiply(parent_inverse.data(), desired[bone_index].data(), local.data());
+            if (rest_frames.empty()) {
+                Mat3 parent_inverse{};
+                mixamo::transpose(parent_world.data(), parent_inverse.data());
+                mixamo::multiply(parent_inverse.data(), desired[bone_index].data(), local.data());
+            } else {
+                // MMD applies a key in the bone's own rest frame, not the world frame, so the
+                // take's world delta is carried through the rest chain between the nearest
+                // mapped ancestor and this bone:
+                //     K = rest^T * D_ancestor^T * rest * D_bone
+                // With D = identity this is the identity, which is why a rest take already
+                // produced a rest pose while a real take collapsed the model.
+                const auto rotation_of = [&rest_frames](const std::string& name) {
+                    const auto found = rest_frames.find(name);
+                    return found == rest_frames.end()
+                               ? std::array<double, 9>{{1, 0, 0, 0, 1, 0, 0, 0, 1}}
+                               : found->second;
+                };
+                const std::string ancestor_name =
+                    ancestor >= 0 ? model.bones[static_cast<size_t>(ancestor)].name
+                                  : std::string();
+                const std::array<double, 9> ancestor_rotation = rotation_of(ancestor_name);
+                const std::array<double, 9> bone_rotation = rotation_of(bone.name);
+                Mat3 ancestor_inverse{};
+                mixamo::transpose(ancestor_rotation.data(), ancestor_inverse.data());
+                Mat3 rest{};
+                mixamo::multiply(ancestor_inverse.data(), bone_rotation.data(), rest.data());
+                Mat3 rest_inverse{};
+                mixamo::transpose(rest.data(), rest_inverse.data());
+                Mat3 parent_transpose{};
+                mixamo::transpose(parent_world.data(), parent_transpose.data());
+                Mat3 left{};
+                mixamo::multiply(rest_inverse.data(), parent_transpose.data(), left.data());
+                Mat3 carried{};
+                mixamo::multiply(left.data(), rest.data(), carried.data());
+                mixamo::multiply(carried.data(), desired[bone_index].data(), local.data());
+            }
 
             double quaternion[4] = {1.0, 0.0, 0.0, 0.0};  // w, x, y, z
             mixamo::quaternion(local.data(), quaternion);
@@ -485,7 +609,7 @@ int main(int argc, char** argv) {
 
             vmd::BoneFrame entry;
             entry.name = bone.name;
-            entry.frame = static_cast<uint32_t>(frame);
+            entry.frame = static_cast<uint32_t>(key_frame);
             entry.position[0] = 0.0;
             entry.position[1] = 0.0;
             entry.position[2] = 0.0;
@@ -527,6 +651,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "vmd_export: face: %s", error.c_str());
             std::fprintf(stderr, "\n");
             return 1;
+        }
+        // The keys are written one per frame on the VMD clock, so a face track at another rate
+        // would animate at the wrong speed.
+        if (const artifacts::Array* rate = face.find("fps")) {
+            double face_fps = 0.0;
+            if (rate->count() > 0) face_fps = rate->dtype == artifacts::Dtype::F64
+                                                  ? rate->f64()[0]
+                                                  : rate->f32()[0];
+            if (face_fps > 0.0 && std::fabs(face_fps - 30.0) > 1e-3) {
+                std::fprintf(stderr,
+                             "vmd_export: the face track is %.4f fps; its keys are written one "
+                             "per frame on the 30 Hz VMD clock\n", face_fps);
+                return 1;
+            }
         }
         const artifacts::Array* values = face.find("values");
         if (values == nullptr || values->dtype != artifacts::Dtype::F32) {
@@ -605,6 +743,16 @@ int main(int argc, char** argv) {
                 with_home, take_joints, direct_table, identity,
                 static_cast<int>(without.size()), keyed, take.frames, scale,
                 static_cast<int>(ik_names.size()));
+    if (!report_path.empty()) {
+        Value report = Value::object();
+        report.set("fps_in", Value(fps));
+        report.set("fps_out", Value(30.0));
+        report.set("stride", Value(static_cast<int64_t>(stride)));
+        report.set("frames_in", Value(static_cast<int64_t>(take.frames)));
+        report.set("frames_out", Value(static_cast<int64_t>(output_frames)));
+        std::ofstream report_file(report_path, std::ios::binary);
+        report_file << report.dump();
+    }
     if (!without.empty()) {
         std::printf("no_home=");
         for (size_t index = 0; index < without.size(); ++index)

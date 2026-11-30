@@ -190,6 +190,7 @@ window.RGB.I18n.register("ko", {
   "dialog.export.vmdRunning": "VMD 내보내는 중…",
   "dialog.export.vmdDone": "motion.vmd를 썼습니다({bytes} 바이트)",
   "dialog.export.vmdStale": "오래된 내용입니다. 이후 모션 또는 얼굴 파라미터가 바뀌었습니다. 다시 내보내세요",
+  "dialog.export.vmdResampled": "VMD용으로 {from} → {to} fps로 리샘플링",
   "dialog.export.fileName": "파일 이름",
   "dialog.export.stale": "내보낸 BVH가 오래되었습니다. 먼저 다시 만듭니다.",
   "dialog.system": "시스템 확인",

@@ -190,6 +190,7 @@ window.RGB.I18n.register("fr", {
   "dialog.export.vmdRunning": "Export du VMD…",
   "dialog.export.vmdDone": "motion.vmd écrit ({bytes} octets)",
   "dialog.export.vmdStale": "Obsolète : le mouvement ou les paramètres du visage ont changé depuis ; exportez à nouveau",
+  "dialog.export.vmdResampled": "Rééchantillonné de {from} à {to} ips pour le VMD",
   "dialog.export.fileName": "Nom du fichier",
   "dialog.export.stale": "Le BVH exporté est obsolète ; il sera régénéré d'abord.",
   "dialog.system": "Vérifier le système",

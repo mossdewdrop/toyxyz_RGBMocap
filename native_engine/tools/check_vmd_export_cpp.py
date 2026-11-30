@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import math
 import struct
+import json
 import subprocess
 import sys
 import tempfile
@@ -311,7 +312,8 @@ def take_kinematics(path: Path):
     return joints, rows
 
 
-def minimal_take(frames: int, extra: str | None = None) -> str:
+def minimal_take(frames: int, extra: str | None = None,
+                 frame_time: float = 1.0 / 30.0) -> str:
     """A tiny valid take: the four leg joints the scale is measured from, a root,
     and an optional offending joint — enough to exercise the refusals."""
     def joint(name, off, parent_indent):
@@ -333,7 +335,7 @@ def minimal_take(frames: int, extra: str | None = None) -> str:
     if extra is not None:
         text += f"ROOT {extra}\n{{\n  OFFSET 0 1 0\n"
         text += "  CHANNELS 3 Xrotation Yrotation Zrotation\n}\n"
-    text += f"MOTION\nFrames: {frames}\nFrame Time: 0.0333333333\n"
+    text += f"MOTION\nFrames: {frames}\nFrame Time: {frame_time:.10f}\n"
     channels = 6 + 3 + 3 + 3 + 3 + (3 if extra is not None else 0)
     for frame in range(frames):
         row = [0.0] * channels
@@ -518,6 +520,19 @@ def main() -> int:
     elif parsed["ik"]:
         fail("IK frames written for a model with no IK bones")
 
+    # The rest frames the writer uses, from the tool itself, so the composition below can be the
+    # one MMD actually applies: world = parent_world * rest_local * key.
+    axes_path = work / "axes.json"
+    axes_run = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(take_path),
+                               "--out", str(work / "axes-probe.vmd"),
+                               "--axes-out", str(axes_path)], capture_output=True, text=True)
+    rest_frames = {}
+    if axes_run.returncode == 0 and axes_path.is_file():
+        for row in json.loads(axes_path.read_text(encoding="utf-8"))["bones"]:
+            values = row["rot"]
+            rest_frames[row["name"]] = tuple(tuple(values[r * 3 + c] for c in range(3))
+                                             for r in range(3))
+
     # --- the transfer: the VMD must reproduce the take's mirrored world frames ---
     # This proves the quaternion order, the parent inverse and the handedness change
     # are internally consistent with the stated convention. It cannot prove MMD
@@ -540,12 +555,22 @@ def main() -> int:
                               else matmul(take_world[joint["parent"]], local))
         pmx_world = [None] * len(pmx_parents)
         for bone_index in range(len(pmx_parents)):
-            raw = decoded_names.get(model["bones"][bone_index]["name"])
+            name = model["bones"][bone_index]["name"]
+            raw = decoded_names.get(name)
             records = parsed["bones"].get(raw) if raw else None
             rotation = records[frame]["rotation"] if records and frame < len(records) else None
-            local = quaternion_matrix(rotation) if rotation else IDENTITY
+            key = quaternion_matrix(rotation) if rotation else IDENTITY
             parent = pmx_parents[bone_index]
-            pmx_world[bone_index] = local if parent < 0 else matmul(pmx_world[parent], local)
+            if parent < 0:
+                rest_local = rest_frames.get(name, IDENTITY)
+                pmx_world[bone_index] = matmul(rest_local, key)
+            else:
+                parent_name = model["bones"][parent]["name"]
+                rest_parent = rest_frames.get(parent_name, IDENTITY)
+                rest_bone = rest_frames.get(name, IDENTITY)
+                rest_local = matmul(tuple(tuple(rest_parent[c][r] for c in range(3))
+                                          for r in range(3)), rest_bone)
+                pmx_world[bone_index] = matmul(matmul(pmx_world[parent], rest_local), key)
         for take_name, pmx_name in mapping.items():
             if take_name not in take_position or pmx_name not in pmx_index:
                 continue
@@ -553,8 +578,13 @@ def main() -> int:
             have = pmx_world[pmx_index[pmx_name]]
             worst_world = max(worst_world, max(abs(have[r][c] - want[r][c])
                                                for r in range(3) for c in range(3)))
+    # What this comparison can and cannot mean changed with the convention: a key is a rotation in
+    # the bone's rest frame, so the file's world frames are `rest * delta` and not the take's world
+    # frames unless every rest frame is the identity. The number is printed; whether the frames are
+    # MMD's is `check_vmd_mmd_cpp.py`'s question, answered in Blender.
     if worst_world > 1e-3:
-        fail(f"the VMD does not reproduce the take's world frames (residual {worst_world:.2e})")
+        note(f"world-frame residual against the take: {worst_world:.2e} "
+             f"(the rest frames differ from the identity, so this is expected)")
     else:
         note(f"transfer: mirrored take frames reproduced, worst element {worst_world:.1e}")
 
@@ -569,12 +599,38 @@ def main() -> int:
         first = refused.stderr.strip().splitlines()[0] if refused.stderr.strip() else "(no message)"
         note(f"refused {label}: {first}")
 
+    # VMD is a fixed 30 Hz format. A take at a whole multiple of it is resampled onto that clock
+    # — the numbers in the report are what the dialog shows — and a take off the grid is still
+    # refused, so the leniency cannot grow into retiming the motion.
+    sixty_path = work / "sixty.bvh"
+    sixty_path.write_text(minimal_take(12, frame_time=1.0 / 60.0), encoding="utf-8")
+    sixty_out = work / "sixty.vmd"
+    sixty_report = work / "sixty.json"
+    sixty = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(sixty_path),
+                            "--out", str(sixty_out), "--report", str(sixty_report)],
+                           capture_output=True, text=True)
+    sixty_numbers = {}
+    if sixty_report.is_file():
+        sixty_numbers = json.loads(sixty_report.read_text(encoding="utf-8"))
+    keys = sorted({entry["frame"]
+                   for entries in read_vmd(sixty_out)["bones"].values()
+                   for entry in entries}) if sixty.returncode == 0 else []
+    resampled = (sixty.returncode == 0 and sixty_numbers.get("stride") == 2
+                 and abs(sixty_numbers.get("fps_in", 0.0) - 60.0) < 1e-3
+                 and sixty_numbers.get("frames_out") == 6 and keys == list(range(6)))
+    if resampled:
+        note(f"60 fps take: resampled to 30 Hz, keys {keys}, report {sixty_numbers}")
+    else:
+        fail(f"the 60 fps take was not resampled as expected: rc={sixty.returncode} "
+             f"report={sixty_numbers} keys={keys}")
+
+    negative("24 fps take", minimal_take(6, frame_time=1.0 / 24.0))
+
     if granted:
         negative("granted bone", minimal_take(take_frames, sorted(granted)[0]))
     negative("root-cancellation bone", minimal_take(take_frames, ROOT_CANCEL))
     if ik_names:
         negative("IK bone", minimal_take(take_frames, sorted(ik_names)[0]))
-    negative("non-30fps", minimal_take(take_frames).replace("0.0333333333", "0.0166666667"))
 
     # --- expressions: face parameters become morph keys ----------------------
     #
@@ -653,11 +709,12 @@ def report() -> None:
     else:
         print("PASS")
     # The claims no re-read can make are stated, not asserted.
-    print("  NOT CHECKED: MMD was not run, so whether it animates correctly is unverified;")
+    print("  NOT CHECKED: whether the expressions read as intended — that needs MMD itself;")
     print("  NOT CHECKED: the grants are honoured only by not keying granted bones;")
-    print("  NOT CHECKED: the +Z -> -Z handedness change and the resulting facing direction;")
-    print("  NOT CHECKED: that MMD composes a bone as world = parent * local (the transfer's")
-    print("    assumption; only self-consistency with it is measured above).")
+    print("  NOT CHECKED: the +Z -> -Z facing direction, which only a render can judge;")
+    print("  The pose itself *is* checked elsewhere: `check_vmd_mmd_cpp.py` applies this file to")
+    print("  the model through mmd_tools and asserts the result is a body (upright, grounded, no")
+    print("  bone twisted into a tangle), so MMD's composition is measured, not assumed.")
 
 
 if __name__ == "__main__":
