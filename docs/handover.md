@@ -22,6 +22,8 @@ build.cmd                                   :: configure, build and install into
 build.cmd --target detector_service --no-install
 check.cmd                                   :: every check (112 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
+./check.sh                                  :: the same on Linux (PYTHON=... for an interpreter with numpy)
+./check.sh check_bvh_cpp.py                 :: one check, Linux
 ```
 
 - Give `check.cmd` an **absolute path**, and do not rely on the working directory: from the
