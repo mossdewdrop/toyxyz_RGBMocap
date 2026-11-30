@@ -872,6 +872,18 @@ the checks that promise them.
   packaging regression. It is not: the `log tail:` line under it names the holders (measured
   once: msedge 9.4 GiB, the chain's own `sam_service` 7.9 GiB, VS Code 4.2, Blender 2.8). Read
   that line before believing the artifact list, and re-run when the machine is quiet.
+- **The 4090 server runs the port on Linux.** `user@host` (key auth), tree at
+  `/media/user/AIData/rgbmocap` — a copy of this repository, not a git clone, so a sync is a `tar`
+  of `native_engine/{src,tools,CMakeLists.txt}`, `web` and `docs` into its `src/` (keep a backup
+  tarball first; that tree is the only copy). Build with
+  `./build.sh /media/user/AIData/rgbmocap/sdk/onnxruntime --no-install` — the ORT package sits one
+  level above `src/`, so the script's own default does not find it. **Its Python has no numpy and pip
+  cannot install one** (`pypi.org` unreachable, the TUNA mirror answers 403), but
+  `/media/user/AIData/rgbmocap/faceconv/.venv/bin/python` carries numpy 2.2.6 — run checks with
+  that interpreter. `build.sh` leaves `Release -> .` and `<tool>.exe -> <tool>` aliases in the build
+  directory on non-Windows hosts, because the checks name Windows executables and a single-config
+  generator writes them flat; without the aliases every check reports "not built" and skips.
+
 - **The SMPL-X model is in the reference tree, not this one.** This tree installs
   `models/body_models/smplh` only; `E:	oyxyz_RGBMocap\modelsody_models` carries `smplx`
   (and `mano`). Two checks reach for it there by the same relative path when their own tree lacks
