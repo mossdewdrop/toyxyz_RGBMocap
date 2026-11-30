@@ -878,24 +878,24 @@ landmarks, so a fit residual threshold should decide `missing` rather than data.
 
 ## Verification gates
 
-| Gate | Kind |
-|---|---|
-| `check_fbx_camera_cpp.py` | structural: node presence, key count, option round-trip |
-| `check_fbx_camera_blender.py` | numeric: imported camera vs `flow_camera.npz`, `place_at_origin`, `tpose` |
-| `check_export_settings_cpp.py` (extended) | option validation + stage key |
-| `check_rig_import.py` | `rig.json` schema, hierarchy integrity, names as imported |
-| `check_retarget_generic_cpp.py` | user-rig solve vs the 52-joint special case on the same input |
-| `check_rigmap_roundtrip.py` | `map.json` + presets: save/load, mirror, reset, proportion refit |
-| `check_glb_cpp.py` | GLB header/chunk layout, accessor bounds, reader round-trip |
-| `check_vrma_cpp.py` | humanoid bone set, channel count, frame rate, root translation |
-| `check_npz_export_cpp.py` | key set, shapes, dtype, fps |
-| `check_sole_level_cpp.py` | vs vendored reference, no-op at 0, pivot untouched |
-| `check_torso_fuse_cpp.py` | vs vendored reference, bone lengths, identity case |
-| `check_face_params_cpp.py` | vs vendored reference over a recorded capture; three states; held is bit-identical |
-| `check_face_bones_cpp.py` | 74-bone hierarchy, neutral rest, FK round-trip, body-only file unchanged |
-| `check_face_points_cpp.py` | schema, frame alignment, LINEAR keys, clamping |
-| `check_face_c1c_cpp.py` | C1c values on a real close-up: detector/landmarker coverage, finite/in-range/varying, blink brevity, frontal head pose, jaw span. **Green since 2026-11-29** — five defects in the stage were found and fixed by it; see D.6 |
-| `check.cmd` | everything above runs with the rest |
+| Gate | Kind | State in this tree |
+|---|---|---|
+| `check_fbx_camera_cpp.py` | structural: node presence, key count, option round-trip | **not written, and the feature is not in this port**: `fbx_writer` writes no camera keys |
+| `check_fbx_camera_blender.py` | numeric: imported camera vs `flow_camera.npz`, `place_at_origin`, `tpose` | **not written**, same reason |
+| `check_export_settings_cpp.py` | option validation + stage key | present |
+| `check_rig_import.py` | `rig.json` schema, hierarchy integrity, names as imported | **only the C++ half exists here** (`check_rig_import_cpp.py`); the Python one belongs to the reference tree |
+| `check_retarget_generic_cpp.py` | user-rig solve vs the 52-joint special case on the same input | **not written and nothing is missing**: the source side is always the 52-joint take and `check_retarget_rig_cpp.py` already retargets onto a 149-bone character |
+| `check_rigmap_roundtrip.py` | `map.json` + presets: save/load, mirror, reset, proportion refit | **not under that name**: the map is gated by `check_character_api_cpp.py` and `check_character_presets_cpp.py`, and the L/R flip by the assembly selftest (`flip=true`) |
+| `check_glb_cpp.py` | GLB header/chunk layout, accessor bounds, reader round-trip | **not written; this port has no GLB writer** |
+| `check_vrma_cpp.py` | humanoid bone set, channel count, frame rate, root translation | **not written; the port exports VMD, BVH and FBX, not VRMA** |
+| `check_npz_export_cpp.py` | key set, shapes, dtype, fps | **not written; there is no NPZ export route** |
+| `check_sole_level_cpp.py` | vs vendored reference, no-op at 0, pivot untouched | **not written; the reference module never existed** — see C1, which also says what is gated instead |
+| `check_torso_fuse_cpp.py` | vs vendored reference, bone lengths, identity case | **not written; the reference module never existed** — see C2 |
+| `check_face_params_cpp.py` | vs vendored reference over a recorded capture; three states; held is bit-identical | present |
+| `check_face_bones_cpp.py` | 74-bone hierarchy, neutral rest, FK round-trip, body-only file unchanged | present |
+| `check_face_points_cpp.py` | schema, frame alignment, LINEAR keys, clamping | present |
+| `check_face_c1c_cpp.py` | C1c values on a real close-up: detector/landmarker coverage, finite/in-range/varying, blink brevity, frontal head pose, jaw span. **Green since 2026-11-29** — five defects in the stage were found and fixed by it; see D.6 | present |
+| `check.cmd` | everything above runs with the rest | present — 110 checks |
 
 Existing gates that must stay green throughout: `check_fbx_cpp.py`,
 `check_fbx_export_cpp.py`, `check_bvh_cpp.py`, `check_export_flow_cpp.py`,
