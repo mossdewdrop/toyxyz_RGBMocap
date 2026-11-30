@@ -20,7 +20,7 @@ round is [round2-flowhmr-retarget-face.md](round2-flowhmr-retarget-face.md); its
 ```cmd
 build.cmd                                   :: configure, build and install into dist\
 build.cmd --target detector_service --no-install
-check.cmd                                   :: every check (110 at handover)
+check.cmd                                   :: every check (111 at handover)
 check.cmd check_fbx_cpp.py                   :: one check
 ```
 
@@ -53,7 +53,7 @@ check.cmd check_fbx_cpp.py                   :: one check
 
 ## State at handover
 
-- **110 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
+- **111 checks, all passing.** `check.cmd` runs `check_*_cpp.py` (the port) plus
   `check_*_import.py` (Blender read-back of what the export wrote). Nineteen other `check_*.py`
   files in `tools/` are the Python tree's reference probes and are executed by nothing — see
   "Nineteen `check_*.py` files are not gates" below.
@@ -389,6 +389,36 @@ The same capture carried one more line: `/favicon.ico` 404, which browsers ask f
 a defect, but noise is what hides a signal — the server answers it 204 now, and the same page load
 reports 43 responses, none failed and nothing in the console. That is the baseline a successor
 should re-take before believing a new red line in it.
+
+### A VMD key is a rotation in the bone's own frame, and it was written as a world delta
+
+Found by applying the file in Blender through `mmd_tools`: a take of **all-zero rotations** produced
+a rest pose, and **every real take collapsed the model** into a tangle. The writer treated the
+take's world-space delta as the key, which is only correct when a bone's rest frame is the identity
+— never the case for a PMX, whose joints point in every direction. The key is carried through the
+rest chain now:
+
+    K = rest^T · D_ancestor^T · rest · D_bone        rest = R_ancestor^T · R_bone
+
+with the frames derived from the PMX itself (`src/pmx_axes.cpp`, no Blender at export time). The
+placements that matter, each measured rather than assumed: Y runs along the bone (its fixed axis,
+else its tail, else its first child); a bone's frame is built **in model space** — composing the
+parent's frame was wrong and cost every bone below a flipped one; and X stays as close to world +X
+as the axis allows, which is what Blender's roll-0 frame does and what an up-vector rule got wrong
+by up to 180 degrees.
+
+`check_vmd_mmd_cpp.py` is the gate: it applies the written file to the model through `mmd_tools`
+(Blender as a *witness*, not a dependency) and asserts the result is a body — finite matrices, the
+head above the hips, the hips at their rest height, and no body bone twisted past 120 degrees. The
+bound is measured: the reference implementation's own frames give 75 degrees on this take (the
+recording bends at the waist), a wrong frame convention gives about 180 on many bones.
+
+**Two more, from the same session.** A 60 fps take could not export VMD at all (the writer refused
+anything but 30 Hz, which left every 60 fps project with no VMD); whole multiples of 30 are resampled
+now, off-grid rates are still refused, and the dialog says "Resampled 60 → 30 fps" in eight locales.
+And a clip that declares one frame more than it decodes failed the whole run — the user's close-up
+declared 204 and decodes 203 — so the count is measured at import by decoding, bounded, with the
+container's number logged when it was wrong.
 
 ### The VMD row was talking to a project that does not exist
 
