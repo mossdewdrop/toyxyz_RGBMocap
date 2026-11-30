@@ -10,6 +10,10 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include <thread>
 
 #ifdef _WIN32
@@ -225,17 +229,16 @@ bool file_stat(const std::string& path, Stat& out) {
 #else
     std::error_code code;
     if (!std::filesystem::is_regular_file(path, code)) return false;
-    const auto size = std::filesystem::file_size(path, code);
-    if (code) return false;
-    const auto stamp = std::filesystem::last_write_time(path, code);
-    if (code) return false;
-    out.size = static_cast<int64_t>(size);
-    const auto file_now = std::filesystem::file_time_type::clock::now();
-    const auto system_now = std::chrono::system_clock::now();
-    out.modified = static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(stamp - file_now).count() +
-        std::chrono::duration_cast<std::chrono::nanoseconds>(system_now.time_since_epoch())
-            .count());
+    // `std::filesystem::file_time_type` has no defined relation to the system clock, and the
+    // usual conversion — `(stamp - file_clock::now()) + system_clock::now()` — reads the clock
+    // twice, so the value drifts by a few hundred nanoseconds between two calls. A receipt that
+    // records one reading therefore never matches the next, and every staleness test on this
+    // platform says "changed". `stat` gives the modification time exactly.
+    struct stat info;
+    if (::stat(path.c_str(), &info) != 0) return false;
+    out.size = static_cast<int64_t>(info.st_size);
+    out.modified = static_cast<int64_t>(info.st_mtim.tv_sec) * 1000000000LL +
+                   static_cast<int64_t>(info.st_mtim.tv_nsec);
     return true;
 #endif
 }
