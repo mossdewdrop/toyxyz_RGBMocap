@@ -804,6 +804,15 @@ RGB.Timeline = (function () {
     repaint();
   }
 
+  // Zoom to the working window (the trim grips): the frames the stages run on are the ones being
+  // edited, and on a ten-minute clip they are a sliver of the ruler.
+  function frameTake() {
+    const start = Math.max(0, Math.round(state.trim.start));
+    const end = Math.max(start + 1, Math.round(state.trim.end));
+    state.view = {start, span: Math.min(Math.max(1, state.frames), end - start)};
+    repaint();
+  }
+
   function resetTrim() {
     setTrim([0, Math.max(1, state.frames)]);
     if (state.onTrim) state.onTrim(0, Math.max(1, state.frames));
@@ -844,6 +853,7 @@ RGB.Timeline = (function () {
     cancelDrag,
     clearLocks,
     frameAll,
+    frameTake,
     resetTrim,
     state,
     // exposed for the headless check

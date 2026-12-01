@@ -86,6 +86,8 @@
     if (resources && body.compute_mode !== undefined) resources.value = body.compute_mode;
     const hamer = document.getElementById("toggle-hamer");
     if (hamer && body.hamer !== undefined) hamer.checked = Boolean(body.hamer);
+    const face = document.getElementById("toggle-face-track");
+    if (face && body.face !== undefined) face.checked = Boolean(body.face);
   }
 
   // The camera and the overlay switches belong to the project, as in the original:
@@ -93,7 +95,7 @@
   const OVERLAY_BOXES = {
     grid: "toggle-grid", bones: "toggle-bones", correctionFloor: "toggle-floor",
     motionPath: "toggle-path", locks: "toggle-lock", names: "toggle-names",
-    camera: "toggle-camera", followActor: "toggle-follow",
+    camera: "toggle-camera", followActor: "toggle-follow", face: "toggle-face-view",
   };
 
   function applyWorkspace(project) {
@@ -218,6 +220,225 @@
     state.renderer.setOtherActors(others);
   }
 
+  // The characters this project has imported: each one carries the take the retarget stage
+  // wrote for it, which is what the viewport can play beside the motion.
+  async function loadCharacters() {
+    const select = document.getElementById("select-character");
+    if (!select) return;
+    let characters = [];
+    if (state.projectId) {
+      try {
+        const answer = await api.get(`${api.projectPath(state.projectId)}/characters`);
+        characters = answer.characters || [];
+      } catch (problem) {
+        characters = [];
+      }
+    }
+    const chosen = select.value;
+    select.replaceChildren();
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = t("viewport.characterNone");
+    select.appendChild(none);
+    for (const character of characters) {
+      const option = document.createElement("option");
+      option.value = character.id;
+      option.textContent = character.id;
+      select.appendChild(option);
+    }
+    // A character that went away takes its take with it.
+    const kept = characters.some((character) => character.id === chosen);
+    select.value = kept ? chosen : "";
+    if (!kept && state.renderer && state.renderer.character()) {
+      state.renderer.setCharacter(null);
+      const label = document.getElementById("label-hide-unmapped");
+      if (label) label.hidden = true;
+    }
+    select.disabled = characters.length === 0;
+  }
+
+  // The descriptor's skinning, as the renderer needs it: the inverse bind matrices and, per
+  // mesh, the bind positions, the triangles and the flat (vertex, bone, weight) influences
+  // `rig_import.py` writes.
+  function readCharacterRig(document_, buffer) {
+    if (!document_ || !buffer) return null;
+    const table = new Map();
+    for (const entry of document_.buffers || []) table.set(entry.name, entry);    const slice = (name) => {
+      const entry = table.get(name);
+      if (!entry) return null;
+      const width = entry.dtype === "u16" ? 2 : entry.dtype === "u8" ? 1 : 4;
+      const bytes = buffer.slice(entry.offset, entry.offset + entry.count * width);
+      if (entry.dtype === "u32") return new Uint32Array(bytes);
+      if (entry.dtype === "i32") return new Int32Array(bytes);
+      if (entry.dtype === "u16") return new Uint16Array(bytes);
+      if (entry.dtype === "u8") return new Uint8Array(bytes);
+      return new Float32Array(bytes);
+    };
+    const inverseBind = slice("armature_0_inverse_bind");
+    // The rest position of every bone, in the descriptor's Z-up bind space: a skin matrix is
+    // the take's world delta applied about that point.
+    const restPositions = slice("armature_0_rest");
+    if (!inverseBind || !restPositions) return null;
+    // A rig authored in inches carries the armature's unit scale in its inverse bind — the
+    // world matrix it was inverted from included it — while the mesh and the take are in
+    // metres. Folding the scale back into the first three rows leaves a plain rigid bind
+    // transform; without it every skinned vertex lands 39.37 times too far from its bone.
+    const armature = (document_.armatures || [])[0] || {};
+    const unitScale = Number(armature.unit_scale);
+    const scaled = Number.isFinite(unitScale) && unitScale > 0 && Math.abs(unitScale - 1) > 1e-9;
+    // The descriptor's world is Z-up; the take the scene plays is Y-up, the BVH convention
+    // (`retarget_rig` writes (x, z, -y) and the assembly panel converts back the same way).
+    // The bind transform is already expressed in the space the take's joints live in — the
+    // armature's own matrix carries that conversion — so composing the take's matrix with it
+    // directly is what lands a bone's child where the take puts it; adding the basis change a
+    // second time only rotates the skin about the wrong axes.
+    for (let at = 0; at < inverseBind.length; at += 16) {
+      if (!scaled) break;
+      for (let row = 0; row < 3; row += 1)
+        for (let column = 0; column < 4; column += 1)
+          inverseBind[at + row * 4 + column] *= unitScale;
+    }
+    const meshes = [];
+    for (const mesh of document_.meshes || []) {
+      const buffers = mesh.buffers || {};
+      const positions = slice(buffers.positions);
+      const indices = slice(buffers.indices);
+      const weights = slice(buffers.weights);
+      const pairs = slice(buffers.pairs);
+      // A prop without skinning would sit at the origin, which reads as a bug.
+      if (!positions || !indices || !weights || !pairs || !weights.length) continue;
+      meshes.push({positions, indices, weights, pairs});
+    }
+    return meshes.length ? {inverseBind, restPositions, meshes} : null;
+  }
+
+  // The character's baked surface, held whole exactly like the body's: one download, then a
+  // frame is a view into it. Streaming a frame per seek looked like the right economy on a
+  // 285 MB file and was the wrong one — a network round trip per frame cannot keep up with
+  // playback, and the character fell behind the skeleton it belongs to.
+  const characterMesh = {metadata: null, faces: null, data: null};
+
+  function ensureCharacterFrame(index) {
+    const metadata = characterMesh.metadata;
+    const character = state.renderer && state.renderer.character();
+    if (!metadata || !character || !characterMesh.data) return;
+    const frame = Math.max(0, Math.min(index, metadata.frames - 1));
+    const stride = metadata.vertex_count * 3;
+    const data = characterMesh.data.subarray(frame * stride, (frame + 1) * stride);
+    state.renderer.setCharacterFrame(frame, data);
+  }
+
+  async function fetchCharacterFile(id, name, parse) {
+    try {
+      const response = await fetch(
+        `${api.projectPath(state.projectId)}/characters/${encodeURIComponent(id)}/${name}`);
+      if (!response.ok) return null;
+      return await parse(response);
+    } catch (problem) {
+      return null;
+    }
+  }
+
+  // A character's motion is produced when the character is played, not when it is assembled:
+  // the take is this project's motion retargeted onto that rig, and it is stale whenever the
+  // rig, the map or the solver changed after it was written. Assembling edits the map; putting
+  // the character on screen — selecting it, pressing play — is what asks for the motion.
+  async function characterTakeReceipt(id) {
+    try {
+      return await api.get(
+        `${api.projectPath(state.projectId)}/characters/${encodeURIComponent(id)}/take`);
+    } catch (problem) {
+      return null;   // no receipt to read: treat the take as not built
+    }
+  }
+
+  async function buildCharacterTake(id) {
+    shell.setStatus("viewport.buildingTake", "", {name: id});
+    try {
+      await api.post(
+        `${api.projectPath(state.projectId)}/characters/${encodeURIComponent(id)}/take`,
+        {align_hands: true, fbx: true});
+      return true;
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: problem.message || String(problem)});
+      return false;
+    }
+  }
+
+  function takeMissing(receipt) {
+    return !receipt || !receipt.exists || Boolean(receipt.stale);
+  }
+
+  async function selectCharacter(id) {
+    const hideLabel = document.getElementById("label-hide-unmapped");
+    if (!state.renderer) return;
+    if (!id || !state.projectId) {
+      state.renderer.setCharacter(null);
+      if (hideLabel) hideLabel.hidden = true;
+      return;
+    }
+    try {
+      // The animation the viewport plays is built here, on first selection and again whenever
+      // what it was made from has changed — never in the assembly panel, which only edits the map.
+      if (takeMissing(await characterTakeReceipt(id)) && !(await buildCharacterTake(id))) {
+        state.renderer.setCharacter(null);
+        if (hideLabel) hideLabel.hidden = true;
+        return;
+      }
+      const takeText = await fetchCharacterFile(id, "take.bvh", (reply) => reply.text());
+      if (!takeText) {
+        state.renderer.setCharacter(null);
+        if (hideLabel) hideLabel.hidden = true;
+        shell.setStatus("viewport.noCharacterTake", "bad", {name: id});
+        return;
+      }
+      const parsed = window.BvhView.parseBvh(takeText);
+      const [document_, buffer, map] = await Promise.all([
+        fetchCharacterFile(id, "rig.json", (reply) => reply.json()),
+        fetchCharacterFile(id, "rig.bin", (reply) => reply.arrayBuffer()),
+        // The served name is `map`; `map.json` is the file on disk.
+        fetchCharacterFile(id, "map", (reply) => reply.json()),
+      ]);
+      const rig = document_ && buffer ? readCharacterRig(document_, buffer) : null;
+      // The bones the map actually filled: the ones the overlay keeps when the operator asks
+      // for the mapped rig alone.
+      let mapped = null;
+      if (map) {
+        mapped = new Set();
+        for (const group of [map.body, map.fingers])
+          for (const name of Object.values(group || {}))
+            if (name) mapped.add(name);
+      }
+      const character = {name: id, parsed, rig, mapped};
+      // A baked surface beside the take is what the standard person gets, and it is what the
+      // viewport prefers: skinning in the browser costs about 45 ms a frame.
+      characterMesh.metadata = null;
+      characterMesh.faces = null;
+      characterMesh.data = null;
+      const metadata = await fetchCharacterFile(id, "char_mesh.json",
+                                                (reply) => reply.json());
+      const faces = metadata
+        ? await fetchCharacterFile(id, "char_faces.u32", (reply) => reply.arrayBuffer())
+        : null;
+      const vertices = metadata
+        ? await fetchCharacterFile(id, "char_vertices.f32", (reply) => reply.arrayBuffer())
+        : null;
+      if (metadata && faces && vertices) {
+        characterMesh.metadata = metadata;
+        characterMesh.faces = new Uint32Array(faces);
+        characterMesh.data = new Float32Array(vertices);
+        character.mesh = {metadata, faces: characterMesh.faces};
+      }
+      state.renderer.setCharacter(character);
+      if (hideLabel) hideLabel.hidden = false;
+      if (characterMesh.metadata) ensureCharacterFrame(state.renderer.state.frame);
+    } catch (problem) {
+      state.renderer.setCharacter(null);
+      if (hideLabel) hideLabel.hidden = true;
+      shell.setStatus("message.error", "bad", {message: problem.message || String(problem)});
+    }
+  }
+
   // Camera Preview is offered only when the project carries a camera track, and a
   // project that loses it falls back to the user view.
   function applyCameraAvailability() {
@@ -289,6 +510,25 @@
     if (resources)
       resources.addEventListener("change",
         () => save(resources, {compute_mode: resources.value}));
+    // The face stage's switch: a checkbox, so it saves itself rather than going through `save`,
+    // which reads `.value`. Off means the chain skips the landmarker; \"再次运行脸部\" still runs it.
+    const face = document.getElementById("toggle-face-track");
+    if (face)
+      face.addEventListener("change", async () => {
+        if (!state.projectId) {
+          shell.setStatus("message.noProject", "bad");
+          return;
+        }
+        const wanted = face.checked;
+        try {
+          applyRunOptions(await api.post(`${api.projectPath(state.projectId)}/options`,
+                                         {face: wanted}));
+          shell.setStatus("message.optionsSaved", "ok");
+        } catch (problem) {
+          face.checked = !wanted;
+          shell.setStatus("message.error", "bad", {message: problem.message});
+        }
+      });
   }
 
   // The finger pass is one project option; the checkbox only mirrors it.
@@ -342,6 +582,7 @@
     wireViewport();
     loadClip();
     loadTracking();
+    loadFace();
     RGB.Sidebar.load(state.project);
     loadHandsOption(id);
     loadRunOptions(id);
@@ -380,12 +621,15 @@
       state.renderer.setCameras(state.motion.state.cameras || null);
       applyCameraAvailability();
       loadOtherActors(id, state.project);
+      loadCharacters();
     } else if (state.renderer) {
       // A project without a motion carries neither other actors nor a camera
       // track, so the preview cannot stay on from the previous one.
       state.renderer.setOtherActors([]);
       state.renderer.setCameras(null);
+      state.renderer.setCharacter(null);
       applyCameraAvailability();
+      loadCharacters();
     }
     // The clip, the timeline and the person boxes work without a motion too.
     state.frames = clipFrames || totalFrames();
@@ -483,6 +727,7 @@
     const index = value - (state.takeBegin || 0);
     if (parsed && index >= 0 && index < parsed.frames.length && state.renderer)
       state.renderer.setFrame(index);
+    ensureCharacterFrame(index);
     RGB.Timeline.onFrame(value);
     drawOverlays(index);
     if (elements.clip && !elements.clip.hidden && elements.clip.readyState >= 2) {
@@ -550,6 +795,55 @@
     redrawOverlays();
   }
 
+  // The face stage's 478-point mesh, in clip pixels. It travels as the `.npy` the stage wrote
+  // rather than through JSON: a take is 478 points per frame, which is megabytes of numbers.
+  async function loadFace() {
+    const toggle = document.getElementById("toggle-face");
+    const label = document.getElementById("label-face");
+    const viewLabel = document.getElementById("label-face-view");
+    const viewToggle = document.getElementById("toggle-face-view");
+    state.face = null;
+    if (label) label.hidden = true;
+    if (viewLabel) viewLabel.hidden = true;
+    if (state.renderer) state.renderer.setFace(null);
+    if (!state.project || !state.project.has_face) {
+      redrawOverlays();
+      return;
+    }
+    try {
+      const reply = await fetch(`${api.projectPath(state.projectId)}/face_landmarks.npy`);
+      if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+      state.face = parseNpyFloat32(await reply.arrayBuffer());
+    } catch (problem) {
+      state.face = null;
+    }
+    if (label) label.hidden = !state.face;
+    if (toggle && state.face) toggle.checked = true;
+    if (viewLabel) viewLabel.hidden = !state.face;
+    if (state.renderer) state.renderer.setFace(state.face ? {points: state.face} : null);
+    // The viewport's own toggle is project state; a project that just gained a track has the
+    // stored setting applied by `applyWorkspace`, so only the first sight of it turns it on.
+    if (viewToggle && state.face && state.renderer && !state.renderer.state.overlays.face) {
+      viewToggle.checked = true;
+      state.renderer.setOverlay("face", true);
+    }
+    redrawOverlays();
+  }
+
+  // A `.npy` holding one float32 array: the header is a literal dict whose length the file
+  // states, so the data starts at 10 + that length (12 + for the 2-byte version).
+  function parseNpyFloat32(buffer) {
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length < 128 || bytes[0] !== 0x93) return null;
+    const major = bytes[6];
+    const headerLength = major === 1
+      ? bytes[8] | (bytes[9] << 8)
+      : bytes[8] | (bytes[9] << 8) | (bytes[10] << 16) | (bytes[11] << 24);
+    const offset = (major === 1 ? 10 : 12) + headerLength;
+    if (offset >= bytes.length) return null;
+    return new Float32Array(buffer, offset, Math.floor((bytes.length - offset) / 4));
+  }
+
   function redrawOverlays() {
     drawOverlays((state.frame || 0) - (state.takeBegin || 0));
   }
@@ -571,9 +865,12 @@
     const context = canvas.getContext("2d");
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, width, height);
-    if (canvas.hidden || !state.tracking) return;
-    const sourceWidth = state.tracking.width || clip.videoWidth || width;
-    const sourceHeight = state.tracking.height || clip.videoHeight || height;
+    if (canvas.hidden) return;
+    const toggle = document.getElementById("toggle-face");
+    const faceOn = Boolean(state.face && toggle && toggle.checked);
+    if (!state.tracking && !faceOn) return;
+    const sourceWidth = (state.tracking && state.tracking.width) || clip.videoWidth || width;
+    const sourceHeight = (state.tracking && state.tracking.height) || clip.videoHeight || height;
     // The clip is drawn with `object-fit: contain`, so it is letterboxed inside the
     // element; the boxes are in clip pixels and belong on the picture itself.
     const scale = Math.min(width / sourceWidth, height / sourceHeight);
@@ -582,20 +879,69 @@
     // A take's tracking is already trimmed to its window, so the boxes are
     // indexed in the same frames the timeline shows.
     const index = Math.round(Number(frame) || 0);
-    // Every person the people stage found, in their own colour; the active row is
-    // drawn thicker so it is clear whose motion the viewport is editing.
-    const people = Array.isArray(state.tracking.people) && state.tracking.people.length
-      ? state.tracking.people
-      : [{id: state.tracking.person, color: "", boxes: state.tracking.boxes}];
-    for (const person of people) {
-      const box = person.boxes && person.boxes[index];
-      if (!Array.isArray(box) || !box.every(Number.isFinite)) continue;
-      const active = Number(person.id) === Number(state.tracking.person);
-      context.strokeStyle = person.color || "#56b6a7";
-      context.lineWidth = active ? 2.5 : 1.5;
-      context.strokeRect(left + box[0] * scale, top + box[1] * scale,
-                         (box[2] - box[0]) * scale, (box[3] - box[1]) * scale);
+    if (state.tracking) {
+      // Every person the people stage found, in their own colour; the active row is
+      // drawn thicker so it is clear whose motion the viewport is editing.
+      const people = Array.isArray(state.tracking.people) && state.tracking.people.length
+        ? state.tracking.people
+        : [{id: state.tracking.person, color: "", boxes: state.tracking.boxes}];
+      for (const person of people) {
+        const box = person.boxes && person.boxes[index];
+        if (!Array.isArray(box) || !box.every(Number.isFinite)) continue;
+        const active = Number(person.id) === Number(state.tracking.person);
+        context.strokeStyle = person.color || "#56b6a7";
+        context.lineWidth = active ? 2.5 : 1.5;
+        context.strokeRect(left + box[0] * scale, top + box[1] * scale,
+                           (box[2] - box[0]) * scale, (box[3] - box[1]) * scale);
+      }
     }
+    if (faceOn) {
+      drawFaceMesh(context, index, scale, left, top);
+    }
+  }
+
+  // The face stage's mesh on the clip: MediaPipe's tessellation over its 478 landmarks, which
+  // is what makes a tracked expression visible at all — the 3D viewport draws the body surface
+  // and has no face of its own.
+  const FACE_STRIDE = 478 * 3;
+  function drawFaceMesh(context, index, scale, left, top) {
+    const mesh = window.RGB && window.RGB.FaceMesh;
+    const points = state.face;
+    if (!mesh || !points) return;
+    const frames = Math.floor(points.length / FACE_STRIDE);
+    // The mesh is written for the take's own frames, like its tracking boxes: outside that
+    // window there is nothing to draw, and clamping would paste a stale mesh onto another
+    // picture — which reads as a badly tracked face, not as a frame with no track.
+    if (index < 0 || index >= frames) return;
+    const base = index * FACE_STRIDE;
+    const trace = (pairs) => {
+      const path = new Path2D();
+      for (let pair = 0; pair < pairs.length; pair += 2) {
+        const a = base + pairs[pair] * 3;
+        const b = base + pairs[pair + 1] * 3;
+        path.moveTo(left + points[a] * scale, top + points[a + 1] * scale);
+        path.lineTo(left + points[b] * scale, top + points[b + 1] * scale);
+      }
+      return path;
+    };
+    // A pale wireframe with the eyes, brows, lips and outline over it: at the size the clip
+    // panel usually has, the tessellation alone reads as a blob on the face, so it is only
+    // drawn once the face is big enough to show it.
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (let point = 0; point < FACE_STRIDE; point += 24) {
+      const x = points[base + point];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+    }
+    if (Number.isFinite(minX) && (maxX - minX) * scale >= 90) {
+      context.lineWidth = 1;
+      context.strokeStyle = "rgba(120, 255, 170, 0.28)";
+      context.stroke(trace(mesh.pairs));
+    }
+    context.lineWidth = 1.6;
+    context.strokeStyle = "rgba(190, 255, 210, 0.9)";
+    context.stroke(trace(mesh.contours));
   }
 
   // --- transport ---------------------------------------------------------------
@@ -638,6 +984,20 @@
     clipDriver = requestAnimationFrame(driveClip);
   }
 
+  // Pressing play is the test run: a character whose take went stale while it sat on screen —
+  // the map was edited after it was selected — is rebuilt and reloaded before the motion runs.
+  function refreshStaleCharacter() {
+    const select = document.getElementById("select-character");
+    const id = select && select.value;
+    if (!id || !state.projectId) return;
+    characterTakeReceipt(id).then((receipt) => {
+      if (!takeMissing(receipt)) return;
+      buildCharacterTake(id).then((built) => {
+        if (built) reloadCharacter(id);
+      });
+    });
+  }
+
   function wireTransport() {
     if (wireTransport.done) return;
     wireTransport.done = true;
@@ -646,6 +1006,7 @@
       if (parsed) {
         const playing = state.motion.toggle();
         elements.play.textContent = playing ? t("timeline.pause") : t("timeline.play");
+        if (playing) refreshStaleCharacter();
         if (elements.clip && !elements.clip.hidden) {
           if (playing) elements.clip.play().catch(() => {});
           else elements.clip.pause();
@@ -667,6 +1028,7 @@
       }
       clip.play().catch(() => {});
       elements.play.textContent = t("timeline.pause");
+      refreshStaleCharacter();
       if (!clipDriver) clipDriver = requestAnimationFrame(driveClip);
     });
     document.getElementById("tl-first").addEventListener("click", () => seekTo(state.takeBegin || 0));
@@ -720,6 +1082,10 @@
       renderer.setOverlay("names", event.target.checked);
       saveWorkspace();
     });
+    document.getElementById("toggle-face-view").addEventListener("change", (event) => {
+      renderer.setOverlay("face", event.target.checked);
+      saveWorkspace();
+    });
     document.getElementById("toggle-follow").addEventListener("change", (event) => {
       renderer.setOverlay("followActor", event.target.checked);
       saveWorkspace();
@@ -728,6 +1094,8 @@
       elements.clipOverlay.hidden = !event.target.checked;
       redrawOverlays();
     });
+    const faceToggle = document.getElementById("toggle-face");
+    if (faceToggle) faceToggle.addEventListener("change", () => redrawOverlays());
     document.getElementById("view-combo").addEventListener("change", (event) => {
       const wanted = event.target.value;
       // Camera Preview needs a reconstructed camera track.
@@ -740,9 +1108,27 @@
       renderer.setView(wanted);
     });
     document.getElementById("action-frame-all").addEventListener("click", () => renderer.frameAll());
+    // The character the viewport plays. The list is re-read whenever the control is used, so a
+    // character imported while the page is open shows up without a reload.
+    const characterSelect = document.getElementById("select-character");
+    if (characterSelect) {
+      characterSelect.addEventListener("focus", () => loadCharacters());
+      characterSelect.addEventListener("pointerdown", () => loadCharacters());
+      characterSelect.addEventListener("change", () => selectCharacter(characterSelect.value));
+    }
+    const hideUnmapped = document.getElementById("toggle-hide-unmapped");
+    if (hideUnmapped)
+      hideUnmapped.addEventListener("change", () => {
+        if (renderer) renderer.setHideUnmapped(hideUnmapped.checked);
+      });
     document.getElementById("action-tl-frame-all").addEventListener("click", () => {
       RGB.Timeline.frameAll && RGB.Timeline.frameAll();
     });
+    const frameTake = document.getElementById("action-tl-frame-take");
+    if (frameTake)
+      frameTake.addEventListener("click", () => {
+        RGB.Timeline.frameTake && RGB.Timeline.frameTake();
+      });
   }
 
   // Trimming writes a take (the engine has no sub-range analysis) and opens it.
@@ -1012,15 +1398,51 @@
         scene.title = t("dialog.export.sceneNote");
         row("dialog.export.scene", scene);
 
-        // The MMD deliverable. It needs a PMX on the server, which the operator types; the
-        // take is the project's own and the expression track comes from the face stage when it
-        // has run, so this button adds a format rather than a separate export.
-        const pmx = document.createElement("input");
-        pmx.type = "text";
+        // Which camera the deliverable carries, and whether the FBX animates it. The tracked
+        // view is the one the motion was reconstructed against; the shared scene camera is the
+        // one a cast's actors were placed in.
+        const camera = document.createElement("input");
+        camera.type = "checkbox";
+        camera.id = "export-camera";
+        camera.title = t("dialog.export.cameraNote");
+        row("dialog.export.camera", camera);
+
+        const cameraSource = document.createElement("select");
+        cameraSource.className = "wide";
+        cameraSource.id = "export-camera-source";
+        for (const [value, key] of [["source", "dialog.export.cameraSourceSource"],
+                                    ["scene", "dialog.export.cameraSourceScene"]]) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = t(key);
+          cameraSource.appendChild(option);
+        }
+        row("dialog.export.cameraSource", cameraSource);
+
+        // The MMD deliverable. The model is one of the files already uploaded to this project —
+        // the page picks it by name, never by path — and a local file can be added here without
+        // leaving the dialog. The take is the project's own and the expression track comes from
+        // the face stage when it has run, so this button adds a format rather than an export.
+        const pmx = document.createElement("select");
         pmx.className = "wide";
         pmx.id = "export-pmx";
-        pmx.placeholder = t("dialog.export.pmxHint");
         row("dialog.export.pmx", pmx);
+        const pmxRow = document.createElement("div");
+        pmxRow.className = "side-row";
+        const pmxFile = document.createElement("input");
+        pmxFile.type = "file";
+        pmxFile.className = "assembly-file";
+        pmxFile.id = "export-pmx-file";
+        pmxFile.accept = ".pmx,.pmd";
+        const pmxUpload = document.createElement("button");
+        pmxUpload.type = "button";
+        pmxUpload.className = "button";
+        pmxUpload.id = "export-pmx-upload";
+        pmxUpload.textContent = t("dialog.export.pmxUpload");
+        const pmxStatus = document.createElement("span");
+        pmxStatus.className = "panel-note";
+        pmxStatus.id = "export-pmx-status";
+        pmxRow.append(pmxFile, pmxUpload, pmxStatus);
         const vmdRow = document.createElement("div");
         vmdRow.className = "side-row";
         const vmdButton = document.createElement("button");
@@ -1032,16 +1454,65 @@
         const vmdStatus = document.createElement("span");
         vmdStatus.className = "panel-note";
         vmdStatus.id = "export-vmd-status";
+        // The models offered are the PMX/PMD files already uploaded here, by name. A file that
+        // is not there yet is added with the same upload the character import uses, then picked.
+        const loadModels = async (preferred) => {
+          let answer = null;
+          try {
+            answer = await RGB.Api.get(`${RGB.Api.projectPath(project.id)}/characters/models`);
+          } catch (problem) {
+            answer = null;
+          }
+          const models = (answer && answer.models) || [];
+          pmx.replaceChildren();
+          for (const model of models) {
+            const option = document.createElement("option");
+            option.value = model.name;
+            option.textContent = model.character ? `${model.name} · ${model.character}`
+                                                 : model.name;
+            pmx.appendChild(option);
+          }
+          if (!models.length) {
+            const option = document.createElement("option");
+            option.value = "";
+            option.textContent = t("dialog.export.pmxNone");
+            pmx.appendChild(option);
+          }
+          pmx.disabled = models.length === 0;
+          vmdButton.disabled = models.length === 0;
+          if (preferred && models.some((model) => model.name === preferred)) pmx.value = preferred;
+        };
+        pmxUpload.addEventListener("click", () => pmxFile.click());
+        pmxFile.addEventListener("change", async () => {
+          const picked = pmxFile.files && pmxFile.files[0];
+          if (!picked) return;
+          pmxStatus.textContent = t("dialog.export.pmxUploading", {name: picked.name});
+          try {
+            const target = `${RGB.Api.projectPath(project.id)}/characters` +
+                           `?name=${encodeURIComponent(picked.name)}`;
+            const reply = await fetch(target, {method: "POST", body: picked});
+            if (!reply.ok) {
+              const text = (await reply.text()).trim();
+              throw new Error(text || `upload failed (${reply.status})`);
+            }
+            const done = await reply.json();
+            pmxStatus.textContent = "";
+            await loadModels(done && done.name);
+          } catch (problem) {
+            pmxStatus.textContent = problem.message || String(problem);
+          }
+          pmxFile.value = "";
+        });
         vmdButton.addEventListener("click", async () => {
-          const path = pmx.value.trim();
-          if (!path) {
-            vmdStatus.textContent = t("dialog.export.pmxHint");
+          const model = pmx.value;
+          if (!model) {
+            vmdStatus.textContent = t("dialog.export.pmxNone");
             return;
           }
           vmdStatus.textContent = t("dialog.export.vmdRunning");
           try {
             const answer = await RGB.Api.post(`${RGB.Api.projectPath(project.id)}/vmd`,
-                                              {pmx: path});
+                                              {model});
             let done = t("dialog.export.vmdDone", {bytes: (answer.vmd_stat || [0])[0]});
             // A 60 fps take is resampled onto the 30 Hz VMD clock; say so, or the timing change
             // is something the user discovers in MMD.
@@ -1055,11 +1526,12 @@
           }
         });
         vmdRow.append(vmdButton, vmdStatus);
-        body.appendChild(vmdRow);
-        // The project remembers the PMX it last exported to, the way it remembers every other
-        // export choice; the route hands it back in the last receipt.
+        body.append(pmxRow, vmdRow);
+        loadModels();
+        // The project remembers the model it last exported to, the way it remembers every other
+        // export choice; the route hands its name back in the last receipt.
         RGB.Api.get(`${RGB.Api.projectPath(project.id)}/vmd`).then((receipt) => {
-          if (receipt && receipt.pmx && !pmx.value) pmx.value = receipt.pmx;
+          if (receipt && receipt.pmx_name) loadModels(receipt.pmx_name);
           // A file built from inputs that have since changed still loads in MMD and still
           // animates something else, so the status line says so before it is opened.
           if (receipt && receipt.exists && receipt.stale)
@@ -1080,6 +1552,8 @@
           profile.disabled = choice !== "bvh";
           mesh.disabled = choice !== "blend";
           scene.disabled = choice !== "blend";
+          camera.disabled = choice !== "fbx";
+          cameraSource.disabled = choice === "bvh";
           const extension = choice === "fbx" ? ".fbx" : choice === "blend" ? ".zip" : ".bvh";
           name.value = name.value.replace(/\.(bvh|fbx|zip)$/i, "") + extension;
         };
@@ -1098,7 +1572,8 @@
         body.read = () => ({format: format.value, profile: profile.value,
                             tpose: tpose.checked, origin: origin.checked,
                             symmetric: symmetric.checked, mesh: mesh.checked,
-                            scene: scene.checked, name: name.value});
+                            scene: scene.checked, camera: camera.checked,
+                            camera_source: cameraSource.value, name: name.value});
         api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
           profile.value = settings.profile || "generic";
           tpose.checked = Boolean(settings.tpose);
@@ -1106,6 +1581,8 @@
           symmetric.checked = Boolean(settings.symmetric);
           mesh.checked = Boolean(settings.mesh);
           scene.checked = Boolean(settings.scene);
+          camera.checked = Boolean(settings.camera);
+          if (settings.camera_source === "scene") cameraSource.value = "scene";
           // Reopen where it was left: the format last used, then the name that was typed.
           // Format goes first because `syncFormat` rewrites the extension, and the name is
           // only restored when one was actually saved — a fresh project keeps the take's.
@@ -1143,7 +1620,10 @@
     const payload = {profile: settings.profile, tpose: settings.tpose,
                      origin: Boolean(settings.origin),
                      symmetric: Boolean(settings.symmetric), fbx: true,
-                     mesh: Boolean(settings.mesh), scene: Boolean(settings.scene), format};
+                     mesh: Boolean(settings.mesh), scene: Boolean(settings.scene),
+                     camera: Boolean(settings.camera),
+                     camera_source: settings.camera_source === "scene" ? "scene" : "source",
+                     format};
     if (settings.name) payload.name = settings.name;
     await api.post(`${api.projectPath(id)}/export`, payload);
     if (format === "blend") {
@@ -1891,11 +2371,14 @@
     };
     await new Promise((resolve) => setTimeout(resolve, 400));
     RGB.Assembly.open();
+    // The column is the body's 22 slots plus the hands' 30 fingers; the body is what the
+    // rest of this test reads.
     const ready = await waitFor(() => {
-      const found = document.querySelectorAll(".assembly-slot");
-      return found.length === 22 ? found : null;
+      const found = document.querySelectorAll("#assembly-rows .assembly-slot");
+      return found.length >= 22 ? found : null;
     });
-    const count = ready ? ready.length : document.querySelectorAll(".assembly-slot").length;
+    const count = ready ? ready.length
+      : document.querySelectorAll("#assembly-rows .assembly-slot").length;
     // Every read goes back to the live DOM: `refresh()` rebuilds the rows, so a
     // captured node would report what the panel used to say.
     const rowFor = (slot) => Array.from(document.querySelectorAll(".assembly-slot")).find(
@@ -1912,24 +2395,30 @@
                    "LeftArm", "RightArm", "LeftForeArm", "RightForeArm", "LeftHand",
                    "RightHand"];
     const filled = slots.filter((slot) => valueOf(slot)).length;
-    const opened = count === 22 && filled >= 18;
+    const opened = count >= 22 && filled >= 18;
 
-    // Arm the toe slot (usually empty on a rig without toes) and pick a bone for it.
+    // Fill the toe slot (usually empty on a rig without toes) through the joint on the figure,
+    // which is what opens that slot's bone menu; the menu is the only name list there is now.
     let assigned = null;
-    const search = document.getElementById("assembly-search");
     const save = document.getElementById("assembly-save");
     const toeRow = rowFor("LeftToeBase");
-    if (toeRow && search) {
-      toeRow.click();
-      search.value = "jnt_";
-      search.dispatchEvent(new Event("input", {bubbles: true}));
+    const figure = document.getElementById("assembly-target");
+    if (toeRow && figure && RGB.Assembly.targets()) {
+      const segment = RGB.Assembly.targets().find((one) => one.slot === "LeftToeBase");
+      if (segment) {
+        const box = figure.getBoundingClientRect();
+        figure.dispatchEvent(new MouseEvent("click", {
+          clientX: box.left + segment.from[0], clientY: box.top + segment.from[1],
+          bubbles: true}));
+      }
       const match = await waitFor(() => {
-        const found = document.querySelector(".assembly-match:not(.empty)");
+        const found = document.querySelector("#assembly-picker .assembly-picker-bone");
         return found || null;
       });
       if (match) {
+        const wanted = match.textContent;
         match.click();
-        assigned = valueOf("LeftToeBase");
+        assigned = valueOf("LeftToeBase") === wanted ? wanted : null;
       }
     }
     const dirty = Boolean(save && !save.disabled);
@@ -1958,18 +2447,16 @@
 
     // The character take: the panel poses the rig from the project's motion, and turning the
     // hand-alignment box re-targets it. A user sees that on the drawing; the receipt is what
-    // the drawing is built from, so that is what this reads.
+    // the drawing is built from, so that is what this reads. There is no generate button any
+    // more — the panel rebuilds the take by itself — so the box is the whole gesture.
     let takeOk = false;
     let takeLabel = "missing";
-    const takeButton = document.getElementById("assembly-take");
     const alignBox = document.getElementById("assembly-align");
-    if (takeButton && alignBox) {
+    if (alignBox) {
       const runs = [];
       for (const want of [false, true]) {
         alignBox.checked = want;
         alignBox.dispatchEvent(new Event("change", {bubbles: true}));
-        // With no take on disk the box only records the choice, so the first pass must ask.
-        if (want === false) takeButton.click();
         const take = await waitFor(() => {
           const state = RGB.Assembly.state();
           return state.take && state.take.receipt && state.take.receipt.align_hands === want
@@ -2753,8 +3240,18 @@
     else if (initial && selftest === "flow") await flowSelftest(query);
   }
 
+  // The assembly panel rebuilds a character's take whenever its map changes; when that
+  // character is the one the viewport is showing, its animation and baked surface were just
+  // rewritten under it and the selection is re-run.
+  async function reloadCharacter(id) {
+    const select = document.getElementById("select-character");
+    if (!select || !id || select.value !== id) return;
+    await selectCharacter(id);
+  }
+
   window.RGB.App = {
     openProject,
+    reloadCharacter,
     refreshProject,
     startJob,
     openProjectDialog,

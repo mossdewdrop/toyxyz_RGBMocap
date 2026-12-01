@@ -52,6 +52,7 @@
             <span id="clip-name" class="panel-note clip-name"></span>
             <span id="clip-fps" class="panel-note" data-i18n="movie.fpsNone">No clip loaded</span>
             <label class="check"><input id="toggle-overlays" type="checkbox" checked><span data-i18n="movie.overlays">Overlays</span></label>
+            <label class="check" id="label-face" hidden><input id="toggle-face" type="checkbox" checked><span data-i18n="movie.faceMesh">Face mesh</span></label>
           </header>
           <div class="clip-body">
             <aside class="people-strip">
@@ -79,6 +80,7 @@
           <header class="panel-head">
             <span class="panel-title" data-i18n="viewport.title">3D Viewport</span>
             <label class="check"><input id="toggle-bones" type="checkbox" checked><span data-i18n="viewport.boneOverlay">Bone Overlay</span></label>
+            <label class="check" id="label-face-view" hidden><input id="toggle-face-view" type="checkbox"><span data-i18n="viewport.face">Face</span></label>
             <select id="view-combo" class="compact">
               <option value="perspective" data-i18n="viewport.perspective">Perspective</option>
               <option value="front" data-i18n="viewport.front">Front</option>
@@ -90,6 +92,9 @@
               <option value="camera" data-i18n="viewport.cameraPreview" data-i18n-note="note.cameraPreview" disabled>Camera Preview</option>
             </select>
             <button id="action-frame-all" class="button small" data-i18n="viewport.frameAll">Frame All</button>
+            <select id="select-character" class="compact" data-i18n-note="note.viewportCharacter">
+              <option value="" data-i18n="viewport.characterNone">No character</option>
+            </select>
           </header>
           <div class="viewport-stage">
             <canvas id="stage"></canvas>
@@ -104,6 +109,7 @@
             <label class="check" data-i18n-note="note.viewportName"><input id="toggle-names" type="checkbox" checked><span data-i18n="viewport.name">Name</span></label>
             <label class="check" data-i18n-note="note.cameraOverlay"><input id="toggle-camera" type="checkbox"><span data-i18n="viewport.camera">Cameras</span></label>
             <label class="check" data-i18n-note="note.viewportFollow"><input id="toggle-follow" type="checkbox" checked><span data-i18n="viewport.follow">Follow Actor</span></label>
+            <label class="check" id="label-hide-unmapped" hidden><input id="toggle-hide-unmapped" type="checkbox"><span data-i18n="viewport.hideUnmapped">Only mapped bones</span></label>
           </footer>
         </section>
       </div>
@@ -136,6 +142,7 @@
           <span id="timeline-clip" class="panel-note" data-i18n="timeline.clipNone">Clip: no video</span>
           <button id="action-reset-locks" class="button small" data-i18n="timeline.resetLocks">Reset Locks</button>
           <button id="action-tl-frame-all" class="button small" data-i18n="timeline.frameAll">Frame All</button>
+          <button id="action-tl-frame-take" class="button small" data-i18n="timeline.frameTake">Frame Take</button>
           <button id="action-reset-trim" class="button small" data-i18n="timeline.resetTrim">Reset Trim</button>
         </footer>
       </section>
@@ -168,6 +175,7 @@
         <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.gpuCrop">GPU Hand Crops</span></label>
         <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.handStride">4-Frame Hand Sampling</span></label>
         <label class="check"><input type="checkbox" id="toggle-hamer" checked><span data-i18n="sidebar.hamer">HaMeR Finger Refinement</span></label>
+        <label class="check" data-i18n-note="note.faceTrack"><input type="checkbox" id="toggle-face-track" checked><span data-i18n="sidebar.faceTrack">Face Tracking</span></label>
         <label class="side-row"><span data-i18n="sidebar.cameraSampling">Camera / Sampling</span>
           <select id="flow-sampling" class="wide">
             <option value="0" data-i18n="sampling.auto">Moving / Unknown - Auto</option>
@@ -253,6 +261,7 @@
   <div id="dialogs" class="dialogs"></div>
 
   <script src="bvh.js"></script>
+  <script src="face_mesh.js"></script>
   <script src="diag.js"></script>
   <script src="i18n.js"></script>
   <script src="lang/en.js"></script>

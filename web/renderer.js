@@ -42,6 +42,9 @@ RGB.StageRenderer = function (canvas, options) {
     arrow: [0x66 / 255, 0xba / 255, 1.0],
     boneFill: [0.40, 0.64, 0.70],
     boneEdge: [0.36, 0.88, 1.00],
+    // The imported character's own skeleton and surface, so they read apart from the motion's.
+    characterBone: [0.94, 0.71, 0.42],
+    characterBody: [0.76, 0.72, 0.68],
     floor: [0xe8 / 255, 0xb6 / 255, 0x6b / 255],
     camera: [0x8f / 255, 0xa6 / 255, 0xc4 / 255],
     floorLine: [0x9c / 255, 0x80 / 255, 0x58 / 255],
@@ -192,13 +195,23 @@ RGB.StageRenderer = function (canvas, options) {
     view: "perspective",
     autoFit: true,
     overlays: {grid: true, bones: true, correctionFloor: false, motionPath: true,
-               locks: true, names: true, camera: false, followActor: true},
+               locks: true, names: true, camera: false, followActor: true, face: false},
+    // The face stage's tracked mesh, laid over the head when `overlays.face` is on.
+    faceTrack: null,
+    faceScreen: null,
     center: [0, 0.9, 0],
     span: 2.2,
     bodyHeight: 1.7,
     pan: [0, 0, 0],
     orbit: {yaw: -2.76, pitch: 0.2, distance: 3.2},
     others: [],
+    // A character imported into this project, posed by its retargeted take: `{name, parsed}`.
+    // Drawn beside the motion rather than instead of it — the point of looking at it is to see
+    // what the retarget did to the rig the motion was mapped onto.
+    character: null,
+    // A rig carries most of its bones as helpers; with this on, the character's overlay keeps
+    // only the bones a slot was mapped to.
+    hideUnmapped: false,
     actorBadges: [],
     cameras: null,
     cameraFrustums: 0,
@@ -661,6 +674,58 @@ RGB.StageRenderer = function (canvas, options) {
     };
   }
 
+  // The tracked face, laid on the head: the face stage's landmarks are 2-D in clip pixels while
+  // the head is a point and a direction in this scene, so the mesh is placed on the head's own
+  // plane and turns with it. It shows the tracked expression on the model — a display of the
+  // track, not a reconstruction of the head's surface.
+  const FACE_STRIDE = 478 * 3;
+
+  function facePointsOnHead(parsed, joints, frame) {
+    const track = state.faceTrack;
+    if (!track || !track.points) return null;
+    const frames = Math.floor(track.points.length / FACE_STRIDE);
+    if (frame < 0 || frame >= frames) return null;
+    const rig = avatarRig(parsed);
+    const head = rig.head >= 0 ? joints[rig.head] : null;
+    const neck = rig.neck >= 0 ? joints[rig.neck] : null;
+    if (!head || !neck) return null;
+    let up = normalize(sub(head, neck));
+    if (lengthOf(sub(head, neck)) < 1e-5) up = [0, 1, 0];
+    const { basis } = camera();
+    let right = sub(basis[0], scale(up, dot(basis[0], up)));
+    if (lengthOf(right) < 1e-4) right = cross(up, basis[2]);
+    right = normalize(right);
+    const front = normalize(cross(right, up));
+    const points = track.points;
+    const base = frame * FACE_STRIDE;
+    let lowX = Infinity, highX = -Infinity, lowY = Infinity, highY = -Infinity;
+    for (let index = 0; index < 478; index += 1) {
+      const x = points[base + index * 3];
+      const y = points[base + index * 3 + 1];
+      if (x < lowX) lowX = x;
+      if (x > highX) highX = x;
+      if (y < lowY) lowY = y;
+      if (y > highY) highY = y;
+    }
+    const height = Math.max(1e-3, highY - lowY);
+    // The head joint sits at the base of the skull, so the face's centre is a third of a head
+    // above it and the mesh is about four fifths of a head tall. Head size comes from the body's
+    // own height (a head is ~0.145 of it), not from the bone length — the Head bone is short and
+    // would give a face a third of its real size.
+    const headSize = Math.max(0.12, (state.bodyHeight || 1.7) * 0.145);
+    const k = (0.72 * headSize) / height;
+    const centre = add(head, scale(up, 0.42 * headSize));
+    const out = [];
+    for (let index = 0; index < 478; index += 1) {
+      const x = points[base + index * 3] - (lowX + highX) * 0.5;
+      const y = points[base + index * 3 + 1] - (lowY + highY) * 0.5;
+      const z = points[base + index * 3 + 2];
+      out.push(add(centre, add(scale(right, x * k),
+                  add(scale(up, -y * k), scale(front, -z * k * 0.5)))));
+    }
+    return out;
+  }
+
   function pushAvatarBox(from, to, width, depth) {
     const delta = sub(to, from);
     const size = lengthOf(delta);
@@ -982,13 +1047,16 @@ RGB.StageRenderer = function (canvas, options) {
     return tailWorld;
   }
 
-  function buildBones(parsed, world, joints) {
+  function buildBones(parsed, world, joints, keep) {
     const children = parsed.joints.map(() => []);
     for (let joint = 0; joint < parsed.joints.length; joint += 1) {
       const parent = parsed.joints[joint].parent;
       if (parent >= 0) children[parent].push(joint);
     }
     for (let joint = 0; joint < parsed.joints.length; joint += 1) {
+      // A rig carries most of its bones as helpers — hair, cloth rings, IK targets. `keep`
+      // is what lets the character's overlay show only the bones a slot was mapped to.
+      if (keep && !keep(joint)) continue;
       const definition = parsed.joints[joint];
       let delta;
       if (children[joint].length) {
@@ -1082,6 +1150,289 @@ RGB.StageRenderer = function (canvas, options) {
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.depthFunc(gl.LESS);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+    gl.drawArrays(gl.TRIANGLES, 0, data.length / 6);
+    state.surfaceBufferCount = data.length / 6;
+    return true;
+  }
+
+  // The take's channels are rest-relative — `retarget_rig` writes `delta = pose · rest⁻¹`
+  // per bone — so the world delta of a bone is the channel rotations accumulated down the
+  // tree, and skinning is that delta applied to the bind mesh. Treating the channels as
+  // absolute local rotations, as a stock BVH reader does, is what made the character's legs
+  // bend 90 degrees while its skeleton stood straight.
+  function deltaWorld(parsed, frameIndex) {
+    const row = parsed.frames[frameIndex] || [];
+    const delta = [];
+    let cursor = 0;
+    for (let joint = 0; joint < parsed.joints.length; joint += 1) {
+      const definition = parsed.joints[joint];
+      let local = view.identity();
+      const position = [0, 0, 0];
+      for (const channel of definition.channels) {
+        const value = row[cursor];
+        cursor += 1;
+        if (channel === "Xposition") position[0] = value;
+        else if (channel === "Yposition") position[1] = value;
+        else if (channel === "Zposition") position[2] = value;
+        else local = view.multiply(local, view.rotation(
+          channel[0] === "X" ? 0 : channel[0] === "Y" ? 1 : 2, (value * Math.PI) / 180));
+      }
+      if (definition.parent < 0) {
+        // The root's own rest is the origin, so its delta is the channel rotation plus the
+        // travel the take put there.
+        delta[joint] = view.multiply(view.translation(position[0], position[1], position[2]),
+                                     local);
+      } else {
+        delta[joint] = view.multiply(delta[definition.parent], local);
+      }
+    }
+    return delta;
+  }
+
+  // The lowest point of a frame of baked geometry: what "standing on the floor" means to the
+  // eye. The joint positions only approximate it — a sole sits a few centimetres below its
+  // ankle — and anchoring the character on joints left it sunk into the floor.
+  function lowestVertex(positions) {
+    let low = Infinity;
+    for (let index = 1; index < positions.length; index += 3)
+      if (positions[index] < low) low = positions[index];
+    return low;
+  }
+
+  function characterSole(character) {
+    const baked = character.baked;
+    if (!baked || !baked.data) return null;
+    if (baked.lowFrame !== baked.frame) {
+      baked.low = lowestVertex(baked.data);
+      baked.lowFrame = baked.frame;
+    }
+    return baked.low;
+  }
+
+  function bodySole() {
+    const surface = state.surface;
+    if (!surface || !surface.vertices || !surface.metadata) return null;
+    const frame = Math.min(state.frame, surface.metadata.frames - 1);
+    if (surface.lowFrame !== frame) {
+      const count = surface.metadata.vertex_count;
+      const base = frame * count * 3;
+      let low = Infinity;
+      for (let vertex = 0; vertex < count; vertex += 1) {
+        const value = surface.vertices[base + vertex * 3 + 1];
+        if (value < low) low = value;
+      }
+      surface.low = low;
+      surface.lowFrame = frame;
+    }
+    return surface.low;
+  }
+
+  // --- the character's own surface -------------------------------------------
+  // The descriptor's skinned geometry, deformed by the take's joint matrices — the data the
+  // export stage reads, missing only the textures. Positions are in the armature's bind space,
+  // which is the space the take's joints are in, so the pose applies without a fit.
+  function buildCharacterSurface(character, frame, shift) {
+    const rig = character.rig;
+    if (!rig || !rig.meshes.length) return null;
+    if (character.surfaceFrame === frame && character.surface) return character.surface;
+    const world = view.poseAt(character.parsed,
+                              Math.min(frame, character.parsed.frames.length - 1));
+    // A skin matrix here is the take's world delta applied about the bone's bind position.
+    // The take stores its channels as deltas from the rest pose (`retarget_rig` writes
+    // `pose · rest⁻¹`), so a bone's posed rotation is the bind rotation turned by that delta:
+    //     q = pose + R · C · (p − rest)
+    // where C maps the descriptor's Z-up into the BVH's Y-up — (x, y, z) → (x, z, −y) — and
+    // `rest` is the bone's own bind position. Verified against the take itself: applying this
+    // to a bone's child put the child exactly where the take puts it, for all 98 chains.
+    const rest = rig.restPositions;
+    const bones = rest.length / 3;
+    const skin = new Float32Array(bones * 12);
+    for (let bone = 0; bone < bones; bone += 1) {
+      const w = world[Math.min(bone, world.length - 1)] || world[0];
+      const at = bone * 12;
+      // R · C, column by column: C's first column is x, its second is −z, its third is y.
+      skin[at] = w[0];
+      skin[at + 1] = -w[2];
+      skin[at + 2] = w[1];
+      skin[at + 4] = w[4];
+      skin[at + 5] = -w[6];
+      skin[at + 6] = w[5];
+      skin[at + 8] = w[8];
+      skin[at + 9] = -w[10];
+      skin[at + 10] = w[9];
+      // The translation carries pose − M · rest, so the bone's own bind point lands on it.
+      const rx = rest[bone * 3];
+      const ry = rest[bone * 3 + 1];
+      const rz = rest[bone * 3 + 2];
+      skin[at + 3] = w[3] - (skin[at] * rx + skin[at + 1] * ry + skin[at + 2] * rz);
+      skin[at + 7] = w[7] - (skin[at + 4] * rx + skin[at + 5] * ry + skin[at + 6] * rz);
+      skin[at + 11] = w[11] - (skin[at + 8] * rx + skin[at + 9] * ry + skin[at + 10] * rz);
+    }
+    const pieces = [];
+    let triangles = 0;
+    for (const mesh of rig.meshes) {
+      const count = mesh.positions.length / 3;
+      const placed = new Float32Array(count * 3);
+      const entries = mesh.weights.length;
+      for (let entry = 0; entry < entries; entry += 1) {
+        const weight = mesh.weights[entry];
+        if (!(weight > 0)) continue;
+        const vertex = mesh.pairs[entry * 2];
+        const bone = mesh.pairs[entry * 2 + 1];
+        const at = bone * 12;
+        const x = mesh.positions[vertex * 3];
+        const y = mesh.positions[vertex * 3 + 1];
+        const z = mesh.positions[vertex * 3 + 2];
+        placed[vertex * 3] += weight * (skin[at] * x + skin[at + 1] * y + skin[at + 2] * z +
+                                        skin[at + 3]);
+        placed[vertex * 3 + 1] += weight * (skin[at + 4] * x + skin[at + 5] * y +
+                                            skin[at + 6] * z + skin[at + 7]);
+        placed[vertex * 3 + 2] += weight * (skin[at + 8] * x + skin[at + 9] * y +
+                                            skin[at + 10] * z + skin[at + 11]);
+      }
+      pieces.push({placed, indices: mesh.indices});
+      triangles += mesh.indices.length / 3;
+    }
+    const data = new Float32Array(triangles * 3 * 6);
+    let cursor = 0;
+    for (const piece of pieces) {
+      const placed = piece.placed;
+      const faces = piece.indices;
+      const normals = new Float32Array(placed.length);
+      for (let face = 0; face + 2 < faces.length; face += 3) {
+        const a = faces[face] * 3;
+        const b = faces[face + 1] * 3;
+        const c = faces[face + 2] * 3;
+        const ux = placed[b] - placed[a];
+        const uy = placed[b + 1] - placed[a + 1];
+        const uz = placed[b + 2] - placed[a + 2];
+        const vx = placed[c] - placed[a];
+        const vy = placed[c + 1] - placed[a + 1];
+        const vz = placed[c + 2] - placed[a + 2];
+        const nx = uy * vz - uz * vy;
+        const ny = uz * vx - ux * vz;
+        const nz = ux * vy - uy * vx;
+        for (const vertex of [a, b, c]) {
+          normals[vertex] += nx;
+          normals[vertex + 1] += ny;
+          normals[vertex + 2] += nz;
+        }
+      }
+      for (let face = 0; face < faces.length; face += 1) {
+        const vertex = faces[face] * 3;
+        data[cursor] = placed[vertex] + shift[0];
+        data[cursor + 1] = placed[vertex + 1] + shift[1];
+        data[cursor + 2] = placed[vertex + 2] + shift[2];
+        const nx = normals[vertex];
+        const ny = normals[vertex + 1];
+        const nz = normals[vertex + 2];
+        const length = Math.hypot(nx, ny, nz) || 1;
+        data[cursor + 3] = nx / length;
+        data[cursor + 4] = ny / length;
+        data[cursor + 5] = nz / length;
+        cursor += 6;
+      }
+    }
+    character.surface = data;
+    character.surfaceFrame = frame;
+    return data;
+  }
+
+  function drawCharacterSurface(mvp, character, frame, shift) {
+    const data = buildCharacterSurface(character, frame, shift);
+    if (!data || !data.length) return false;
+    gl.useProgram(lit.program);
+    gl.uniformMatrix4fv(lit.un.uMvp, false, new Float32Array(mvp));
+    gl.uniform3fv(lit.un.uColor, new Float32Array(COLOURS.characterBody));
+    gl.bindBuffer(gl.ARRAY_BUFFER, litBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(lit.at.aPosition);
+    gl.vertexAttribPointer(lit.at.aPosition, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(lit.at.aNormal);
+    gl.vertexAttribPointer(lit.at.aNormal, 3, gl.FLOAT, false, 24, 12);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    // No culling, exactly like the body's pass: an imported mesh has no guaranteed winding,
+    // and a skirt or a sleeve drawn inside-out is a hole rather than a surface.
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+    gl.drawArrays(gl.TRIANGLES, 0, data.length / 6);
+    state.surfaceBufferCount = data.length / 6;
+    return true;
+  }
+
+  // A frame of the character's baked surface, turned into triangles with normals. The file
+  // holds positions only, like the body's, so the normals are rebuilt here the same way.
+  function buildCharacterBaked(character, shift) {
+    const baked = character.baked;
+    if (!baked || !baked.data || !character.mesh) return null;
+    // Keyed by the frame number: the page hands over a view into the whole surface, and
+    // scrubbing back over a frame should not rebuild thirty thousand normals again.
+    const cache = character.litCache || (character.litCache = new Map());
+    const cached = cache.get(baked.frame);
+    if (cached) return cached;
+    const vertices = baked.data;
+    const faces = character.mesh.faces;
+    const normals = new Float32Array(vertices.length);
+    for (let face = 0; face + 2 < faces.length; face += 3) {
+      const a = faces[face] * 3;
+      const b = faces[face + 1] * 3;
+      const c = faces[face + 2] * 3;
+      const ux = vertices[b] - vertices[a];
+      const uy = vertices[b + 1] - vertices[a + 1];
+      const uz = vertices[b + 2] - vertices[a + 2];
+      const vx = vertices[c] - vertices[a];
+      const vy = vertices[c + 1] - vertices[a + 1];
+      const vz = vertices[c + 2] - vertices[a + 2];
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      for (const vertex of [a, b, c]) {
+        normals[vertex] += nx;
+        normals[vertex + 1] += ny;
+        normals[vertex + 2] += nz;
+      }
+    }
+    const data = new Float32Array(faces.length * 6);
+    for (let index = 0; index < faces.length; index += 1) {
+      const vertex = faces[index] * 3;
+      const offset = index * 6;
+      data[offset] = vertices[vertex] + shift[0];
+      data[offset + 1] = vertices[vertex + 1] + shift[1];
+      data[offset + 2] = vertices[vertex + 2] + shift[2];
+      const nx = normals[vertex];
+      const ny = normals[vertex + 1];
+      const nz = normals[vertex + 2];
+      const length = Math.hypot(nx, ny, nz) || 1;
+      data[offset + 3] = nx / length;
+      data[offset + 4] = ny / length;
+      data[offset + 5] = nz / length;
+    }
+    cache.set(baked.frame, data);
+    while (cache.size > 8) cache.delete(cache.keys().next().value);
+    return data;
+  }
+
+  function drawCharacterBaked(mvp, character, shift) {
+    const data = buildCharacterBaked(character, shift);
+    if (!data || !data.length) return false;
+    gl.useProgram(lit.program);
+    gl.uniformMatrix4fv(lit.un.uMvp, false, new Float32Array(mvp));
+    gl.uniform3fv(lit.un.uColor, new Float32Array(COLOURS.characterBody));
+    gl.bindBuffer(gl.ARRAY_BUFFER, litBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(lit.at.aPosition);
+    gl.vertexAttribPointer(lit.at.aPosition, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(lit.at.aNormal);
+    gl.vertexAttribPointer(lit.at.aNormal, 3, gl.FLOAT, false, 24, 12);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    // No culling, exactly like the body's pass: an imported mesh has no guaranteed winding,
+    // and a skirt or a sleeve drawn inside-out is a hole rather than a surface.
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
     gl.drawArrays(gl.TRIANGLES, 0, data.length / 6);
@@ -1286,7 +1637,34 @@ RGB.StageRenderer = function (canvas, options) {
         drawBadge(context, badge.name,
                   badge.joints.slice(0, 22).concat([badge.joints[0]]));
     }
+    if (state.faceScreen) drawFaceScreen(context);
     drawGizmo(context);
+  }
+
+  // The tracked face on the head: the contour sets solid, the rest of the 478 points as a
+  // sparse dot cloud, so the expression reads without turning the head into a green mask.
+  function drawFaceScreen(context) {
+    const screen = state.faceScreen;
+    const mesh = window.RGB && window.RGB.FaceMesh;
+    if (!screen || !mesh) return;
+    const contours = mesh.contours;
+    context.strokeStyle = "rgba(198, 255, 216, 0.95)";
+    context.lineWidth = 1.3;
+    context.beginPath();
+    for (let pair = 0; pair < contours.length; pair += 2) {
+      const a = screen[contours[pair]];
+      const b = screen[contours[pair + 1]];
+      if (!a || !b || a[2] <= 0 || b[2] <= 0) continue;
+      context.moveTo(a[0], a[1]);
+      context.lineTo(b[0], b[1]);
+    }
+    context.stroke();
+    context.fillStyle = "rgba(120, 255, 170, 0.55)";
+    for (let index = 0; index < screen.length; index += 6) {
+      const point = screen[index];
+      if (!point || point[2] <= 0) continue;
+      context.fillRect(point[0] - 1, point[1] - 1, 2, 2);
+    }
   }
 
   // --- the frame -------------------------------------------------------------
@@ -1312,12 +1690,22 @@ RGB.StageRenderer = function (canvas, options) {
       const frame = Math.min(state.frame, parsed.frames.length - 1);
       world = view.poseAt(parsed, frame);
       joints = world.map((matrix) => view.position(matrix));
+      // The face overlay is projected here, where the posed head is at hand; `drawOverlay`
+      // then only strokes it.
+      const faceWorld = state.overlays.face ? facePointsOnHead(parsed, joints, frame) : null;
+      state.faceScreen = faceWorld ? project(faceWorld) : null;
+    } else {
+      state.faceScreen = null;
     }
 
     // Every checked actor is posed for this frame; the active one also owns the
     // HUD, the contact discs and the facing arrow.
     const actors = [];
-    if (parsed && parsed.frames.length)
+    // A selected character stands in for the motion's body: the body and its skeleton are the
+    // default model, and showing them under the character is what makes the pair unreadable.
+    const hasCharacter = Boolean(state.character && state.character.parsed &&
+                                 state.character.parsed.frames.length);
+    if (parsed && parsed.frames.length && !hasCharacter)
       actors.push({parsed, world, joints, surface: state.surface, colour: state.bodyColor,
                    primary: true});
     for (const other of state.others) {
@@ -1329,6 +1717,59 @@ RGB.StageRenderer = function (canvas, options) {
                    joints: otherWorld.map((matrix) => view.position(matrix)),
                    surface: other.surface, colour: other.colour || [0.71, 0.71, 0.71],
                    name: other.name, slot: other.slot, primary: false});
+    }
+    // The imported character's retargeted take. `retarget_rig` writes one frame per motion
+    // frame, so the scene's frame indexes it directly; the clamp keeps an older take (a
+    // different length) from running off its end.
+    //
+    // The take scales the root's travel by the leg-length ratio, the reference's rule, so its
+    // path is shorter than the source's and the character would walk a metre behind the person
+    // it came from. The preview anchors the character's root on the actor's: the pose, and the
+    // motion inside it, are the take's; only the starting point is borrowed. The exported file
+    // is untouched by this.
+    if (state.character && state.character.parsed && state.character.parsed.frames.length) {
+      const characterParsed = state.character.parsed;
+      const characterFrame = Math.min(state.frame, characterParsed.frames.length - 1);
+      const characterWorld = view.poseAt(characterParsed, characterFrame);
+      const characterRoot = view.position(characterWorld[0]);
+      // Horizontally the character is anchored over the actor's root; vertically it stands on
+      // the same floor, which is where the two rigs differ in origin (the character's root is
+      // at its floor, the motion's is the pelvis).
+      const shift = [0, 0, 0];
+      let characterLow = Infinity;
+      for (const matrix of characterWorld) characterLow = Math.min(characterLow,
+                                                                  view.position(matrix)[1]);
+      if (joints && joints.length) {
+        const anchor = joints[0];
+        let motionLow = Infinity;
+        for (const point of joints) motionLow = Math.min(motionLow, point[1]);
+        shift[0] = anchor[0] - characterRoot[0];
+        shift[2] = anchor[2] - characterRoot[2];
+        // The soles set the height, not the ankles: the body's own surface and the character's
+        // baked one are both in hand, and comparing them puts the character on the same floor
+        // as the body instead of two or three centimetres into it.
+        const characterLowVertex = characterSole(state.character);
+        const bodyLowVertex = bodySole();
+        shift[1] = characterLowVertex !== null && bodyLowVertex !== null
+          ? bodyLowVertex - characterLowVertex
+          : motionLow - characterLow;
+      }
+      const placed = characterWorld.map((matrix) => {
+        const moved = matrix.slice();
+        moved[3] += shift[0];
+        moved[7] += shift[1];
+        moved[11] += shift[2];
+        return moved;
+      });
+      const mapped = state.character.mapped;
+      const keep = state.hideUnmapped && mapped && mapped.size
+        ? (joint) => mapped.has(characterParsed.joints[joint].name)
+        : null;
+      state.characterShift = shift;
+      actors.push({parsed: characterParsed, world: placed,
+                   joints: placed.map((matrix) => view.position(matrix)),
+                   surface: null, colour: COLOURS.characterBone, keep,
+                   name: state.character.name, primary: false, character: true});
     }
 
     // Everything under the actor is painted first, like the original's painter
@@ -1371,6 +1812,19 @@ RGB.StageRenderer = function (canvas, options) {
       const drawn = drawMeshFor(mvp, actor.surface, actor.colour);
       if (drawn && actor.primary) state.meshPresented = true;
     }
+    // The character's own skinning, drawn after the motion's surfaces: it is the model the
+    // operator selected, so it has to win the depth test against anything left behind.
+    // The character's surface. A bake beside the take is streamed a frame at a time — the
+    // same shape the body's vertices come in — and only a character without one is skinned
+    // here, which costs about 45 ms a frame.
+    if (hasCharacter && state.character.baked && state.character.baked.data) {
+      drawCharacterBaked(mvp, state.character, state.characterShift || [0, 0, 0]);
+      state.meshPresented = true;
+    } else if (hasCharacter && state.character.rig) {
+      drawCharacterSurface(mvp, state.character, state.frame,
+                           state.characterShift || [0, 0, 0]);
+      state.meshPresented = true;
+    }
     // Every visible actor keeps its name above the mesh, like the reference.
     state.actorBadges = actors.map((actor) => ({
       name: actor.primary ? state.actorName : actor.name,
@@ -1379,7 +1833,7 @@ RGB.StageRenderer = function (canvas, options) {
     // No exported surface: the reference showed a posed cuboid rig instead of an
     // empty viewport, so the motion is still readable.
     state.avatarBoxes = 0;
-    if (!state.meshPresented && parsed && parsed.frames.length && joints) {
+    if (!state.meshPresented && !hasCharacter && parsed && parsed.frames.length && joints) {
       const rig = avatarRig(parsed);
       const groups = [[], [], []];
       buildAvatarBoxes(rig, joints, groups);
@@ -1403,29 +1857,37 @@ RGB.StageRenderer = function (canvas, options) {
       }
     }
     if (state.overlays.bones && actors.length) {
-      resetSinks();
-      gl.useProgram(lit.program);
-      gl.uniformMatrix4fv(lit.un.uMvp, false, new Float32Array(mvp));
-      gl.uniform3fv(lit.un.uColor, new Float32Array(COLOURS.boneFill));
-      for (const actor of actors) buildBones(actor.parsed, actor.world, actor.joints);
-      gl.clear(gl.DEPTH_BUFFER_BIT);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthMask(true);
-      gl.depthFunc(gl.LESS);
-      gl.disable(gl.CULL_FACE);
-      gl.disable(gl.BLEND);
-      state.boneCount = litSink.positions.length / 3;
-      // The original offsets the bone faces so their edges never z-fight.
-      gl.enable(gl.POLYGON_OFFSET_FILL);
-      gl.polygonOffset(1, 1);
-      drawLit(litSink.positions.length / 3);
-      gl.disable(gl.POLYGON_OFFSET_FILL);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.useProgram(flat.program);
-      gl.uniformMatrix4fv(flat.un.uMvp, false, new Float32Array(mvp));
-      uploadAndDrawFlat(flat, flatSink.positions.length / 3, gl.TRIANGLES);
-      gl.disable(gl.BLEND);
+      // Two passes: the motion's own skeleton in its colour, the imported character's in its
+      // own, so a rig that lands twisted is visible as a rig and not as noise.
+      const paintBones = (list, colour) => {
+        if (!list.length) return;
+        resetSinks();
+        gl.useProgram(lit.program);
+        gl.uniformMatrix4fv(lit.un.uMvp, false, new Float32Array(mvp));
+        gl.uniform3fv(lit.un.uColor, new Float32Array(colour));
+        for (const actor of list)
+          buildBones(actor.parsed, actor.world, actor.joints, actor.keep);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(true);
+        gl.depthFunc(gl.LESS);
+        gl.disable(gl.CULL_FACE);
+        gl.disable(gl.BLEND);
+        state.boneCount = litSink.positions.length / 3;
+        // The original offsets the bone faces so their edges never z-fight.
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1, 1);
+        drawLit(litSink.positions.length / 3);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.useProgram(flat.program);
+        gl.uniformMatrix4fv(flat.un.uMvp, false, new Float32Array(mvp));
+        uploadAndDrawFlat(flat, flatSink.positions.length / 3, gl.TRIANGLES);
+        gl.disable(gl.BLEND);
+      };
+      paintBones(actors.filter((actor) => !actor.character), COLOURS.boneFill);
+      paintBones(actors.filter((actor) => actor.character), COLOURS.characterBone);
     }
 
     if (joints) state.jointPoints = joints;
@@ -1632,10 +2094,35 @@ RGB.StageRenderer = function (canvas, options) {
       state.others = (list || []).filter((actor) => actor && actor.parsed);
       requestDraw();
     },
+    // The character the project has selected: `{name, parsed, rig, mapped}` — its retargeted
+    // take, the descriptor's skinning and the bone names its map filled — or null to show the
+    // motion alone.
+    setCharacter(character) {
+      state.character = character && character.parsed ? character : null;
+      requestDraw();
+    },
+    character() { return state.character; },
+    setHideUnmapped(on) {
+      state.hideUnmapped = Boolean(on);
+      requestDraw();
+    },
+    // One frame of the character's baked surface as the timeline moves; the page holds the
+    // cache and hands over positions for a frame it has.
+    setCharacterFrame(frame, data) {
+      if (!state.character) return;
+      state.character.baked = {frame, data};
+      requestDraw();
+    },
     setCameras(doc) {
       state.cameras = doc || null;
       requestDraw();
     },
+    // The face stage's tracked mesh (`{points}` of frames x 478 x 3 floats, clip pixels).
+    setFace(track) {
+      state.faceTrack = track || null;
+      requestDraw();
+    },
+    hasFace() { return Boolean(state.faceTrack); },
     setContacts(doc) {
       state.contacts = doc || null;
       requestDraw();
