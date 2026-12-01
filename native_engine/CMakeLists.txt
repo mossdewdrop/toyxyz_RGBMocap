@@ -256,6 +256,8 @@ add_executable(fbx_probe tools/fbx_probe.cpp src/artifacts.cpp src/mixamo.cpp
 # Skinned surface for the browser preview.
 add_executable(export_mesh tools/export_mesh.cpp src/artifacts.cpp src/smpl.cpp
                src/project.cpp)
+# A character's retargeted take, baked into the same vertex stream.
+add_executable(export_character_mesh tools/export_character_mesh.cpp src/project.cpp)
 
 # --- Motion correction ------------------------------------------------------
 # The Kimodo solver: upstream C++ linked as a static library. The anatomical leg
@@ -335,7 +337,7 @@ set(ENGINE_TARGETS
     detector_service reid_service pose_service sam_service flow_dit_service vggt_service
     hamer_service people_stage flowhmr_project correct_flow export_flow export_mesh
     make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
-    vmd_export face_arkit_export
+    export_character_mesh vmd_export face_arkit_export
     face_track cuda_probe refine_camera)
 set(DEV_TARGETS
     runner attn_probe graph_determinism mhr_test check_artifacts check_smpl
@@ -352,6 +354,12 @@ install(TARGETS ${ENGINE_TARGETS} RUNTIME DESTINATION engine)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/blend_export_scene.py" DESTINATION engine)
 # The character importer writes the rig descriptor the same way: inside Blender.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/rig_import.py" DESTINATION engine)
+# MMD characters arrive as PMX, which only MMD Tools reads; the importer enables it
+# from this folder, so it travels beside the script rather than in a user profile.
+# OpenCC (pure-Python) is what MMD Tools imports for name conversion.
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/character_import/mmd_tools"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/character_import/opencc"
+        DESTINATION engine)
 option(MOCAP_INSTALL_DEV_TOOLS "Install the development probes next to the engine" ON)
 if(MOCAP_INSTALL_DEV_TOOLS)
     install(TARGETS ${DEV_TARGETS} RUNTIME DESTINATION engine)
