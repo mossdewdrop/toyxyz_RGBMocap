@@ -19,6 +19,13 @@ const unsigned char kLinearInterpolation[64] = {
 
 namespace {
 
+// Camera keys interpolate six parameters — X, Y, Z, rotation, distance and field of view —
+// four control-point bytes each. These are the linear values MMD writes for an unshaped key.
+const unsigned char kLinearCameraInterpolation[24] = {
+    20, 20, 107, 107, 20, 20, 107, 107, 20, 20, 107, 107,
+    20, 20, 107, 107, 20, 20, 107, 107, 20, 20, 107, 107,
+};
+
 constexpr size_t kBoneNameBytes = 15;
 constexpr size_t kIkNameBytes = 20;
 constexpr size_t kModelNameBytes = 20;
@@ -133,8 +140,28 @@ bool write(const std::string& path, const File& file, std::string& error) {
         out.f32(static_cast<float>(key.weight));
     }
 
-    // Camera, light and self-shadow: none.
-    out.u32(0);
+    // Camera keys: frame | distance | position[3] | rotation[3] | 24-byte interpolation | fov |
+    // perspective. `position` is the point the camera looks at — MMD puts the eye at
+    // position + distance * forward — and the field of view is whole degrees.
+    out.u32(static_cast<uint32_t>(file.camera_frames.size()));
+    for (const CameraFrame& key : file.camera_frames) {
+        for (const double value : {key.distance, key.eye[0], key.eye[1], key.eye[2],
+                                   key.rotation[0], key.rotation[1], key.rotation[2], key.fov}) {
+            if (!std::isfinite(value)) {
+                error = "camera key at frame " + std::to_string(key.frame) + " is not finite";
+                return false;
+            }
+        }
+        out.u32(key.frame);
+        out.f32(static_cast<float>(key.distance));
+        for (const double value : key.eye) out.f32(static_cast<float>(value));
+        for (const double value : key.rotation) out.f32(static_cast<float>(value));
+        out.raw(std::string(reinterpret_cast<const char*>(kLinearCameraInterpolation), 24));
+        out.u32(static_cast<uint32_t>(std::lround(key.fov)));
+        out.u8(key.perspective ? 1 : 0);
+    }
+
+    // Light and self-shadow: none.
     out.u32(0);
     out.u32(0);
 

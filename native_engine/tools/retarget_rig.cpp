@@ -96,35 +96,6 @@ int axis_of(char letter) {
     return 2;
 }
 
-double length_of_cross(const std::array<double, 3>& first, const std::array<double, 3>& second) {
-    const double x = first[1] * second[2] - first[2] * second[1];
-    const double y = first[2] * second[0] - first[0] * second[2];
-    const double z = first[0] * second[1] - first[1] * second[0];
-    return std::sqrt(x * x + y * y + z * z);
-}
-
-// A right-handed frame from two directions, as columns: `first`, `second` squared up against it,
-// and their cross product. False when the two are (nearly) parallel, which leaves no plane.
-bool frame(const std::array<double, 3>& first, const std::array<double, 3>& second, Mat3& out) {
-    const double along = first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
-    std::array<double, 3> upright{second[0] - along * first[0], second[1] - along * first[1],
-                                  second[2] - along * first[2]};
-    const double length =
-        std::sqrt(upright[0] * upright[0] + upright[1] * upright[1] + upright[2] * upright[2]);
-    if (length < 1e-6) return false;
-    for (double& value : upright) value /= length;
-    const std::array<double, 3> across{
-        first[1] * upright[2] - first[2] * upright[1],
-        first[2] * upright[0] - first[0] * upright[2],
-        first[0] * upright[1] - first[1] * upright[0]};
-    for (int row = 0; row < 3; ++row) {
-        out[static_cast<size_t>(row * 3 + 0)] = first[static_cast<size_t>(row)];
-        out[static_cast<size_t>(row * 3 + 1)] = upright[static_cast<size_t>(row)];
-        out[static_cast<size_t>(row * 3 + 2)] = across[static_cast<size_t>(row)];
-    }
-    return true;
-}
-
 // The channels list an intrinsic order: the first letter's rotation is applied in
 // the joint's own frame, then the next about the new frame, and so on.
 Mat3 matrix_from_order(const std::string& order, const double angles[3]) {
@@ -151,6 +122,17 @@ std::array<double, 3> cross(const std::array<double, 3>& first,
     return {first[1] * second[2] - first[2] * second[1],
             first[2] * second[0] - first[0] * second[2],
             first[0] * second[1] - first[1] * second[0]};
+}
+
+// Small vector helpers the IK below needs and the rest of this file did not.
+double dot_of(const std::array<double, 3>& first, const std::array<double, 3>& second) {
+    return first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
+}
+
+std::array<double, 3> unit_of(const std::array<double, 3>& value) {
+    const double size = length(value);
+    if (!(size > 1e-9)) return {0.0, 1.0, 0.0};
+    return {value[0] / size, value[1] / size, value[2] / size};
 }
 
 // Rodrigues. The calibration multiplies an axis by an already-masked angle, so a zero
@@ -511,16 +493,31 @@ int main(int argc, char** argv) {
     // is measured rather than argued about.
     bool clavicle_calibration = true;
     // Align the hand's and fingers' rest directions before transferring, as the reference's
-    // baseline does for every bone. Off by default: it trades hand *pose* fidelity for fingertip
-    // *placement* (measured on the recorded take: 15.1 deg at the distal knuckle against 10.1,
-    // for 3.5-7.3 cm of fingertip error against 9.6-15.2), and which is wanted is the exporter's
-    // choice, so both are kept.
-    bool align_hands = false;
+    // baseline does for every bone. On by default, because without it a rig whose rest hand
+    // differs from the source's transfers the source's world frame whole: Dedue's mapped
+    // fingers came out 60.0-61.7 degrees off on every segment at every frame, while with the
+    // alignment they track the source's own phalanx deltas exactly (0.0 degrees) and the palm
+    // normal is closer too (24.8 degrees against 44.6). `--no-align-hands` keeps the old
+    // behaviour for a rig whose hand already matches its source.
+    bool align_hands = true;
+    // How the root travels. `reference` is the shipped behaviour and the original's rule —
+    // the source's path scaled by the leg-length ratio — which is what keeps a short character
+    // from striding like a tall one, and also what makes its path differ from the source's.
+    // `exact` copies the source's translation unchanged; `in-place` freezes the horizontal
+    // travel and keeps the height.
+    std::string root_motion = "reference";
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--debug-offsets") == 0) debug_offsets = true;
         else if (std::strcmp(argv[index], "--align-hands") == 0) align_hands = true;
+        else if (std::strcmp(argv[index], "--no-align-hands") == 0) align_hands = false;
+        else if (std::strcmp(argv[index], "--root-motion") == 0 && index + 1 < argc)
+            root_motion = argv[index + 1];
         if (std::strcmp(argv[index], "--no-clavicle-calibration") == 0)
             clavicle_calibration = false;
+    }
+    if (root_motion != "reference" && root_motion != "exact" && root_motion != "in-place") {
+        std::fprintf(stderr, "error: --root-motion takes reference, exact or in-place%c", '\n');
+        return 2;
     }
     if (source_path.empty() || rig_path.empty() || out_path.empty()) {
         std::fprintf(stderr, "usage: retarget_rig --source <motion.bvh> --rig <characters/name> "
@@ -882,6 +879,8 @@ int main(int argc, char** argv) {
         if (counted > 0) target_leg = total / static_cast<double>(counted);
     }
     const double scale = (source_leg > 1e-6 && target_leg > 1e-6) ? target_leg / source_leg : 1.0;
+    const double root_scale = root_motion == "exact" ? 1.0 : scale;
+    const bool root_freezes = root_motion == "in-place";
 
     // Source world rotation per joint, per frame, plus the source root path.
     const int source_count = static_cast<int>(take.joints.size());
@@ -900,7 +899,7 @@ int main(int argc, char** argv) {
     // averaged.
     std::vector<Mat3> rest_align(static_cast<size_t>(target_count), kIdentity);
     int rest_aligned = 0;
-    if (align_hands) {
+    {
         const auto direction = [](const std::array<double, 3>& to, const std::array<double, 3>& from) {
             std::array<double, 3> out{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
             const double length = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
@@ -917,50 +916,101 @@ int main(int argc, char** argv) {
             // one between the two joints those bones stand for.
             const int source_here = source_of_target[static_cast<size_t>(bone)];
             if (source_here < 0) continue;
-            for (const int child : rig.children[static_cast<size_t>(bone)]) {
-                if (!aligned_bone[static_cast<size_t>(child)]) continue;
-                const int source = source_of_target[static_cast<size_t>(child)];
-                if (source < 0 || source == source_here) continue;
-                if (counted == kMostChildren) break;
+            // The hand chain's alignment is the `--align-hands` choice; the body's is not a
+            // choice. Without it a bone is handed the source's world frame whole, and a rig
+            // whose rest pose differs from the source's — Dedue's arms sit 60 degrees lower —
+            // comes out with every arm segment 60 degrees off, at every frame.
+            if (aligned_bone[static_cast<size_t>(bone)] && !align_hands) continue;
+            // A palm is five children and no direction of its own, and one aligned finger is
+            // not enough to place it: the palm stays rolled and the fingers come out splayed
+            // wider than the source's (Dedue measured 35-47 degrees of spread and 23.6 of palm
+            // normal against the source). The palm plane, wrist to index and wrist to pinky,
+            // fixes the whole rotation, so the hand is aligned on both.
+            if (bone == bone_of_slot[20] || bone == bone_of_slot[21]) {
+                const int side = bone == bone_of_slot[20] ? 0 : 1;
+                const auto index_joint = take.by_name.find(
+                    rig_map::kFingerNames[static_cast<size_t>(side * 15 + 3)]);
+                const auto pinky_joint = take.by_name.find(
+                    rig_map::kFingerNames[static_cast<size_t>(side * 15 + 12)]);
+                int mine_index = -1;
+                int mine_pinky = -1;
+                if (index_joint != take.by_name.end() && pinky_joint != take.by_name.end())
+                    for (int other = 0; other < target_count; ++other) {
+                        const int source = source_of_target[static_cast<size_t>(other)];
+                        if (source == index_joint->second) mine_index = other;
+                        if (source == pinky_joint->second) mine_pinky = other;
+                    }
+                if (mine_index >= 0 && mine_pinky >= 0) {
+                    const auto frame = [](const std::array<double, 3>& to_index,
+                                          const std::array<double, 3>& to_pinky) {
+                        const std::array<double, 3> u = unit_of(to_index);
+                        const double along = dot_of(u, to_pinky);
+                        const std::array<double, 3> v =
+                            unit_of(subtract(to_pinky, {u[0] * along, u[1] * along,
+                                                        u[2] * along}));
+                        const std::array<double, 3> w = cross(u, v);
+                        return Mat3{u[0], v[0], w[0], u[1], v[1], w[1], u[2], v[2], w[2]};
+                    };
+                    const Mat3 mine = frame(
+                        subtract(rest[static_cast<size_t>(mine_index)],
+                                 rest[static_cast<size_t>(bone)]),
+                        subtract(rest[static_cast<size_t>(mine_pinky)],
+                                 rest[static_cast<size_t>(bone)]));
+                    const Mat3 theirs = frame(
+                        subtract(source_rest[static_cast<size_t>(index_joint->second)],
+                                 source_rest[static_cast<size_t>(source_here)]),
+                        subtract(source_rest[static_cast<size_t>(pinky_joint->second)],
+                                 source_rest[static_cast<size_t>(source_here)]));
+                    rest_align[static_cast<size_t>(bone)] = multiply(theirs, transpose(mine));
+                    ++rest_aligned;
+                    continue;
+                }
+            }
+            // The segment to align runs to the next *mapped* joint below, not to a direct
+            // child: a rig may put helper joints inside a limb (Dedue: clavicle -> helper ->
+            // upper arm -> helper -> forearm), and passing them over is what left the upper
+            // arm unaligned in the first place.
+            std::vector<int> frontier;
+            for (const int child : rig.children[static_cast<size_t>(bone)])
+                frontier.push_back(child);
+            int nearest = -1;
+            int nearest_count = 0;
+            while (!frontier.empty()) {
+                const int next = frontier.front();
+                frontier.erase(frontier.begin());
+                if (source_of_target[static_cast<size_t>(next)] < 0) {
+                    for (const int child : rig.children[static_cast<size_t>(next)])
+                        frontier.push_back(child);
+                    continue;
+                }
+                if (source_of_target[static_cast<size_t>(next)] == source_here) continue;
+                if (nearest < 0) nearest = next;
+                ++nearest_count;
+            }
+            // A joint with one mapped branch below it has a direction of its own and is
+            // aligned on it. A pelvis or a chest has several — legs and a spine, a neck and
+            // two arms — and picking one of them tilts the whole trunk by the difference
+            // between the rigs' rest geometry (measured: 16 degrees of torso against 0.5 for
+            // the untouched transfer, while the arms went from 60 to 0).
+            const bool hand_chain = aligned_bone[static_cast<size_t>(bone)] != 0;
+            if (!hand_chain && nearest_count > 1) continue;
+            const int chosen = nearest;
+            if (chosen >= 0) {
+                const int source = source_of_target[static_cast<size_t>(chosen)];
                 mine[static_cast<size_t>(counted)] =
-                    direction(rest[static_cast<size_t>(child)], rest[static_cast<size_t>(bone)]);
+                    direction(rest[static_cast<size_t>(chosen)], rest[static_cast<size_t>(bone)]);
                 theirs[static_cast<size_t>(counted)] =
                     direction(source_rest[static_cast<size_t>(source)],
                               source_rest[static_cast<size_t>(source_here)]);
                 ++counted;
             }
             if (counted == 0) continue;
-            if (counted == 1) {
-                mixamo::align(mine[0], theirs[0], rest_align[static_cast<size_t>(bone)].data());
-            } else {
-                // Five fingers fan out of a palm, so a palm has no direction of its own and
-                // averaging the fan throws the angle away. Two of its children give a full
-                // frame: the pair furthest apart conditions it best.
-                int first = 0;
-                int second = 1;
-                double widest = -1.0;
-                for (int a = 0; a < counted; ++a)
-                    for (int b = a + 1; b < counted; ++b) {
-                        const double spread = length_of_cross(mine[static_cast<size_t>(a)],
-                                                             mine[static_cast<size_t>(b)]);
-                        if (spread > widest) {
-                            widest = spread;
-                            first = a;
-                            second = b;
-                        }
-                    }
-                Mat3 from{};
-                Mat3 onto{};
-                if (frame(mine[static_cast<size_t>(first)], mine[static_cast<size_t>(second)], from) &&
-                    frame(theirs[static_cast<size_t>(first)], theirs[static_cast<size_t>(second)],
-                          onto)) {
-                    rest_align[static_cast<size_t>(bone)] = multiply(onto, transpose(from));
-                }
-                else
-                    mixamo::align(mine[static_cast<size_t>(first)],
-                                  theirs[static_cast<size_t>(first)],
-                                  rest_align[static_cast<size_t>(bone)].data());
-            }
+            // One direction per bone: the first is the segment to the joint that *continues*
+            // the chain, which the walk above finds by preferring the descendant mapped to the
+            // source bone's own child. A pelvis has legs and a spine below it, and aligning it
+            // on a leg twisted the torso.
+            mixamo::align(mine[0], theirs[0],
+                          rest_align[static_cast<size_t>(bone)].data());
             ++rest_aligned;
             if (debug_offsets)
                 std::printf("debug: rest-aligned %s over %d child(ren)\n",
@@ -1250,9 +1300,14 @@ int main(int argc, char** argv) {
                     // Anchoring on frame 0 threw that away, so a take whose hips start
                     // 0.10 m below its bind (bent knees) left the character's hips at
                     // their bind height and its feet 0.11 m off the floor.
+                    // Axis 1 is up: `in-place` keeps the height and freezes the other two,
+                    // so the character stays over its own feet and the floor still reads.
+                    const bool frozen = root_freezes && axis != 1;
                     const double value = root_rest[static_cast<size_t>(axis)] +
-                        (root_path[static_cast<size_t>(frame)][static_cast<size_t>(axis)] -
-                         source_root_rest[static_cast<size_t>(axis)]) * scale;
+                        (frozen ? 0.0
+                                : (root_path[static_cast<size_t>(frame)][static_cast<size_t>(axis)] -
+                                   source_root_rest[static_cast<size_t>(axis)]) *
+                                      root_scale);
                     placed[static_cast<size_t>(bone)][static_cast<size_t>(axis)] = value;
                     animation.values[cursor++] = value;
                 }
@@ -1366,6 +1421,12 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The BVH first: it is the take the viewport plays, and an export that fails afterwards
+    // must not cost the operator the animation they asked to see.
+    if (!bvh::write(out_path, skeleton, animation, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
     if (!fbx_path.empty()) {
         take_fbx.frames = std::move(fbx_values);
         if (debug_offsets && target_count > 4)
@@ -1376,10 +1437,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("fbx=%s joints=%d\n", fbx_path.c_str(), target_count);
-    }
-    if (!bvh::write(out_path, skeleton, animation, error)) {
-        std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
     }
     std::printf("retarget: %d frames, %d joints, %d mapped slots, scale %.4f (%s)\n",
                 take.frames, target_count, mapped_slots, scale, out_path.c_str());

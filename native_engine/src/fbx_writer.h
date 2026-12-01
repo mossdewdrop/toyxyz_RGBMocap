@@ -16,6 +16,19 @@ namespace fbx_writer {
 //
 // `frames` holds one 4x4 world transform per frame and joint, row-major: the
 // rotation part is the joint's world frame, the translation is its position.
+// An optional camera written beside the skeleton: the view the motion was filmed with, so an
+// importer gets the shot rather than an empty viewport. `frames` holds one camera-to-world 4x4
+// per frame, row-major, already in the file's scene space (Y-up, and the camera's own -Z
+// forward with +Y up, which is FBX's convention).
+struct Camera {
+    bool present = false;
+    bool animated = false;
+    int count = 0;
+    std::vector<double> frames;                 // count * 16
+    double focal_mm = 35.0;                     // horizontal focal length
+    double film_mm = 36.0;                      // horizontal film width
+};
+
 struct Take {
     std::vector<std::string> names;             // 52 bone names, names[0] == "Hips"
     std::vector<int> parents;                   // 52, parents[0] == -1
@@ -37,6 +50,7 @@ struct Take {
                                       0.0, 0.0, 0.0, 1.0}};
     bool prepend_tpose = false;
     std::string rig_name = "SourceAnimation";
+    Camera camera;
 };
 
 // Writes `path`; returns false with the reason when the take is inconsistent

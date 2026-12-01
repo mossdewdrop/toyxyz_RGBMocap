@@ -141,6 +141,11 @@ def run(name: str, frames: int, stance: bool, rng: np.random.Generator) -> bool:
 
 
 def main() -> int:
+    from mocap.correction import backend_available
+    if not backend_available():
+        # Nothing to diff against on this host: the compiled reference is the Windows build.
+        print("  skipped: the correction reference runtime is only built for Windows")
+        return 0
     rng = np.random.default_rng(97)
     ok = []
     ok.append(run("stance schedule", 36, True, rng))

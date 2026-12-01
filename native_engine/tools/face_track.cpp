@@ -43,7 +43,14 @@ namespace {
 constexpr int kCrop = 256;   // the landmarker's input edge
 // The graph's face-presence output is a logit, not a probability: 0 is the 50% point
 // MediaPipe thresholds on, and a crop without a face sits near -9.
-constexpr float kPresence = 0.0f;
+//
+// It is reported, not used as the gate: on this conversion it never turns positive on real
+// footage — measured -12..-22 on crops whose 478 landmarks sit exactly on the eyes, nose and
+// jaw, against -32 on a wall — so it cannot separate a face from a mannequin either (the
+// recorded take's mannequin scores -16..-26). The detector's score does separate them, and
+// `kDetectorScore` is the measured floor between the two: 0.84-0.99 on the shot below, 0.56-0.69
+// on the mannequin's smooth head.
+constexpr float kDetectorScore = 0.75f;
 
 std::string option(int argc, char** argv, const char* name) {
     for (int index = 1; index + 1 < argc; ++index)
@@ -134,13 +141,36 @@ struct Anchor {
     double size = 0.0;
 };
 
-std::vector<Anchor> face_anchors(bool fixed_size) {
+std::vector<Anchor> face_anchors(bool measured_layout) {
     constexpr double kSize = 128.0;
     constexpr double kMinScale = 0.1484375;
     constexpr double kMaxScale = 0.75;
     constexpr int kLayers = 4;
     constexpr int kStrides[kLayers] = {8, 16, 16, 16};
     std::vector<Anchor> anchors;
+    if (measured_layout) {
+        // The layout solved against a face whose landmark box is known: the tensors' 896 entries
+        // are 16x16 cells with 2 anchors at stride 8, then 8x8 cells with 6 at stride 16, each at
+        // (column*stride, row*stride). Index 776 — the argmax on a real face — is then the cell
+        // holding the face's own centre (64, 80) in the 128-wide crop, and its regressors decode
+        // to that centre. The SSD-style table below, which this stage shipped with, put index 776
+        // at the top of the frame instead: every cropped box sat above the actor's head.
+        for (int layer = 0; layer < 2; ++layer) {
+            const int cells = layer == 0 ? 16 : 8;
+            const int stride = layer == 0 ? 8 : 16;
+            const int repeats = layer == 0 ? 2 : 6;
+            for (int row = 0; row < cells; ++row)
+                for (int column = 0; column < cells; ++column)
+                    for (int repeat = 0; repeat < repeats; ++repeat) {
+                        Anchor anchor;
+                        anchor.x = column * stride;
+                        anchor.y = row * stride;
+                        anchor.size = stride;
+                        anchors.push_back(anchor);
+                    }
+        }
+        return anchors;
+    }
     for (int layer = 0; layer < kLayers; ++layer) {
         const double scale =
             kMinScale + (kMaxScale - kMinScale) * layer / (kLayers - 1);
@@ -151,13 +181,7 @@ std::vector<Anchor> face_anchors(bool fixed_size) {
                     Anchor anchor;
                     anchor.x = (column + 0.5) / cells * kSize;
                     anchor.y = (row + 0.5) / cells * kSize;
-                    // MediaPipe's own face detector sets `fixed_anchor_size`, where every
-                    // anchor is the whole input and the predicted box carries its own
-                    // extent; the SSD-style per-layer size belongs to a generator this graph
-                    // was not converted from. Which one this conversion encodes is
-                    // measurable, and `--detector-anchors` is how — see the C1c note in
-                    // docs/camera-character-and-quality.md.
-                    anchor.size = fixed_size ? kSize : scale * kSize;
+                    anchor.size = scale * kSize;
                     anchors.push_back(anchor);
                 }
             }
@@ -248,8 +272,14 @@ Crop detect_face(Ort::Session& detector, const std::vector<const char*>& outputs
         const float* raw = regressors + index * 16;
         const double centre_x = raw[0] / kInput * anchors[index].size + anchors[index].x;
         const double centre_y = raw[1] / kInput * anchors[index].size + anchors[index].y;
-        const double box_w = raw[2] / kInput * anchors[index].size;
-        const double box_h = raw[3] / kInput * anchors[index].size;
+        // The size regressors are already in pixels of the 128-wide crop, while the centre ones
+        // are in anchor-stride units — measured against a face whose landmark box is known: the
+        // winning anchor 776 sits at (64, 80) and decodes to (63.2, 80.3) with the centre above
+        // (the face is at (64.7, 80.7) in that space), and raw[2] = 51.8 against a 46-71 px face.
+        // Scaling the size by the stride as well, as MediaPipe's own decode does for normalised
+        // anchors, gave a 6 px box: every crop was the body square again.
+        const double box_w = raw[2];
+        const double box_h = raw[3];
         // Back to image pixels, then out to the square the landmarker is shown.
         const double scale = square.side / kInput;
         const double at_x = square.left + centre_x * scale;
@@ -437,7 +467,13 @@ int main(int argc, char** argv) {
     std::vector<float> head(static_cast<size_t>(frames) * 9, 0.0f);
     // Image-space landmarks, written only when asked for: they are what a wrong
     // index or a wrong output layout shows up in first.
-    const std::string landmarks_text = option(argc, argv, "--landmarks-out");
+    // Written beside the parameters by default: the tracked mesh is what the page draws over
+    // the clip, and a stage that only produced 24 numbers per frame could not be checked by eye.
+    const std::string landmarks_override = option(argc, argv, "--landmarks-out");
+    const std::string landmarks_text =
+        landmarks_override.empty()
+            ? (fs::path(out_text).parent_path() / "face_landmarks.npy").generic_string()
+            : landmarks_override;
     std::vector<float> landmark_store(static_cast<size_t>(frames) * face::kLandmarks * 3, 0.0f);
     // The square each frame was read from and the detector's score for it: with the
     // landmarks, this is everything needed to place a disagreement with MediaPipe's own
@@ -474,17 +510,10 @@ int main(int argc, char** argv) {
             ++detected;
             best_detection = std::max(best_detection, found_face.score);
         }
-        // The detector's face box and the reference's own body square are both candidates,
-        // and the landmarker's presence logit picks between them. The box exists because the
-        // reference's task crops to it; the square is there because this stage's detector
-        // decode lands a cell off on this conversion (measured: the anchor whose box explains
-        // the Haar face is 114-146, while the score's argmax picks 724), and the logit is the
-        // only judge here that is right on both a face and a background crop.
-        std::vector<Square> candidates{body};
-        if (found_face.score > 0.0)
-            candidates.insert(candidates.begin(),
-                              Square{found_face.left, found_face.top, found_face.side});
-
+        // The detector runs on the body square for its *score* (0.84-0.99 on a real face, 0.56-0.69
+        // on the recorded take's mannequin, 0 on a wall) and not for its box: the regression side
+        // of this conversion decodes to a square at the top of the frame instead of around the
+        // face, so trusting it put every landmark above the actor's head.
         struct Attempt {
             float presence = -1e30f;
             std::vector<float> values;      // every one-element output of this run
@@ -526,11 +555,15 @@ int main(int argc, char** argv) {
             return out;
         };
 
-        Attempt best;
-        for (const Square& candidate : candidates) {
-            Attempt tried = attempt(candidate);
-            if (tried.presence > best.presence) best = std::move(tried);
-        }
+        // The landmarker is trained on a *face-filled* crop — MediaPipe's own task hands it the
+        // detector's box widened by 1.5. `detect_face` applies that margin, so its square is the
+        // input; the body square is only the fallback for a frame the detector does not score.
+        // Measured before this: the body square showed the face at 35-50 % of the frame, and the
+        // model answered in crop space, so the image-space face swung with the body box — a face
+        // that breathes and deforms, worst where the actor raised her hands and the box widened.
+        Attempt best = attempt(found_face.score > 0.0 ? Square{found_face.left, found_face.top,
+                                                               found_face.side}
+                                                      : body);
         const Square& square = best.square;
         const float* landmarks = best.landmarks.data();
         const float presence = best.presence;
@@ -556,7 +589,10 @@ int main(int argc, char** argv) {
             for (int axis = 0; axis < 4; ++axis)
                 out[2 + axis] = static_cast<float>(found_face.raw[axis]);
         }
-        const bool found = presence >= kPresence;
+        // A face is present when the detector scores it above `kDetectorScore`. The
+        // landmarker's own "face present" head cannot decide this on the conversion (above),
+        // and `face::compute` still refuses a mesh that is not a face.
+        const bool found = found_face.score >= kDetectorScore;
 
         if (found) {
             // Crop pixels -> image pixels, so the parameters are in one space even if
@@ -636,6 +672,35 @@ int main(int argc, char** argv) {
                     smoothed[index] = filters[index].update(values[base + index], dt);
                 values[base + index] = static_cast<float>(smoothed[index]);
             }
+        }
+    }
+
+    // The tracked mesh gets the same treatment: the landmarker answers every frame on its own,
+    // and a per-frame wobble of a few pixels reads as a shimmering, deforming face on the clip
+    // overlay even when the parameters behind it are smooth. A causal exponential filter over
+    // the 478 points (about a three-frame window) removes it without lagging the expression
+    // past a tenth of a second; a frame the landmarker missed holds the previous points, exactly
+    // as the parameters do.
+    {
+        constexpr double kCloudAlpha = 0.35;
+        const size_t stride = static_cast<size_t>(face::kLandmarks) * 3;
+        std::vector<float> held(stride, 0.0f);
+        bool seeded = false;
+        for (int frame = 0; frame < frames; ++frame) {
+            float* points = landmark_store.data() + static_cast<size_t>(frame) * stride;
+            if (valid[static_cast<size_t>(frame)] == 1) {
+                // The first tracked frame seeds the filter; blending it against zeros would
+                // shrink the mesh to a third of its size for one frame.
+                if (!seeded) {
+                    std::copy(points, points + stride, held.begin());
+                    seeded = true;
+                } else {
+                    for (size_t index = 0; index < stride; ++index)
+                        held[index] = static_cast<float>(
+                            held[index] + kCloudAlpha * (points[index] - held[index]));
+                }
+            }
+            std::copy(held.begin(), held.end(), points);
         }
     }
 

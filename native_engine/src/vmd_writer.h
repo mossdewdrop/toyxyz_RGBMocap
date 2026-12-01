@@ -44,10 +44,23 @@ struct IkFrame {
     std::vector<IkState> states;
 };
 
+// One camera key: where the operator's viewpoint is at that frame. MMD reads these as a
+// left-handed, Y-up camera looking along +Z, with the rotation in radians and the field of
+// view in degrees; `distance` is how far the viewpoint sits from the pivot it orbits.
+struct CameraFrame {
+    uint32_t frame = 0;
+    double distance = 20.0;        // eye-to-target distance, MMD units
+    double eye[3] = {0.0, 0.0, 0.0};        // viewpoint position, MMD units
+    double rotation[3] = {0.0, 0.0, 0.0};   // euler, radians, MMD's own order
+    double fov = 30.0;             // vertical field of view, degrees
+    bool perspective = true;
+};
+
 struct File {
     std::string model_name;        // CP932, at most 20 bytes (the header field)
     std::vector<BoneFrame> bone_frames;
     std::vector<MorphFrame> morph_frames;
+    std::vector<CameraFrame> camera_frames;
     std::vector<IkFrame> ik_frames;
 };
 

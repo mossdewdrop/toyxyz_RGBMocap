@@ -92,6 +92,17 @@ def main() -> int:
               f"valid {first['valid'].shape}, head {first['head'].shape} -> "
               f"{'OK' if shape_ok else 'FAIL'}")
 
+        # The tracked mesh is written beside the parameters by default: the page draws it over
+        # the clip, so its location and shape are part of what the stage owes the sinks.
+        cloud_path = folder / "face_landmarks.npy"
+        cloud_ok = False
+        if cloud_path.is_file():
+            cloud = np.load(cloud_path)
+            cloud_ok = cloud.shape == (frames, 478, 3) and cloud.dtype == np.float32
+        ok &= cloud_ok
+        print(f"  landmark cloud beside the artifact: {cloud_ok} -> "
+              f"{'OK' if cloud_ok else 'FAIL'}")
+
         valid = first["valid"]
         values = first["values"]
         tracked = int((valid == 1).sum())

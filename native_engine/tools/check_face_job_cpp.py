@@ -27,6 +27,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe, link_tree
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,7 +76,7 @@ def main() -> int:
         print("  skipped: the server is not built")
         return 0
     engine = ROOT / "dist" / "engine"
-    if not (engine / "face_track.exe").is_file():
+    if not (engine / exe("face_track")).is_file():
         print("  skipped: the installed engine has no face_track (run build.cmd)")
         return 0
     if not CLOSE_UP.is_file():
@@ -91,8 +93,7 @@ def main() -> int:
         motion = project / "motion.bvh"
         before = motion.read_bytes()
         for name in ("engine", "models", "data"):
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(room / name),
-                            str(ROOT / "dist" / name)], capture_output=True, text=True)
+            link_tree(str(ROOT / "dist" / name), str(room / name))
 
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

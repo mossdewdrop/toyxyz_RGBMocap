@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import browser, link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 DEFAULT_CLIP = Path(r"D:\Tools\hitomi_downloader_GUI\hitomi_downloaded_bili\游戏参考手册"
@@ -31,24 +33,13 @@ FALLBACK_CLIP = ROOT / "projects" / "_native_sam_test" / "person_001" / "input.m
 # Picked per run: a fixed port can be left listening by an earlier aborted run,
 # and then the new server dies while the health check answers the stale one.
 PORT = 0
-BROWSERS = (
-    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-)
-
+# The browser the page is dumped from: Chromium-family, found per platform or through
+# `RGB_MOCAP_BROWSER` — see `runtime_names.browser`.
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
-
-
-def browser() -> Path | None:
-    for candidate in BROWSERS:
-        if candidate.is_file():
-            return candidate
-    return None
 
 
 def dump(executable: Path, url: str, budget: int = 30000, limit: float = 240) -> str:
@@ -138,8 +129,7 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="browser_flow_"))
     shutil.copytree(ROOT / "web", root / "web")
     for name in ("models", "data"):
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / name), str(ROOT / name)],
-                       capture_output=True, text=True)
+        link_tree(str(ROOT / name), str(root / name))
     server_log = root / "server.log"
     log = server_log.open("w")
     server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(root)],
@@ -171,6 +161,12 @@ def main() -> int:
               f" -> {'OK' if created else 'FAIL'}")
         if not created:
             return 1
+        # The trim below cannot ask for more frames than the clip has. The default clip here is
+        # long enough for `--frames`, but the fallback is twelve frames and asking for
+        # [0, 24) of it is a 400 "the range must fit the clip" that reads like a page failure.
+        available = int(state.get("frames") or 0)
+        if available:
+            take_frames = max(8, min(take_frames, available))
 
         # 1. Find person: detection only, so a long clip can be trimmed first.
         started = time.monotonic()

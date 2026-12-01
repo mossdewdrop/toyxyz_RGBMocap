@@ -35,6 +35,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 EXE = RELEASE / "vmd_export.exe"
@@ -200,6 +202,17 @@ def read_vmd(path: Path):
         (weight,) = struct.unpack("<f", take(4))
         morph_keys.append({"name": raw, "frame": frame, "weight": weight})
     (cameras,) = struct.unpack("<I", take(4))
+    camera_keys = []
+    for _ in range(cameras):
+        (frame,) = struct.unpack("<I", take(4))
+        (distance,) = struct.unpack("<f", take(4))
+        position = struct.unpack("<3f", take(12))
+        rotation = struct.unpack("<3f", take(12))
+        take(24)  # interpolation control points
+        (fov,) = struct.unpack("<I", take(4))
+        (perspective,) = struct.unpack("<b", take(1))
+        camera_keys.append({"frame": frame, "distance": distance, "position": position,
+                            "rotation": rotation, "fov": fov, "perspective": perspective})
     (lights,) = struct.unpack("<I", take(4))
     (shadows,) = struct.unpack("<I", take(4))
     (ik_frames,) = struct.unpack("<I", take(4))
@@ -218,7 +231,7 @@ def read_vmd(path: Path):
         raise SystemExit(f"{path.name}: {len(data) - offset} trailing bytes")
     return {"signature": signature, "model": model, "bones": bones,
             "morphs": morphs, "morph_keys": morph_keys, "cameras": cameras,
-            "lights": lights, "shadows": shadows, "ik": ik}
+            "camera_keys": camera_keys, "lights": lights, "shadows": shadows, "ik": ik}
 
 
 # --- takes -------------------------------------------------------------------
@@ -615,7 +628,8 @@ def main() -> int:
     keys = sorted({entry["frame"]
                    for entries in read_vmd(sixty_out)["bones"].values()
                    for entry in entries}) if sixty.returncode == 0 else []
-    resampled = (sixty.returncode == 0 and sixty_numbers.get("stride") == 2
+    resampled = (sixty.returncode == 0 and sixty_numbers.get("resampled") is True
+                 and abs(sixty_numbers.get("ratio", 0.0) - 2.0) < 1e-6
                  and abs(sixty_numbers.get("fps_in", 0.0) - 60.0) < 1e-3
                  and sixty_numbers.get("frames_out") == 6 and keys == list(range(6)))
     if resampled:
@@ -624,7 +638,73 @@ def main() -> int:
         fail(f"the 60 fps take was not resampled as expected: rc={sixty.returncode} "
              f"report={sixty_numbers} keys={keys}")
 
-    negative("24 fps take", minimal_take(6, frame_time=1.0 / 24.0))
+    # A take off the 30 Hz grid is resampled *between* frames rather than refused: dropping
+    # frames would retime the motion, and refusing it left the deliverable unreachable for the
+    # 25 fps clips MMD users have. 24 fps is the same case with a clean ratio.
+    off_path = work / "off_grid.bvh"
+    off_path.write_text(minimal_take(6, frame_time=1.0 / 24.0), encoding="utf-8")
+    off_out = work / "off_grid.vmd"
+    off_report = work / "off_grid.json"
+    off = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(off_path),
+                          "--out", str(off_out), "--report", str(off_report)],
+                         capture_output=True, text=True)
+    off_numbers = {}
+    if off_report.is_file():
+        off_numbers = json.loads(off_report.read_text(encoding="utf-8"))
+    off_keys = sorted({entry["frame"]
+                       for entries in read_vmd(off_out)["bones"].values()
+                       for entry in entries}) if off.returncode == 0 else []
+    interpolated = (off.returncode == 0 and off_numbers.get("resampled") is True
+                    and abs(off_numbers.get("fps_in", 0.0) - 24.0) < 1e-3
+                    and off_numbers.get("frames_out") == 7 and off_keys == list(range(7)))
+    if interpolated:
+        note(f"24 fps take: resampled between frames, keys {off_keys}, report {off_numbers}")
+    else:
+        fail(f"the 24 fps take was not resampled: rc={off.returncode} "
+             f"report={off_numbers} keys={off_keys}")
+
+    # --- the camera track -----------------------------------------------------
+    #
+    # `--camera` writes the reconstructed view as MMD camera keys. The convention is MMD's own:
+    # the position is the point the camera looks at (the eye sits `distance` further along the
+    # view), the rotation is euler in MMD's axis order, and the field of view is whole degrees.
+    # A camera five metres up -Z looking at the origin is the one whose answer reads by eye.
+    height, width = 1080, 1920
+    camera_poses = np.tile(
+        np.array([[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, -1.5],
+                  [0.0, 0.0, -1.0, 5.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+        (take_frames, 1, 1))
+    focal = height / (2.0 * math.tan(math.radians(15.0)))
+    camera_intrinsics = np.tile(
+        np.array([[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0],
+                  [0.0, 0.0, 1.0]], dtype=np.float32), (take_frames, 1, 1))
+    camera_path = work / "camera.npz"
+    np.savez(camera_path, camera_RT_yup=camera_poses, K=camera_intrinsics,
+             image_size_hw=np.array([height, width], dtype=np.int64))
+    camera_out = work / "camera.vmd"
+    camera_run = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(take_path),
+                                 "--out", str(camera_out), "--camera", str(camera_path)],
+                                capture_output=True, text=True)
+    camera_keys = []
+    if camera_run.returncode == 0 and camera_out.is_file():
+        camera_keys = read_vmd(camera_out)["camera_keys"]
+    upright = all(abs(key["rotation"][0]) < 1e-3 and abs(key["rotation"][1]) < 1e-3
+                  and abs(key["rotation"][2]) < 1e-3 for key in camera_keys)
+    static = all(abs(key["distance"] - 20.0) < 1e-4 for key in camera_keys)
+    framed = all(key["fov"] == 30 and key["perspective"] == 1 for key in camera_keys)
+    ordered = [key["frame"] for key in camera_keys] == list(range(len(camera_keys)))
+    # The eye is the stored point plus `distance` along MMD's +Z here, so its y is the height
+    # and its x is zero: the scale cancels out of both.
+    lifted = all(abs(key["position"][0]) < 1e-3 for key in camera_keys)
+    camera_ok = (camera_run.returncode == 0 and len(camera_keys) == take_frames and upright
+                 and static and framed and ordered and lifted)
+    if camera_ok:
+        note(f"camera: {len(camera_keys)} keys, fov {camera_keys[0]['fov']}, "
+             f"distance {camera_keys[0]['distance']}")
+    else:
+        fail(f"the camera track is wrong: rc={camera_run.returncode} keys={len(camera_keys)} "
+             f"upright={upright} static={static} framed={framed} ordered={ordered} "
+             f"lifted={lifted}")
 
     if granted:
         negative("granted bone", minimal_take(take_frames, sorted(granted)[0]))

@@ -54,11 +54,17 @@ def main() -> int:
     print(f"  hands cache: rotations={rotations.shape} valid={valid.shape} -> "
           f"{'OK' if shape_ok else 'FAIL'}")
 
-    reference = np.load(GOLDEN / "flow_hamer_hands.npz")
-    mask_ok = bool(np.array_equal(valid, reference["valid"]))
-    ok.append(mask_ok)
-    print(f"  valid mask matches the recorded pass: {mask_ok} "
-          f"({int(valid.sum())} of {valid.size} hand frames)")
+    golden = GOLDEN / "flow_hamer_hands.npz"
+    if golden.is_file():
+        reference = np.load(golden)
+        mask_ok = bool(np.array_equal(valid, reference["valid"]))
+        ok.append(mask_ok)
+        print(f"  valid mask matches the recorded pass: {mask_ok} "
+              f"({int(valid.sum())} of {valid.size} hand frames)")
+    else:
+        # The recorded cache lives beside the reference tree, which a deployment need not
+        # carry; the structural assertions below stand on their own.
+        print("  the recorded pass is not in this tree: the mask was not compared")
 
     gram = np.einsum("...ji,...jk->...ik", rotations, rotations)
     residual = float(np.abs(gram - np.eye(3)).max())
@@ -107,13 +113,17 @@ def main() -> int:
               f"max|diff|={error:.2e}")
     ok.append(merged_ok)
 
-    product = np.einsum("...ji,...jk->...ik", rotations, reference["rotations"])
-    angle = np.degrees(np.arccos(np.clip((np.trace(product, axis1=-2, axis2=-1) - 1) / 2, -1, 1)))
-    print(f"  against the recorded cache: mean={angle.mean():.1f} deg max={angle.max():.1f} deg "
-          f"(the two decoders differ by ~2 grey levels; informational)")
-    plausible = angle.mean() <= 45.0
-    ok.append(plausible)
-    print(f"  still in the same pose family: mean<=45 deg -> {'OK' if plausible else 'FAIL'}")
+    if golden.is_file():
+        product = np.einsum("...ji,...jk->...ik", rotations, reference["rotations"])
+        angle = np.degrees(np.arccos(np.clip((np.trace(product, axis1=-2, axis2=-1) - 1) / 2,
+                                             -1, 1)))
+        print(f"  against the recorded cache: mean={angle.mean():.1f} deg max={angle.max():.1f} deg "
+              f"(the two decoders differ by ~2 grey levels; informational)")
+        plausible = angle.mean() <= 45.0
+        ok.append(plausible)
+        print(f"  still in the same pose family: mean<=45 deg -> {'OK' if plausible else 'FAIL'}")
+    else:
+        print("  the recorded pass is not in this tree: the pose family was not compared")
 
     # A take is one window of the shared clip: its boxes hold only the window while
     # the clip beside them is still the whole video, so the stage must skip to it.

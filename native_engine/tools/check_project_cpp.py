@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -147,7 +148,9 @@ def main() -> int:
     ok.append(atomic_case())
     ok.append(stage_case())
     ok.append(child_case("nested child", "people/person_0001"))
-    ok.append(child_case("absolute path", "C:/Windows"))
+    # The sample has to be absolute on the host this runs on: on POSIX "C:/Windows" is a plain
+    # relative name, and the case would quietly stop exercising the rejection.
+    ok.append(child_case("absolute path", "C:/Windows" if os.name == "nt" else "/etc"))
     ok.append(child_case("escaping path", "../outside"))
     print("OK" if all(ok) else "FAIL")
     return 0 if all(ok) else 1

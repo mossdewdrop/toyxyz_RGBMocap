@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import tempfile
@@ -75,8 +76,17 @@ def serve(root: Path, port: int):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     for _ in range(240):
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health",
+                                        timeout=1) as reply:
+                # A server left on this port by an earlier run answers health too, and every
+                # later call would be made against its root instead of this one.
+                served = json.loads(reply.read() or b"{}").get("root")
+                if served is None or Path(served).resolve() != root.resolve():
+                    process.terminate()
+                    raise SystemExit(f"port {port} is held by another server")
                 return process
+        except SystemExit:
+            raise
         except Exception:
             time.sleep(0.1)
     process.terminate()

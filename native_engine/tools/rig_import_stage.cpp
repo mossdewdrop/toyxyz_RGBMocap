@@ -1,7 +1,8 @@
 // Import a character rig into a project folder, as a stage.
 //
-// usage: rig_import --source <character.fbx> --out <folder> [--copy-textures]
-//                   [--kind fbx] [--blender <exe>] [--script <rig_import.py>]
+// usage: rig_import --source <character.fbx|character.pmx> --out <folder>
+//                   [--copy-textures] [--kind fbx|pmx] [--blender <exe>]
+//                   [--script <rig_import.py>]
 //
 // The descriptor itself is produced inside Blender by `rig_import.py`, the same way
 // the portable project is produced by `blend_export_scene.py`. This stage owns the
@@ -9,6 +10,7 @@
 // rename, and the validation of what came back — a character the mapper cannot
 // load must fail here, not halfway through a retarget.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -92,9 +94,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: no such file: %s\n", source_text.c_str());
         return 1;
     }
-    const std::string kind = option(argc, argv, "--kind").empty()
-                                 ? "fbx"
-                                 : option(argc, argv, "--kind");
+    // The kind follows the file name; the script sniffs the header too, which is what
+    // covers a PMX that was uploaded under some other extension.
+    std::string kind = option(argc, argv, "--kind");
+    if (kind.empty()) {
+        std::string extension = source.extension().generic_string();
+        for (char& letter : extension)
+            letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+        kind = extension == ".pmx" ? "pmx" : "fbx";
+    }
 
     // The script travels beside the engine executables, as data. `--engine` is how
     // every other Blender stage names that folder; the running executable's own

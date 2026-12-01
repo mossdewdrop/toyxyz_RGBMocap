@@ -9,11 +9,14 @@ usage: python native_engine/tools/check_deploy_cpp.py
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from runtime_names import exe
 
 ROOT = Path(__file__).resolve().parents[2]
 CMAKE = ROOT / "native_engine" / "CMakeLists.txt"
@@ -64,7 +67,7 @@ def main() -> int:
     absent: list[str] = []
     if DIST.is_dir():
         absent = sorted(name for name in laid_out
-                        if not (DIST / f"{name}.exe").is_file())
+                        if not (DIST / exe(name)).is_file())
         print(f"  installed but absent from dist/engine: {absent or 'none'}")
     else:
         print("  dist/ not built yet: skipping the install check")
@@ -94,15 +97,17 @@ def main() -> int:
         print("  dist/web not installed yet: skipping")
 
     launcher_ok = True
-    launcher = ROOT / "dist" / "RGBMoCap.cmd"
-    server = ROOT / "dist" / "bin" / "mocap_server.exe"
+    launcher = ROOT / "dist" / ("RGBMoCap.cmd" if os.name == "nt" else "RGBMoCap.sh")
+    server = ROOT / "dist" / "bin" / exe("mocap_server")
     if launcher.is_file() and server.is_file():
-        # The launcher has to resolve bin\ from its own folder and pass arguments
+        # The launcher has to resolve bin/ from its own folder and pass arguments
         # through; `--correction-args` prints them and exits.
         project = Path(tempfile.mkdtemp(prefix="launch_")) / "demo"
         project.mkdir(parents=True)
         (project / "project.json").write_text('{"frames": 12, "fps": 30.0}', encoding="utf-8")
-        result = subprocess.run(["cmd", "/c", str(launcher), "--correction-args", str(project)],
+        command = ([str(launcher)] if os.name != "nt"
+                   else ["cmd", "/c", str(launcher)])
+        result = subprocess.run(command + ["--correction-args", str(project)],
                                 capture_output=True, text=True)
         launcher_ok = result.returncode == 0 and "--preset normal" in (result.stdout or "")
         print(f"  launcher: rc={result.returncode} -> {'OK' if launcher_ok else 'FAIL'}")
@@ -123,11 +128,18 @@ def main() -> int:
             if not folder.is_dir():
                 stale_binaries.append(f"{folder.name} is missing")
                 continue
-            for shipped in sorted(list(folder.glob("*.exe")) + list(folder.glob("*.dll"))):
-                built = build / shipped.name
+            for name in sorted(laid_out | {"mocap_server"}):
+                shipped = folder / exe(name)
+                if not shipped.is_file():
+                    continue
+                built = build / exe(name)
                 if not built.is_file():
                     stale_binaries.append(f"{folder.name}/{shipped.name}: not in the build")
-                elif shipped.read_bytes() != built.read_bytes():
+                # `cmake --install` rewrites the RPATH into the installed copy on Linux, which
+                # changes the bytes and not the size; Windows has no RPATH, so there the copy
+                # really is byte-identical.
+                elif (shipped.read_bytes() != built.read_bytes() if os.name == "nt"
+                      else shipped.stat().st_size != built.stat().st_size):
                     stale_binaries.append(f"{folder.name}/{shipped.name}: differs")
         binaries_ok = not stale_binaries
         detail = "; ".join(stale_binaries[:3]) if stale_binaries else "identical"

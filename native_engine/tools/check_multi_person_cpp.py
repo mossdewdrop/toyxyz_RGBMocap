@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 FIXTURE = ROOT / "projects" / "_native_sam_test" / "person_001"
@@ -41,8 +43,7 @@ def main() -> int:
     shutil.copytree(FIXTURE, project)
     shutil.copytree(ROOT / "web", root / "web")
     for name in ("models", "data"):
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / name), str(ROOT / name)],
-                       capture_output=True, text=True)
+        link_tree(str(ROOT / name), str(root / name))
 
     def call(method: str, path: str, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
@@ -100,6 +101,15 @@ def main() -> int:
         finished = state == "finished"
         ok.append(finished)
         print(f"  chain: {state} -> {'OK' if finished else 'FAIL'}")
+        if not finished:
+            # The chain's own log says why, and it is usually the card: this check runs the
+            # whole pipeline and refuses to fit on a GPU someone else is using.
+            log = project / ".job.log"
+            if log.is_file():
+                errors = [line for line in log.read_text(encoding="utf-8",
+                                                         errors="replace").splitlines()
+                          if line.startswith("error:")]
+                print(f"    {errors[-1][:160] if errors else 'no error line in the job log'}")
 
         root_motion = (project / "motion.bvh").is_file()
         ok.append(root_motion)

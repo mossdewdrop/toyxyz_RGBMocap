@@ -34,6 +34,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe, link_tree
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -102,7 +104,7 @@ def main() -> int:
         print(f"  skipped: the PMX fixture is absent ({PMX})")
         return 0
     engine = ROOT / "dist" / "engine"
-    if not (engine / "vmd_export.exe").is_file():
+    if not (engine / exe("vmd_export")).is_file():
         print("  skipped: the installed engine has no vmd_export (run build.cmd)")
         return 0
     vmd = module("check_vmd", "check_vmd_export_cpp.py")
@@ -112,8 +114,7 @@ def main() -> int:
     try:
         project = fixture(room)
         for name in ("engine", "models", "data"):
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(room / name),
-                            str(ROOT / "dist" / name)], capture_output=True, text=True)
+            link_tree(str(ROOT / "dist" / name), str(room / name))
 
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -136,6 +137,32 @@ def main() -> int:
             ok.append(refused)
             print(f"  a PMX that does not exist is refused ({status}) -> "
                   f"{'OK' if refused else 'FAIL'}")
+
+            # The dialog no longer types a path: it picks one of the models uploaded to this
+            # project, by name. The route lists them, and exports from the name alone — the
+            # resolved path stays on the server.
+            incoming = project / "characters" / ".incoming"
+            incoming.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(PMX, incoming / PMX.name)
+            status, listed = call("GET", "/api/projects/demo/characters/models")
+            names = [entry.get("name") for entry in listed.get("models") or []]
+            listed_ok = status == 200 and PMX.name in names
+            ok.append(listed_ok)
+            print(f"  the uploaded models are listed by name ({names}) -> "
+                  f"{'OK' if listed_ok else 'FAIL'}")
+
+            status, by_name = call("POST", "/api/projects/demo/vmd", {"model": PMX.name})
+            named = (status == 200 and by_name.get("pmx_name") == PMX.name
+                     and bool(by_name.get("pmx")))
+            ok.append(named)
+            print(f"  a model is exported by name, and the receipt names it ({status}) -> "
+                  f"{'OK' if named else 'FAIL'}")
+
+            status, _ = call("POST", "/api/projects/demo/vmd", {"model": "sub/" + PMX.name})
+            refused_name = status == 400
+            ok.append(refused_name)
+            print(f"  a model name with a separator is refused ({status}) -> "
+                  f"{'OK' if refused_name else 'FAIL'}")
 
             # Asking for the expression track and not getting one used to be a silent
             # downgrade: a bone-only file reported as success. The request is explicit, so the
@@ -242,7 +269,7 @@ def main() -> int:
             # whose inputs moved still loads in MMD and still animates the old take.
             status, fresh = call("GET", "/api/projects/demo/vmd")
             recorded = (status == 200 and fresh.get("stale") is False
-                        and set(fresh.get("inputs") or {}) == {"motion", "pmx"})
+                        and {"motion", "pmx"} <= set(fresh.get("inputs") or {}))
             ok.append(recorded)
             print(f"  a fresh export names its inputs {sorted(fresh.get('inputs') or {})} and is "
                   f"not stale -> {'OK' if recorded else 'FAIL'}")

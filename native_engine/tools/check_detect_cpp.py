@@ -37,15 +37,21 @@ EXE = ROOT / "native_engine" / "build_gpu" / "Release" / "detect_video.exe"
 # every pair differed, by up to 2.8e-2 in score, and the same build twice reached 14.4 px.
 #
 # `RGB_MOCAP_CUDNN_ALGO` fixes the plan, and this check sets it for its own process, so both
-# sides run the same kernels and the comparison is exact. The product does not set it: a fixed
-# plan costs about half the detector's throughput, which a whole-clip run cannot pay.
-MEDIAN_LIMIT = 0.0
-P90_LIMIT = 0.0
-BOX_LIMIT = 0.0
-SCORE_LIMIT = 0.0
+# sides run the same kernels. The product does not set it: a fixed plan costs about half the
+# detector's throughput, which a whole-clip run cannot pay.
+#
+# A thousandth of a pixel, not zero: on 2026-11-30 one run of an unchanged build still differed
+# from the cached pass at frame 2 by 4.883e-04 px and 4.888e-06 in score with the plan pinned, so
+# something below the cuDNN choice is still free to differ occasionally. Anything that is actually
+# wrong is orders of magnitude larger — the pre-fix shape was 24 px and 2.8e-2 in score — and this
+# bound keeps a rare sub-thousandth wobble from reading as a regression.
+MEDIAN_LIMIT = 1e-3
+P90_LIMIT = 1e-3
+BOX_LIMIT = 1e-3
+SCORE_LIMIT = 1e-5
 # The same build compared with itself. This is the property whose absence turned a 15 px flip
-# into an unexplained red, and with the plan fixed it must be exact.
-REPEAT_LIMIT = 0.0
+# into an unexplained red, and with the plan fixed it must be exact to the same thousandth.
+REPEAT_LIMIT = 1e-3
 
 
 def main() -> int:

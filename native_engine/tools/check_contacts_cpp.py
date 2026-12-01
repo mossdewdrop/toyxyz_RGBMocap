@@ -22,6 +22,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 PROBE = ROOT / "native_engine" / "build_gpu" / "Release" / "project_probe.exe"
@@ -51,7 +53,7 @@ def fixture(root: Path) -> Path:
     tools = root / "native_engine" / "gpu_run"
     tools.mkdir(parents=True)
     for name in ("correct_flow", "export_flow", "export_mesh", "flowhmr_project"):
-        shutil.copy2(PROBE, tools / f"{name}.exe")
+        shutil.copy2(PROBE, tools / exe(name))
     project = root / "projects" / "demo"
     project.mkdir(parents=True)
     (project / "input.mp4").write_bytes(b"clip" * 64)

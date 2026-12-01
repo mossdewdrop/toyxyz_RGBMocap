@@ -209,6 +209,11 @@ def run_hands(name: str, frames: int) -> bool:
 
 
 def main() -> int:
+    from mocap.correction import backend_available
+    if not backend_available():
+        # Nothing to diff against on this host: the compiled reference is the Windows build.
+        print("  skipped: the correction reference runtime is only built for Windows")
+        return 0
     rng = np.random.default_rng(131)
     ok = []
     ok.append(run("walking sway", 40, 0.0, "normal", rng))

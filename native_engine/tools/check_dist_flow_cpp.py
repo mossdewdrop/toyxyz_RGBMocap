@@ -20,9 +20,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe, link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 DIST = ROOT / "dist"
-SERVER = DIST / "bin" / "mocap_server.exe"
+SERVER = DIST / "bin" / exe("mocap_server")
 ENGINE = DIST / "engine"
 FIXTURE = ROOT / "projects" / "_native_sam_test" / "person_001"
 
@@ -40,7 +42,7 @@ def call(port: int, method: str, path: str, payload=None):
 
 
 def main() -> int:
-    if not SERVER.is_file() or not (ENGINE / "people_stage.exe").is_file():
+    if not SERVER.is_file() or not (ENGINE / exe("people_stage")).is_file():
         print("  skipped: the install is not built")
         return 0
     if not (FIXTURE / "input.mp4").is_file():
@@ -53,10 +55,20 @@ def main() -> int:
     project = root / "projects" / "clip"
     shutil.copytree(FIXTURE, project)
     shutil.copytree(DIST / "web", root / "web")
+
+    # An install ships no model store — `models/` holds only a README, because the graphs are
+    # large and deployed separately — so a packaged chain is run against the repository's models
+    # when the install has none. That is how a real deployment points the app at its graphs, and
+    # without it this check skipped on every clean Linux install.
+    def store(name: str) -> Path:
+        installed = DIST / name
+        candidate = installed / "graphs" if name == "models" else installed
+        if candidate.is_dir() and any(candidate.iterdir()):
+            return installed
+        return ROOT / name
+
     for name in ("models", "data"):
-        if (DIST / name).is_dir():
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(root / name),
-                            str(DIST / name)], capture_output=True)
+        link_tree(str(store(name)), str(root / name))
 
     server = subprocess.Popen([str(SERVER), "--port", str(port), "--root", str(root),
                                "--tools", str(ENGINE) + "/"],

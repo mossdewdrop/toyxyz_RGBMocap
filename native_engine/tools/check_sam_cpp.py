@@ -59,7 +59,9 @@ def main() -> int:
     parser.add_argument("--gpu", action="store_true", help="run on the GPU")
     parser.add_argument("--cpu", action="store_true", help="force the CPU provider")
     options = parser.parse_args()
-    provider = ROOT / "native_engine" / "build_gpu" / "Release" / "onnxruntime_providers_cuda.dll"
+    provider = ROOT / "native_engine" / "build_gpu" / "Release" / (
+        "onnxruntime_providers_cuda.dll" if sys.platform == "win32"
+        else "libonnxruntime_providers_cuda.so")
     use_gpu = options.gpu or (not options.cpu and provider.is_file())
     project = Path(options.project)
     tokens_path = project / "flow_tokens.npz"
@@ -96,7 +98,14 @@ def main() -> int:
                    "--out", str(out_path)]
         if use_gpu:
             command.append("--gpu")
-        result = subprocess.run(command, capture_output=True, text=True)
+        # A token pass takes seconds to a couple of minutes. Without a deadline a GPU op that
+        # never completes — seen on a 24 GiB card already 16 GiB deep in someone else's work —
+        # stops the whole suite instead of failing this check.
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=1200)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("sam_tokens did not finish in 20 minutes (a busy card can stall "
+                             "the provider; rerun when the GPU is free, or pass --cpu)")
         if result.returncode != 0:
             raise SystemExit(f"sam_tokens failed:\n{result.stderr}")
         print("  " + result.stdout.strip())

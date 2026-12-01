@@ -86,10 +86,12 @@ bool rest_pose(const std::vector<std::string>& names, const std::vector<int>& pa
             return fail("Invalid export hierarchy");
     for (size_t joint = 0; joint < count; ++joint) {
         for (int axis = 0; axis < 3; ++axis) {
+            // Naming the bone and the table is what makes this diagnosable from a log: the
+            // export builds both from the model, and which one went non-finite picks the culprit.
             if (!std::isfinite(local[joint][static_cast<size_t>(axis)]))
-                return fail("Non-finite rest pose");
+                return fail("Non-finite rest pose: " + names[joint] + " rest");
             if (!std::isfinite(ends[joint][static_cast<size_t>(axis)]))
-                return fail("Non-finite rest pose");
+                return fail("Non-finite rest pose: " + names[joint] + " end");
         }
     }
 
@@ -188,8 +190,12 @@ bool apply(const std::string& path, std::string& error) {
     std::vector<std::string> lines;
     std::vector<std::string> names;
     std::vector<int> parents;
-    std::array<Vec3, kBones> offsets;
-    std::array<Vec3, kBones> ends;
+    // Value-initialized, not merely declared: only the bones with an End Site are written, and the
+    // rest have to read as the zero tip the export skeleton uses. Left indeterminate, they read
+    // whatever the allocation held — zeros under MSVC, NaN under GCC, which made the symmetric
+    // export fail on Linux only and name a different bone each run.
+    std::array<Vec3, kBones> offsets{};
+    std::array<Vec3, kBones> ends{};
     std::array<int, kBones> offset_line;
     std::array<int, kBones> end_line;
     offset_line.fill(-1);

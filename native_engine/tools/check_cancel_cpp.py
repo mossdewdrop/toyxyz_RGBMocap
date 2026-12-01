@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 FIXTURE = ROOT / "projects" / "_native_sam_test" / "person_001"
@@ -60,8 +62,7 @@ def main() -> int:
     shutil.copytree(FIXTURE, project)
     shutil.copytree(ROOT / "web", root / "web")
     for name in ("models", "data"):
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / name), str(ROOT / name)],
-                       capture_output=True)
+        link_tree(str(ROOT / name), str(root / name))
 
     server = subprocess.Popen([str(SERVER), "--port", str(port), "--root", str(root)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -39,6 +39,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe, link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -90,7 +92,7 @@ def main() -> int:
         print("  skipped: Blender is not configured (set RGB_MOCAP_BLENDER)")
         return 0
     engine = ROOT / "dist" / "engine"
-    if not (engine / "rig_import.exe").is_file():
+    if not (engine / exe("rig_import")).is_file():
         print("  skipped: the installed engine is absent or stale (run build.cmd)")
         return 0
 
@@ -99,8 +101,7 @@ def main() -> int:
     try:
         demo = fixture(room)
         for name in ("engine", "models", "data"):
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(room / name),
-                            str(ROOT / "dist" / name)], capture_output=True, text=True)
+            link_tree(str(ROOT / "dist" / name), str(room / name))
         # A second project with the same delivered take: adding the card there has to produce
         # what assembling by hand in the first one produced.
         second = room / "projects" / "second"

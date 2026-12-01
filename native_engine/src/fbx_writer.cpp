@@ -203,6 +203,18 @@ Element number_property(const std::string& name, const std::string& kind, double
     return property(name, kind, {}, {value});
 }
 
+// A `P` record whose value is text — `ApertureMode` is one, and its value is a word.
+Element text_property(const std::string& name, const std::string& kind,
+                      const std::string& value) {
+    Element record = element("P");
+    add_string(record.props, name);
+    add_string(record.props, kind);
+    add_string(record.props, "");
+    add_string(record.props, "A");
+    add_string(record.props, value);
+    return record;
+}
+
 // `KTime` values stay plain integers, which the reference encodes as int64.
 Element time_property(const std::string& name, int64_t value) {
     Element record = element("P");
@@ -301,11 +313,30 @@ Vec3 joint_position(const std::vector<double>& frames, int joints, int frame, in
     return {matrix[3], matrix[7], matrix[11]};
 }
 
-bool ascii_name_ok(const std::string& name) {
+// A bone name travels as bytes in FBX, and MMD rigs name their bones in Japanese (下半身,
+// ひじ.L): refusing every byte above 0x7F refused every MMD character. What is genuinely
+// illegal is the separator the format splits compound names on, control bytes, and a
+// multi-byte sequence that is not valid UTF-8 — a name decoded wrongly has to fail here
+// rather than in the reader.
+bool name_bytes_ok(const std::string& name) {
     if (name.empty()) return false;
-    for (const char character : name) {
-        const auto value = static_cast<unsigned char>(character);
-        if (value > 0x7F || character == ':' || character == '\0' || character == '\1') return false;
+    size_t index = 0;
+    while (index < name.size()) {
+        const auto value = static_cast<unsigned char>(name[index]);
+        if (value < 0x20 || value == 0x7F || value == ':') return false;
+        if (value < 0x80) {
+            ++index;
+            continue;
+        }
+        size_t extra = 0;
+        if ((value & 0xE0) == 0xC0) extra = 1;
+        else if ((value & 0xF0) == 0xE0) extra = 2;
+        else if ((value & 0xF8) == 0xF0) extra = 3;
+        else return false;
+        if (index + extra >= name.size()) return false;
+        for (size_t step = 1; step <= extra; ++step)
+            if ((static_cast<unsigned char>(name[index + step]) & 0xC0) != 0x80) return false;
+        index += extra + 1;
     }
     return true;
 }
@@ -367,7 +398,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
         return false;
     }
     for (int joint = 0; joint < joints; ++joint) {
-        if (!ascii_name_ok(take.names[static_cast<size_t>(joint)])) {
+        if (!name_bytes_ok(take.names[static_cast<size_t>(joint)])) {
             error = "invalid bone name";
             return false;
         }
@@ -387,7 +418,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
         error = "invalid frame dimensions";
         return false;
     }
-    if (!ascii_name_ok(take.rig_name)) {
+    if (!name_bytes_ok(take.rig_name)) {
         error = "invalid rig name";
         return false;
     }
@@ -565,6 +596,63 @@ bool write(const std::string& path, const Take& take, std::string& error) {
     }
     objects.push_back(std::move(pose));
 
+    // The camera the shot was filmed with, when the caller has one. It hangs under the scene
+    // root rather than the armature, so an importer places it in the world the joints live in;
+    // position and rotation animate, while the lens is a static property of the attribute.
+    int64_t camera_model = -1;
+    if (take.camera.present) {
+        camera_model = 7000;
+        const int64_t camera_attribute = 7001;
+        double first[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        if (take.camera.frames.size() >= 16)
+            for (int cell = 0; cell < 16; ++cell)
+                first[cell] = take.camera.frames[static_cast<size_t>(cell)];
+        double basis[9];
+        for (int row = 0; row < 3; ++row)
+            for (int column = 0; column < 3; ++column)
+                basis[row * 3 + column] = first[row * 4 + column];
+        double euler[3] = {0.0, 0.0, 0.0};
+        euler_degrees(basis, euler);
+
+        Element model = element("Model");
+        add_i64(model.props, camera_model);
+        add_string(model.props, "Camera" + kModelSuffix);
+        add_string(model.props, "Camera");
+        model.children.push_back(with_int("Version", 232));
+        Element values = empty_properties();
+        values.children.push_back(property("Lcl Translation", "Lcl Translation", {},
+                                           {first[3], first[7], first[11]}, "A"));
+        values.children.push_back(property("Lcl Rotation", "Lcl Rotation", {},
+                                           {euler[0], euler[1], euler[2]}, "A"));
+        values.children.push_back(property("Lcl Scaling", "Lcl Scaling", {},
+                                           {1.0, 1.0, 1.0}, "A"));
+        // The same rotation contract the joints carry: without it an importer falls back to its
+        // own camera default, which is a quarter turn the file never asked for.
+        values.children.push_back(property("PreRotation", "Vector3D", {}, {0.0, 0.0, 0.0}));
+        values.children.push_back(property("RotationActive", "bool", {1}, {}));
+        values.children.push_back(int_property("RotationOrder", "enum", 0));
+        values.children.push_back(int_property("InheritType", "enum", 1));
+        model.children.push_back(std::move(values));
+        objects.push_back(std::move(model));
+
+        Element attribute = element("NodeAttribute");
+        add_i64(attribute.props, camera_attribute);
+        add_string(attribute.props, "Camera" + kNodeAttributeSuffix);
+        add_string(attribute.props, "Camera");
+        attribute.children.push_back(with_string("TypeFlags", "Camera"));
+        Element lens = empty_properties();
+        lens.children.push_back(number_property("FocalLength", "Number", take.camera.focal_mm));
+        lens.children.push_back(number_property("FilmWidth", "Number", take.camera.film_mm));
+        lens.children.push_back(number_property("FilmHeight", "Number", take.camera.film_mm));
+        lens.children.push_back(number_property("NearPlane", "Number", 0.01));
+        lens.children.push_back(number_property("FarPlane", "Number", 10000.0));
+        lens.children.push_back(text_property("ApertureMode", "enum", "Horizontal"));
+        attribute.children.push_back(std::move(lens));
+        objects.push_back(std::move(attribute));
+        link(camera_attribute, camera_model, "");
+        link(camera_model, 900, "");
+    }
+
     // Times are 64-bit ticks; zero-based keys import at frame 1 in Blender.
     const int keys = count + (take.prepend_tpose ? 1 : 0);
     std::vector<int64_t> times(static_cast<size_t>(keys));
@@ -599,11 +687,12 @@ bool write(const std::string& path, const Take& take, std::string& error) {
     const size_t defined_objects = objects.size();
 
     int64_t next_id = 10000;
-    const auto curves = [&](int joint, bool translation, const std::vector<double>& values) {
+    const auto curves = [&](int64_t target, const std::string& property_name,
+                           const std::string& label, const std::vector<double>& values) {
         const int64_t curve_node = next_id++;
         Element node = element("AnimationCurveNode");
         add_i64(node.props, curve_node);
-        add_string(node.props, std::string(translation ? "T" : "R") + kAnimCurveNodeSuffix);
+        add_string(node.props, label + kAnimCurveNodeSuffix);
         add_string(node.props, "");
         Element defaults = empty_properties();
         for (const char axis : std::string("XYZ"))
@@ -611,7 +700,7 @@ bool write(const std::string& path, const Take& take, std::string& error) {
         node.children.push_back(std::move(defaults));
         objects.push_back(std::move(node));
         link(curve_node, 6001, "");
-        link(curve_node, 1000 + joint, translation ? "Lcl Translation" : "Lcl Rotation");
+        link(curve_node, target, property_name);
 
         const std::string axes("XYZ");
         for (size_t axis = 0; axis < 3; ++axis) {
@@ -759,9 +848,41 @@ bool write(const std::string& path, const Take& take, std::string& error) {
                 degrees[static_cast<size_t>(frame) * 3 + static_cast<size_t>(axis)] =
                     angles[static_cast<size_t>(frame)][static_cast<size_t>(axis)] * 180.0 / kPi;
 
-        if (parent < 0) curves(joint, true, translation);
-        else if (moving) curves(joint, true, local_translation);
-        curves(joint, false, degrees);
+        if (parent < 0) curves(1000 + joint, "Lcl Translation", "T", translation);
+        else if (moving) curves(1000 + joint, "Lcl Translation", "T", local_translation);
+        curves(1000 + joint, "Lcl Rotation", "R", degrees);
+    }
+
+    // The camera's own motion: position and rotation, in the same key grid as the skeleton. The
+    // lens stays where the first frame put it, because a fixed lens is what a phone clip's
+    // intrinsics amount to once they are rounded into a single focal length.
+    if (camera_model >= 0 && take.camera.animated && take.camera.count == count &&
+        take.camera.frames.size() >= static_cast<size_t>(count) * 16) {
+        std::vector<double> translation(static_cast<size_t>(count) * 3, 0.0);
+        std::vector<std::array<double, 3>> angles(static_cast<size_t>(count));
+        for (int frame = 0; frame < count; ++frame) {
+            const double* matrix = &take.camera.frames[static_cast<size_t>(frame) * 16];
+            for (int axis = 0; axis < 3; ++axis)
+                translation[static_cast<size_t>(frame) * 3 + static_cast<size_t>(axis)] =
+                    matrix[axis * 4 + 3];
+            double basis[9];
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    basis[row * 3 + column] = matrix[row * 4 + column];
+            double radians[3] = {0.0, 0.0, 0.0};
+            mixamo::euler_axes(basis, 0, 1, 2, true, radians);
+            for (int axis = 0; axis < 3; ++axis)
+                angles[static_cast<size_t>(frame)][static_cast<size_t>(axis)] =
+                    radians[static_cast<size_t>(axis)];
+        }
+        continuous_angles(angles);
+        std::vector<double> degrees(static_cast<size_t>(count) * 3);
+        for (int frame = 0; frame < count; ++frame)
+            for (int axis = 0; axis < 3; ++axis)
+                degrees[static_cast<size_t>(frame) * 3 + static_cast<size_t>(axis)] =
+                    angles[static_cast<size_t>(frame)][static_cast<size_t>(axis)] * 180.0 / kPi;
+        curves(camera_model, "Lcl Translation", "T", translation);
+        curves(camera_model, "Lcl Rotation", "R", degrees);
     }
 
     Element header = element("FBXHeaderExtension");

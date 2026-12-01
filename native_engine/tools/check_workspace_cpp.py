@@ -30,18 +30,9 @@ from check_correct_flow_cpp import synthetic_prediction  # noqa: E402
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 EXPORT = ROOT / "native_engine" / "build_gpu" / "Release" / "export_flow.exe"
 PORT = 8876
-BROWSERS = (
-    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-)
-
-
-def browser() -> Path | None:
-    for candidate in BROWSERS:
-        if candidate.is_file():
-            return candidate
-    return None
+# The browser the page is dumped from: Chromium-family, found per platform or through
+# `RGB_MOCAP_BROWSER` — see `runtime_names.browser`.
+from runtime_names import browser
 
 
 def fixture(root: Path) -> Path:

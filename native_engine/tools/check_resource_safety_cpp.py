@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 PROJECT = ROOT / "projects" / "_native_sam_test" / "person_001"
@@ -79,8 +81,7 @@ def main() -> int:
     shutil.copytree(PROJECT, root / "projects" / "clip")
     shutil.copytree(ROOT / "web", root / "web")
     for name in ("models", "data"):
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / name), str(ROOT / name)],
-                       capture_output=True, text=True)
+        link_tree(str(ROOT / name), str(root / name))
     environment = dict(os.environ)
     # Any machine looks out of memory with a two-TiB reserve.
     environment["RGB_MOCAP_RAM_RESERVE_MIB"] = str(2 * 1024 * 1024)

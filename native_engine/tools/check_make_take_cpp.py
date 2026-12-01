@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from runtime_names import exe
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -136,7 +138,7 @@ def server_case() -> bool:
     shutil.copytree(ROOT / "web", root / "web")
     tools = root / "native_engine" / "gpu_run"
     tools.mkdir(parents=True)
-    shutil.copy2(EXE, tools / "make_take.exe")
+    shutil.copy2(EXE, tools / exe("make_take"))
     staging = Path(tempfile.mkdtemp(prefix="take_stage_"))
     fixture(staging)
     (root / "projects").mkdir()

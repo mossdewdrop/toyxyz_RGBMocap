@@ -29,6 +29,10 @@ extern const std::array<const char*, kFingerSlots> kFingerNames;
 
 struct Bone {
     std::string name;
+    // The importer's vocabulary hint: `body`, `finger`, `accessory`, or empty when the
+    // name says nothing (a rig of `Bone_NNN` is the normal case). Geometry decides first;
+    // a hint only breaks ties and keeps cloth out of a limb.
+    std::string hint;
     int parent = -1;
     int depth = 0;
     double length = 0.0;

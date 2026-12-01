@@ -112,6 +112,55 @@ Mat3 mirror_z(const Mat3& matrix) {
     return out;
 }
 
+// The reconstructed view in the terms an MMD camera key wants: where the eye is, which way it
+// looks and which way is up — all in MMD axes (Y-up, left-handed, z mirrored) and PMX units.
+struct CameraPose {
+    std::array<double, 3> eye{{0.0, 0.0, 0.0}};
+    std::array<double, 3> forward{{0.0, 0.0, 1.0}};
+    std::array<double, 3> up{{0.0, 1.0, 0.0}};
+    double fov = 30.0;
+};
+
+// The euler angles an MMD camera key stores for a given view. MMD's camera looks along +Z with
+// +Y up, while this engine's view is a basis in a Z-up frame — the same relationship MMD Tools
+// uses when it writes and reads these keys: rotation_euler in Blender's YXZ convention, which
+// is R = Rz * Rx * Ry, with its y and z components swapped back into MMD's order.
+std::array<double, 3> mmd_camera_rotation(const std::array<double, 3>& forward_in,
+                                          const std::array<double, 3>& up_in) {
+    const auto unit = [](const std::array<double, 3>& value) {
+        const double size =
+            std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
+        if (!(size > 1e-12)) return std::array<double, 3>{{0.0, 0.0, 1.0}};
+        return std::array<double, 3>{{value[0] / size, value[1] / size, value[2] / size}};
+    };
+    const std::array<double, 3> forward = unit(forward_in);
+    std::array<double, 3> up = up_in;
+    const double along = up[0] * forward[0] + up[1] * forward[1] + up[2] * forward[2];
+    up = unit({up[0] - forward[0] * along, up[1] - forward[1] * along,
+               up[2] - forward[2] * along});
+    // Right = up x forward, so (right, up, forward) is the proper rotation whose third column
+    // is where the camera looks.
+    const std::array<double, 3> right{{up[1] * forward[2] - up[2] * forward[1],
+                                       up[2] * forward[0] - up[0] * forward[2],
+                                       up[0] * forward[1] - up[1] * forward[0]}};
+    const double basis[3][3] = {{right[0], up[0], forward[0]},
+                                {right[1], up[1], forward[1]},
+                                {right[2], up[2], forward[2]}};
+    double swapped[3][3];
+    for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column) {
+            const int from_row = row == 0 ? 0 : (row == 1 ? 2 : 1);
+            const int from_column = column == 0 ? 0 : (column == 1 ? 2 : 1);
+            swapped[row][column] = basis[from_row][from_column];
+        }
+    const double a = std::asin(std::clamp(swapped[2][1], -1.0, 1.0));
+    if (std::fabs(swapped[2][1]) > 1.0 - 1e-9)
+        return {{a, 0.0, std::atan2(swapped[1][0], swapped[0][0])}};
+    const double b = std::atan2(-swapped[2][0], swapped[2][2]);
+    const double c = std::atan2(-swapped[0][1], swapped[1][1]);
+    return {{a, c, b}};
+}
+
 double distance(const std::array<double, 3>& first, const std::array<double, 3>& second) {
     const double x = first[0] - second[0];
     const double y = first[1] - second[1];
@@ -263,10 +312,14 @@ int main(int argc, char** argv) {
     const std::string axes_path = option(argc, argv, "--axes");
     const std::string axes_out = option(argc, argv, "--axes-out");
     const std::string report_path = option(argc, argv, "--report");
+    // `--camera` writes the reconstructed view as MMD camera keys beside the bone track, so the
+    // file carries the camera the motion was filmed with instead of leaving MMD a static one.
+    const std::string camera_path = option(argc, argv, "--camera");
     if (pmx_path.empty() || take_path.empty() || out_path.empty()) {
         std::fprintf(stderr,
                      "usage: vmd_export --pmx <model.pmx> --take <take.bvh> --out <out.vmd> "
-                     "[--label <name>] [--face <face_params.npz>] [--axes <bones.json>]\n");
+                     "[--label <name>] [--face <face_params.npz>] [--axes <bones.json>] "
+                     "[--camera <flow_camera.npz>]\n");
         return 2;
     }
 
@@ -351,27 +404,19 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double fps = take.frame_time > 0.0 ? 1.0 / take.frame_time : 0.0;
-    // VMD is a fixed 30 Hz format. A take that runs at a whole multiple of it is resampled by
-    // keeping every n-th frame; anything else is refused, because there the frames do not sit on
-    // the grid and dropping them would retime the motion.
-    int stride = 1;
-    if (std::fabs(fps - 30.0) > 1e-3) {
-        const double ratio = fps / 30.0;
-        const int rounded = static_cast<int>(std::llround(ratio));
-        const bool clean = rounded >= 1 && rounded <= 8 && std::fabs(fps / rounded - 30.0) <= 1e-3;
-        if (!clean) {
-            std::fprintf(stderr,
-                         "vmd_export: the take is %.4f fps; VMD is a fixed 30 Hz format. This "
-                         "writer resamples whole multiples of 30 (60, 90, 120) and refuses "
-                         "anything else rather than retiming the motion.\n",
-                         fps);
-            return 1;
-        }
-        stride = rounded;
-        std::printf("resampled %.4f -> 30 Hz by keeping every %d%s frame of %d\n", fps, stride,
-                    stride == 2 ? "nd" : stride == 3 ? "rd" : "th", take.frames);
+    // VMD is a fixed 30 Hz format. A take on a whole multiple of 30 is decimated — the frames
+    // already sit on the grid — and anything else is resampled between frames: a 25 fps clip is
+    // the common case, dropping every frame there would retime the motion, and refusing the
+    // export leaves the deliverable unreachable for the very clips MMD users have.
+    if (!(fps > 1e-3)) {
+        std::fprintf(stderr, "vmd_export: the take declares no frame rate\n");
+        return 1;
     }
-    const int output_frames = take.frames > 0 ? (take.frames + stride - 1) / stride : 0;
+    const double ratio = fps / 30.0;
+    const int output_frames = static_cast<int>(std::floor((take.frames - 1) / ratio)) + 1;
+    if (std::fabs(ratio - 1.0) > 1e-6)
+        std::printf("resampled %.4f -> 30 Hz: %d frames from %d\n", fps, output_frames,
+                    take.frames);
 
     // --- resolve take joints to PMX bones -------------------------------------
     std::vector<int> destination(take.joints.size(), -1);
@@ -495,15 +540,27 @@ int main(int argc, char** argv) {
     }
 
     std::vector<Mat3> source_world(take.joints.size(), kIdentity);
-    for (int frame = 0; frame < take.frames; ++frame) {
-        if (stride > 1 && frame % stride != 0) continue;
-        const int key_frame = frame / stride;
-        const double* row = take.values.data() + static_cast<size_t>(frame) * take.channels;
+    for (int key_frame = 0; key_frame < output_frames; ++key_frame) {
+        // The take's frame this key sits on, and how far between that frame and the next it
+        // falls: an exact 30 Hz take lands on whole frames and reads one row.
+        const double position = static_cast<double>(key_frame) * ratio;
+        int first = static_cast<int>(std::floor(position));
+        if (first < 0) first = 0;
+        if (first > take.frames - 1) first = take.frames - 1;
+        const int second = (std::min)(first + 1, take.frames - 1);
+        const double alpha = position - first;
+        const double* row = take.values.data() + static_cast<size_t>(first) * take.channels;
+        const double* following =
+            take.values.data() + static_cast<size_t>(second) * take.channels;
+        const auto blend = [&](int offset) {
+            const double here = row[offset];
+            return here + (following[offset] - here) * alpha;
+        };
         for (size_t index = 0; index < take.joints.size(); ++index) {
             const Joint& joint = take.joints[index];
             if (joint.end_site) continue;
-            const double* numbers = row + joint.value_at + (joint.has_translation ? 3 : 0);
-            const double angles[3] = {numbers[0], numbers[1], numbers[2]};
+            const int at = joint.value_at + (joint.has_translation ? 3 : 0);
+            const double angles[3] = {blend(at), blend(at + 1), blend(at + 2)};
             const Mat3 local = matrix_from_order(joint.order, angles);
             if (joint.parent < 0) {
                 source_world[index] = local;
@@ -518,8 +575,8 @@ int main(int argc, char** argv) {
         std::array<double, 3> root_position = root_anchor;
         if (take.root >= 0 && root_translates) {
             const Joint& root = take.joints[static_cast<size_t>(take.root)];
-            const double* numbers = row + root.value_at;
-            root_position = {numbers[0], numbers[1], numbers[2]};
+            root_position = {blend(root.value_at), blend(root.value_at + 1),
+                             blend(root.value_at + 2)};
         }
         // Take -> MMD: z negated, root travel scaled into PMX units.
         const std::array<double, 3> root_offset{
@@ -640,6 +697,111 @@ int main(int argc, char** argv) {
         file.ik_frames.push_back(std::move(frame));
     }
 
+    // --- camera: the reconstructed view as MMD camera keys ---------------------
+    //
+    // Without these MMD opens the file on whatever static camera the user left there; with
+    // them the take carries the camera it was filmed with. The scene's camera is
+    // world-to-camera in OpenCV's frame (+Z forward, +Y down) over a Y-up world, so the eye and
+    // the view come out of its inverse and only z is mirrored.
+    if (!camera_path.empty()) {
+        artifacts::Archive camera_file;
+        if (!artifacts::load_any(camera_path, camera_file, error)) {
+            std::fprintf(stderr, "vmd_export: camera: %s\n", error.c_str());
+            return 1;
+        }
+        const artifacts::Array* poses = camera_file.find("camera_RT_yup");
+        const artifacts::Array* intrinsics = camera_file.find("K");
+        double height_px = 0.0;
+        if (const artifacts::Array* size = camera_file.find("image_size_hw"))
+            if (size->count() == 2) height_px = static_cast<double>(size->i64()[0]);
+        const bool poses_ok = poses != nullptr && poses->dtype == artifacts::Dtype::F32 &&
+                              poses->shape.size() == 3 && poses->shape[0] >= 1 &&
+                              poses->shape[1] == 4 && poses->shape[2] == 4;
+        const bool intrinsics_ok = intrinsics != nullptr &&
+                                   intrinsics->dtype == artifacts::Dtype::F32 &&
+                                   intrinsics->shape.size() == 3 &&
+                                   intrinsics->shape[0] >= 1 &&
+                                   intrinsics->shape[1] == 3 && intrinsics->shape[2] == 3;
+        if (!poses_ok || !intrinsics_ok || !(height_px > 0.0)) {
+            std::fprintf(stderr,
+                         "vmd_export: the camera file needs (frames,4,4) poses, (frames,3,3) "
+                         "intrinsics and an image size for every frame of the take\n");
+            return 1;
+        }
+        // The camera track can be a frame shorter than the take (the reconstruction solves one
+        // view per analysed frame); the last view then covers the tail.
+        const int camera_count = static_cast<int>(poses->shape[0]);
+        std::vector<CameraPose> views(static_cast<size_t>(take.frames));
+        for (int frame = 0; frame < take.frames; ++frame) {
+            const int source = (std::min)(frame, camera_count - 1);
+            const float* pose = poses->f32() + static_cast<size_t>(source) * 16;
+            const float* k = intrinsics->f32() +
+                             static_cast<size_t>((std::min)(source,
+                                                            static_cast<int>(intrinsics->shape[0]) - 1)) * 9;
+            CameraPose& view = views[static_cast<size_t>(frame)];
+            for (int axis = 0; axis < 3; ++axis) {
+                // Camera-to-world rotation is the transpose of world-to-camera, so its columns
+                // are that matrix's rows: +Z forwards, and up is -Y (OpenCV counts y down).
+                view.forward[static_cast<size_t>(axis)] = pose[axis * 4 + 2];
+                view.up[static_cast<size_t>(axis)] = -pose[axis * 4 + 1];
+                double eye = 0.0;
+                for (int column = 0; column < 3; ++column)
+                    eye -= pose[column * 4 + axis] * pose[column * 4 + 3];
+                view.eye[static_cast<size_t>(axis)] = eye;
+            }
+            // Scene (Y-up, right-handed) -> MMD (Y-up, left-handed), then into the PMX's units.
+            view.eye[2] = -view.eye[2];
+            view.forward[2] = -view.forward[2];
+            view.up[2] = -view.up[2];
+            for (double& value : view.eye) value *= scale;
+            const double fy = k[4];
+            view.fov = fy > 1e-6 ? 2.0 * std::atan(0.5 * height_px / fy) * 180.0 / 3.14159265358979323846
+                                 : 30.0;
+        }
+        // MMD units: how far the eye sits from the point the key stores. It is what MMD orbits
+        // around, not a measurement, so any sane positive value draws the same picture.
+        constexpr double kCameraDistance = 20.0;
+        for (int key_frame = 0; key_frame < output_frames; ++key_frame) {
+            const double position = static_cast<double>(key_frame) * ratio;
+            int first = static_cast<int>(std::floor(position));
+            if (first < 0) first = 0;
+            if (first > take.frames - 1) first = take.frames - 1;
+            const int second = (std::min)(first + 1, take.frames - 1);
+            const double alpha = position - first;
+            const CameraPose& a = views[static_cast<size_t>(first)];
+            const CameraPose& b = views[static_cast<size_t>(second)];
+            CameraPose key;
+            for (size_t axis = 0; axis < 3; ++axis) {
+                key.eye[axis] = a.eye[axis] + (b.eye[axis] - a.eye[axis]) * alpha;
+                key.forward[axis] = a.forward[axis] + (b.forward[axis] - a.forward[axis]) * alpha;
+                key.up[axis] = a.up[axis] + (b.up[axis] - a.up[axis]) * alpha;
+            }
+            key.fov = a.fov + (b.fov - a.fov) * alpha;
+            const double reach = std::sqrt(key.forward[0] * key.forward[0] +
+                                           key.forward[1] * key.forward[1] +
+                                           key.forward[2] * key.forward[2]);
+            if (reach > 1e-9)
+                for (double& value : key.forward) value /= reach;
+            const std::array<double, 3> rotation = mmd_camera_rotation(key.forward, key.up);
+            vmd::CameraFrame camera_key;
+            camera_key.frame = static_cast<uint32_t>(key_frame);
+            camera_key.distance = kCameraDistance;
+            camera_key.rotation[0] = rotation[0];
+            camera_key.rotation[1] = rotation[1];
+            camera_key.rotation[2] = rotation[2];
+            // The key stores the point the camera looks at: the eye sits `distance` further
+            // along the view, which is where MMD puts it.
+            for (size_t axis = 0; axis < 3; ++axis)
+                camera_key.eye[axis] =
+                    key.eye[axis] - kCameraDistance * key.forward[axis];
+            camera_key.fov = key.fov;
+            file.camera_frames.push_back(camera_key);
+        }
+        std::printf("camera: %d keys, fov %.1f..%.1f deg\n",
+                    static_cast<int>(file.camera_frames.size()), views.front().fov,
+                    views.back().fov);
+    }
+
     // --- expressions: the face parameters as morph keys -----------------------
     //
     // One key per frame per mapped morph, on the face track's own clock. A morph the model
@@ -652,18 +814,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "\n");
             return 1;
         }
-        // The keys are written one per frame on the VMD clock, so a face track at another rate
-        // would animate at the wrong speed.
+        // The keys are written on the VMD clock, so a face track at another rate is sampled
+        // between its frames the same way the body is: one key per 30 Hz frame, lerped.
+        double face_ratio = 1.0;
         if (const artifacts::Array* rate = face.find("fps")) {
             double face_fps = 0.0;
             if (rate->count() > 0) face_fps = rate->dtype == artifacts::Dtype::F64
                                                   ? rate->f64()[0]
                                                   : rate->f32()[0];
-            if (face_fps > 0.0 && std::fabs(face_fps - 30.0) > 1e-3) {
-                std::fprintf(stderr,
-                             "vmd_export: the face track is %.4f fps; its keys are written one "
-                             "per frame on the 30 Hz VMD clock\n", face_fps);
-                return 1;
+            if (face_fps > 0.0) {
+                face_ratio = face_fps / 30.0;
+                if (std::fabs(face_ratio - 1.0) > 1e-6)
+                    std::printf("faces: resampled %.4f -> 30 Hz between frames\n", face_fps);
             }
         }
         const artifacts::Array* values = face.find("values");
@@ -700,14 +862,25 @@ int main(int argc, char** argv) {
                 ++skipped;
                 continue;
             }
-            for (int64_t frame = 0; frame < frames; ++frame) {
-                const float* row = values->f32() + frame * count;
-                double weight = row[entry.first];
-                if (entry.second >= 0)
-                    weight = std::max(weight, static_cast<double>(row[entry.second]));
+            for (int key_frame = 0; key_frame < output_frames; ++key_frame) {
+                const double position = static_cast<double>(key_frame) * face_ratio;
+                if (position > static_cast<double>(frames - 1) + 1e-9) break;
+                int first = static_cast<int>(std::floor(position));
+                if (first < 0) first = 0;
+                if (first > frames - 1) first = frames - 1;
+                const int64_t second = (std::min)(static_cast<int64_t>(first) + 1, frames - 1);
+                const double alpha = position - first;
+                const float* row = values->f32() + static_cast<int64_t>(first) * count;
+                const float* following = values->f32() + second * count;
+                const auto weight_at = [&](int channel) {
+                    const double here = row[channel];
+                    return here + (following[channel] - here) * alpha;
+                };
+                double weight = weight_at(entry.first);
+                if (entry.second >= 0) weight = std::max(weight, weight_at(entry.second));
                 vmd::MorphFrame key;
                 key.name = name;
-                key.frame = static_cast<uint32_t>(frame);
+                key.frame = static_cast<uint32_t>(key_frame);
                 key.weight = std::clamp(weight, 0.0, 1.0);
                 file.morph_frames.push_back(std::move(key));
                 ++written;
@@ -741,13 +914,14 @@ int main(int argc, char** argv) {
         if (index >= 0) ++keyed;
     std::printf("mapped=%d/%d direct=%d identity=%d folded=%d bones=%d frames=%d fps=30 scale=%.6f ik=%d\n",
                 with_home, take_joints, direct_table, identity,
-                static_cast<int>(without.size()), keyed, take.frames, scale,
+                static_cast<int>(without.size()), keyed, output_frames, scale,
                 static_cast<int>(ik_names.size()));
     if (!report_path.empty()) {
         Value report = Value::object();
         report.set("fps_in", Value(fps));
         report.set("fps_out", Value(30.0));
-        report.set("stride", Value(static_cast<int64_t>(stride)));
+        report.set("resampled", Value(std::fabs(ratio - 1.0) > 1e-6));
+        report.set("ratio", Value(ratio));
         report.set("frames_in", Value(static_cast<int64_t>(take.frames)));
         report.set("frames_out", Value(static_cast<int64_t>(output_frames)));
         std::ofstream report_file(report_path, std::ios::binary);

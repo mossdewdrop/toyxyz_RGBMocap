@@ -22,6 +22,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / "native_engine" / "build_gpu" / "Release" / "flowhmr_project.exe"
 SAM = ROOT / "native_engine" / "build_gpu" / "Release" / "sam_service.exe"
@@ -129,7 +131,11 @@ def main() -> int:
     # that it fails before loading anything, so the store is read, not loaded.
     graphs = ROOT / "models" / "graphs" / "sam"
     constants = ROOT / "data" / "sam" / "constants.bin"
-    if SAM.is_file() and graphs.is_dir() and constants.is_file():
+    if (graphs / "body_loop.onnx").is_file():
+        # A deployment that exported the fused graphs has nothing here to refuse, and its
+        # exit 0 is the right answer; say so rather than reading it as a regression.
+        print("  the store already carries the fused graphs: the refusal cannot be tested here")
+    elif SAM.is_file() and graphs.is_dir() and constants.is_file():
         result = subprocess.run([str(SAM), "--models", str(graphs),
                                  "--constants", str(constants), "--layout", "fused"],
                                 capture_output=True, text=True, timeout=120)
@@ -150,8 +156,7 @@ def main() -> int:
         shutil.copytree(PROJECT, root / "projects" / "clip")
         shutil.copytree(ROOT / "web", root / "web")
         for name in ("models", "data"):
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(root / name), str(ROOT / name)],
-                           capture_output=True)
+            link_tree(str(ROOT / name), str(root / name))
         environment = dict(os.environ)
         environment.pop("MOCAP_VRAM_BUDGET", None)
         server = subprocess.Popen([str(SERVER), "--port", str(port), "--root", str(root)],

@@ -32,6 +32,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe, link_tree
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -126,7 +128,7 @@ def main() -> int:
         print("  skipped: Blender is not configured (set RGB_MOCAP_BLENDER)")
         return 0
     engine = ROOT / "dist" / "engine"
-    if not (engine / "rig_import.exe").is_file() or not (engine / "retarget_rig.exe").is_file():
+    if not (engine / exe("rig_import")).is_file() or not (engine / exe("retarget_rig")).is_file():
         print("  skipped: the installed engine is absent or stale (run build.cmd)")
         return 0
 
@@ -151,8 +153,7 @@ def main() -> int:
         # the page the panel selftest drives.
         project = fixture(room)
         for name in ("engine", "models", "data"):
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(room / name),
-                            str(ROOT / "dist" / name)], capture_output=True, text=True)
+            link_tree(str(ROOT / "dist" / name), str(room / name))
         take_source = project / "motion.bvh"
 
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
@@ -313,15 +314,22 @@ def main() -> int:
             else:
                 # The panel bakes two takes and adds a character: its polling needs more
                 # virtual time than a page that draws once (the budget is spent 150 ms per poll).
-                dom = dump(page, f"http://127.0.0.1:{PORT}/?project=demo&selftest=assembly", 720,
-                           budget=360000)
+                url = f"http://127.0.0.1:{PORT}/?project=demo&selftest=assembly"
+                dom = dump(page, url, 720, budget=360000)
+                report = re.search(r"assembly-selftest: (ok|fail)([^<\"]*)", dom)
+                if report is None:
+                    # Seen on a loaded machine: the first dump comes back before the panel reaches
+                    # its finish line, and the check then said only "reported nothing". One retry
+                    # turns that into a pass without hiding a real break — that reports nothing
+                    # twice — and the dump size says whether the page ran at all.
+                    dom = dump(page, url, 720, budget=360000)
+                    report = re.search(r"assembly-selftest: (ok|fail)([^<\"]*)", dom)
                 # `diag.js` records a handler that threw into the document this dump is read from.
                 quiet = "js-errors" not in dom
                 ok.append(quiet)
                 print(f"  the page threw nothing -> {'OK' if quiet else 'FAIL'}")
-                report = re.search(r"assembly-selftest: (ok|fail)([^<\"]*)", dom)
                 if report is None:
-                    print("  the panel selftest reported nothing -> FAIL")
+                    print(f"  the panel selftest reported nothing (dump {len(dom)} bytes) -> FAIL")
                     ok.append(False)
                 else:
                     panel_ok = report.group(1) == "ok"

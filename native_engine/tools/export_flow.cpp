@@ -223,7 +223,7 @@ bool write_body_rig(const std::string& path, const smpl::Model& model,
 bool write_fbx(const std::string& path, const mixamo::Skeleton& rig,
                const std::vector<double>& roots, const std::vector<double>& locals, int frames,
                double fps, bool tpose, bool origin, bool symmetric, double sole_gap,
-               std::string& error) {
+               const fbx_writer::Camera& camera, std::string& error) {
     export_bvh::Binding binding;
     if (!export_bvh::bind_pose(rig.rig, rig.alignment, binding, error)) return false;
     const std::vector<int>& parents = binding.rig.parents;
@@ -340,6 +340,7 @@ bool write_fbx(const std::string& path, const mixamo::Skeleton& rig,
             cell[15] = 1.0;
         }
     }
+    take.camera = camera;
     return fbx_writer::write(path, take, error);
 }
 
@@ -704,6 +705,79 @@ int main(int argc, char** argv) {
     // An FBX deliverable is written from the same retargeted motion, so the two
     // files always describe one take.
     const std::string fbx_path = option(argc, argv, "--fbx");
+    // The camera the motion was reconstructed against, written beside the skeleton: one
+    // camera-to-world matrix per frame, the OpenCV camera axes turned into FBX's.
+    const std::string camera_path = option(argc, argv, "--camera");
+    fbx_writer::Camera camera;
+    if (!camera_path.empty()) {
+        artifacts::Archive camera_file;
+        if (!artifacts::load_any(camera_path, camera_file, error)) {
+            std::fprintf(stderr, "error: camera: %s\n", error.c_str());
+            return 1;
+        }
+        const artifacts::Array* poses = camera_file.find("camera_RT_yup");
+        const artifacts::Array* intrinsics = camera_file.find("K");
+        double height_px = 0.0;
+        double width_px = 0.0;
+        if (const artifacts::Array* size = camera_file.find("image_size_hw"))
+            if (size->count() == 2) {
+                height_px = static_cast<double>(size->i64()[0]);
+                width_px = static_cast<double>(size->i64()[1]);
+            }
+        if (poses == nullptr || poses->dtype != artifacts::Dtype::F32 ||
+            poses->shape.size() != 3 || poses->shape[0] < 1 || poses->shape[1] != 4 ||
+            poses->shape[2] != 4 || intrinsics == nullptr ||
+            intrinsics->dtype != artifacts::Dtype::F32 || intrinsics->shape.size() != 3 ||
+            intrinsics->shape[1] != 3 || intrinsics->shape[2] != 3 || !(height_px > 0.0) ||
+            !(width_px > 0.0)) {
+            std::fprintf(stderr,
+                         "error: the camera file needs (frames,4,4) poses, (frames,3,3) "
+                         "intrinsics and an image size\n");
+            return 1;
+        }
+        const int available = static_cast<int>(poses->shape[0]);
+        camera.present = true;
+        camera.animated = flag(argc, argv, "--animate-camera");
+        camera.count = (std::min)(frames, available);
+        camera.frames.assign(static_cast<size_t>(frames) * 16, 0.0);
+        for (int frame = 0; frame < frames; ++frame) {
+            const float* pose =
+                poses->f32() + static_cast<size_t>((std::min)(frame, available - 1)) * 16;
+            // Camera-to-world is the transpose of the rigid world-to-camera, and the eye is
+            // -R^T t. The camera's own axes are OpenCV's (+Z forward, +Y down); FBX wants a
+            // camera looking down -Z with +Y up, which is that same rotation with its y and z
+            // columns negated.
+            double* cell = &camera.frames[static_cast<size_t>(frame) * 16];
+            double basis[9] = {0.0};
+            for (int row = 0; row < 3; ++row) {
+                double eye = 0.0;
+                for (int column = 0; column < 3; ++column)
+                    eye -= pose[column * 4 + row] * pose[column * 4 + 3];
+                // The camera-to-world rotation is the *transpose* of world-to-camera, so each
+                // row here is a column of the stored matrix; and the camera's own axes are
+                // OpenCV's (+Z forward, +Y down) while FBX wants -Z forward with +Y up, which
+                // is that rotation with its y and z columns negated.
+                basis[row * 3 + 0] = pose[0 * 4 + row];
+                basis[row * 3 + 1] = -pose[1 * 4 + row];
+                basis[row * 3 + 2] = -pose[2 * 4 + row];
+                cell[row * 4 + 3] = eye;
+            }
+            // An FBX camera node carries a quarter turn of its own: Blender's own exporter
+            // writes (-90, 0, -90) for a camera at zero rotation, and an importer takes it back
+            // out. The basis above is the plain view, so it is turned into that convention here.
+            for (int column = 0; column < 3; ++column) {
+                cell[0 * 4 + column] = basis[2 * 3 + column];
+                cell[1 * 4 + column] = basis[1 * 3 + column];
+                cell[2 * 4 + column] = -basis[0 * 3 + column];
+            }
+            cell[15] = 1.0;
+        }
+        const float* k = intrinsics->f32();
+        const double focal_px = k[0];
+        camera.focal_mm = focal_px > 1e-6 ? 36.0 * focal_px / width_px : 35.0;
+        std::printf("camera=%d frames animated=%d focal=%.2fmm\n", camera.count,
+                    camera.animated ? 1 : 0, camera.focal_mm);
+    }
     if (!fbx_path.empty()) {
         // How far the foot joints sit above the rest body's lowest vertex, measured
         // on the template surface the export rig was fitted to.
@@ -718,7 +792,7 @@ int main(int argc, char** argv) {
         const double sole_gap = surface_low < 1e17 ? std::max(0.0, toe_low - surface_low) : 0.0;
         if (!write_fbx(fbx_path, rig, roots, locals, frames, fps, flag(argc, argv, "--tpose"),
                        flag(argc, argv, "--origin"), flag(argc, argv, "--symmetric"), sole_gap,
-                       error)) {
+                       camera, error)) {
             std::fprintf(stderr, "error: fbx: %s\n", error.c_str());
             return 1;
         }

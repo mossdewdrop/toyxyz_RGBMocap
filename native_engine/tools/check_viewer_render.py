@@ -18,20 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "gpu_run" / "mocap_server.exe"
-BROWSERS = (
-    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-)
+# The browser the page is dumped from: Chromium-family, found per platform or through
+# `RGB_MOCAP_BROWSER` — see `runtime_names.browser`.
+from runtime_names import browser
 PORT = 8799
-
-
-def browser() -> Path | None:
-    for candidate in BROWSERS:
-        if candidate.is_file():
-            return candidate
-    return None
 
 
 def render(executable: Path, project: str, mode: str) -> bool:

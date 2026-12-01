@@ -24,6 +24,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import exe
+
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 SERVER = RELEASE / "mocap_server.exe"
@@ -73,7 +75,7 @@ def main() -> int:
     room = Path(tempfile.mkdtemp(prefix="char-api-"))
     root = room / "root"
     (root / "engine").mkdir(parents=True)
-    shutil.copy2(STAGE, root / "engine" / STAGE.name)
+    shutil.copy2(STAGE, root / "engine" / exe(STAGE.stem))
     shutil.copy2(SCRIPT, root / "engine" / SCRIPT.name)
     project = root / "projects" / PROJECT
     project.mkdir(parents=True)

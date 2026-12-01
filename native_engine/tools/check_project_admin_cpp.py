@@ -21,6 +21,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from runtime_names import link_tree
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -264,8 +266,7 @@ def main() -> int:
         mounted.mkdir(parents=True, exist_ok=True)
         (mounted / "project.json").write_text(json.dumps({"frames": 4, "fps": 30.0}),
                                              encoding="utf-8")
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "projects" / "linked"),
-                        str(mounted)], capture_output=True, text=True)
+        link_tree(str(mounted), str(root / "projects" / "linked"))
         status, listing = call("GET", "/api/projects")
         rows = listing if isinstance(listing, list) else []
         listed_id = next((row.get("id") for row in rows if row.get("id") == "linked"), None)
