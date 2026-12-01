@@ -2065,9 +2065,15 @@ std::vector<std::string> export_arguments(const fs::path& root, const fs::path& 
     if (settings.camera) {
         std::error_code code;
         const fs::path track = project / "flow_camera.npz";
-        if (fs::is_regular_file(track, code))
+        if (fs::is_regular_file(track, code)) {
             arguments.insert(arguments.end(),
                              {"--camera", track.generic_string(), "--animate-camera"});
+            // The take is in the scene the placement solved, and the tracked camera is not:
+            // without the world the shot sits beside the actor instead of filming it.
+            const fs::path world = project / "flow_world.json";
+            if (fs::is_regular_file(world, code))
+                arguments.insert(arguments.end(), {"--world", world.generic_string()});
+        }
     }
     return arguments;
 }
@@ -2911,9 +2917,18 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 }
             }
             if (ok) {
-                // The preview surface is derived from the same motion the viewer plays.
-                run_stage("motion_mesh", tools + platform::exe("export_mesh"),
-                          {"--model", model, "--prediction", prediction, "--out", out_text}, true);
+                // The preview surface is derived from the same motion the viewer plays, and has
+                // to stand in the same world: a deliverable moved to the origin moves the body
+                // with it, or the viewport draws it a scene away from its own skeleton.
+                ExportSettings mesh_settings;
+                std::string mesh_error;
+                read_export_settings(project, mesh_settings, mesh_error);
+                std::vector<std::string> mesh_arguments = {"--model", model,
+                                                           "--prediction", prediction,
+                                                           "--out", out_text};
+                if (mesh_settings.origin) mesh_arguments.push_back("--origin");
+                run_stage("motion_mesh", tools + platform::exe("export_mesh"), mesh_arguments,
+                          true);
                 // Whatever this person ends up with is what a scene export carries.
                 target.prediction = prediction;
             }
@@ -3749,40 +3764,36 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(answer));
         }
 
-        // The models the export dialog can offer: the PMX/PMD files already uploaded here, by
-        // name, each with the character assembled from it when there is one. Paths stay on the
-        // server, as everywhere else the page picks a file rather than typing one.
+        // The models the export dialog can offer: a character that was assembled here from a
+        // PMX/PMD, by the model's name. An upload nobody assembled is not a deliverable target —
+        // the dialog says so rather than listing files the export would fail on.
         if (tail == "/models" && method == "GET") {
             std::error_code walk;
-            std::vector<fs::path> files;
-            const fs::path incoming = characters / ".incoming";
-            if (fs::is_directory(incoming, walk))
-                for (const auto& entry : fs::directory_iterator(incoming, walk)) {
-                    if (walk || !entry.is_regular_file(walk)) continue;
-                    std::string extension = entry.path().extension().generic_string();
-                    for (char& letter : extension)
-                        letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
-                    if (extension == ".pmx" || extension == ".pmd") files.push_back(entry.path());
-                }
-            std::sort(files.begin(), files.end());
             Value list = Value::array();
-            for (const fs::path& file : files) {
+            std::vector<std::pair<std::string, std::string>> found;
+            for (const auto& entry : fs::directory_iterator(characters, walk)) {
+                if (walk || !entry.is_directory(walk)) continue;
+                Value origin;
+                bool stored = false;
+                if (!project::read_json((entry.path() / "import.json").generic_string(), stored,
+                                        origin, error) ||
+                    !stored)
+                    continue;
+                const Value* source = origin.find("source");
+                if (source == nullptr || !source->is_string()) continue;
+                const fs::path file(source->text());
+                std::string extension = file.extension().generic_string();
+                for (char& letter : extension)
+                    letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+                if (extension != ".pmx" && extension != ".pmd") continue;
+                found.emplace_back(file.filename().generic_string(),
+                                   entry.path().filename().generic_string());
+            }
+            std::sort(found.begin(), found.end());
+            for (const auto& [name, id] : found) {
                 Value item = Value::object();
-                item.set("name", Value(file.filename().generic_string()));
-                for (const auto& entry : fs::directory_iterator(characters, walk)) {
-                    if (walk || !entry.is_directory(walk)) continue;
-                    Value origin;
-                    bool stored = false;
-                    if (!project::read_json((entry.path() / "import.json").generic_string(),
-                                            stored, origin, error) ||
-                        !stored)
-                        continue;
-                    const Value* source = origin.find("source");
-                    if (source == nullptr || !source->is_string()) continue;
-                    if (fs::path(source->text()).filename() != file.filename()) continue;
-                    item.set("character", Value(entry.path().filename().generic_string()));
-                    break;
-                }
+                item.set("name", Value(name));
+                item.set("character", Value(id));
                 list.push(std::move(item));
             }
             Value answer = Value::object();
@@ -5346,7 +5357,10 @@ Response route(const fs::path& root, const std::string& method,
         if (have_face) arguments.insert(arguments.end(), {"--face", face_path.generic_string()});
         // The camera the motion was reconstructed against travels with the bone track, so MMD
         // plays the shot rather than a static view. A project without one writes bones only.
-        const fs::path camera_track = folder / "flow_camera.npz";
+        // `motion_camera.npz` is that camera already placed in the take's world — the export
+        // stage writes it beside the BVH — so the VMD needs no world maths of its own.
+        fs::path camera_track = folder / "motion_camera.npz";
+        if (!fs::is_regular_file(camera_track, code)) camera_track = folder / "flow_camera.npz";
         const bool have_camera = fs::is_regular_file(camera_track, code);
         if (have_camera)
             arguments.insert(arguments.end(), {"--camera", camera_track.generic_string()});

@@ -485,12 +485,13 @@ The character id keeps its UTF-8 name (only path-hostile characters are replaced
 `ShiniNet式マーちゃん_V0.9.2` used to become a row of underscores, because every byte
 of a non-ASCII name failed `std::isalnum` under the C locale.
 
-- **The export dialog picks a model, it does not take a path (2026-12-01).** The VMD row used to
-  be a text box for a server-side `.pmx` path; it is now a list of the models already uploaded
-  to the project (`GET …/characters/models`, by name, with the character built from each) and an
-  upload button that reuses the character upload. `POST …/vmd {model}` resolves the name inside
-  `characters/.incoming/` on the server, and the receipt returns `pmx_name` so the dialog reopens
-  on the same model — the path never reaches the page.
+- **The export dialog picks an assembled model, it does not take a path (2026-12-01).** The VMD
+  row used to be a text box for a server-side `.pmx` path; it is now a list of the characters
+  assembled here from a PMX/PMD (`GET …/characters/models`, by name) — a file that was only
+  uploaded is not offered, because the model is configured in the rig panel and the export only
+  picks it. `POST …/vmd {model}` resolves the name inside `characters/.incoming/` on the server,
+  and the receipt returns `pmx_name` so the dialog reopens on the same model — the path never
+  reaches the page.
 
 - **A bone name is bytes, and MMD names its bones in Japanese (2026-12-01).** `fbx_writer`
   refused every byte above 0x7F, so `retarget_rig` failed the whole take on 杏山カズサ and
@@ -526,6 +527,18 @@ three now take the reconstructed view (`<project>/flow_camera.npz`: `camera_RT_y
   and a camera source: the take's tracked view, or the shared scene camera the placement was
   solved against. `camera_source: "scene"` is what a cast needs; a project that asks for it and
   has none is refused rather than silently exported with the other one.
+- **Where the camera stands (2026-12-01, corrected).** The reconstruction world is
+  camera-centric: `camera_RT_yup`'s translation is not a scene position, so transforming the
+  tracked pose by the placement put the camera beside the actor, filming empty space. The
+  reference's own recipe is what the export now uses — the camera stands at the scene origin at
+  `camera_height` (from `flow_world.json`) and carries only the tracked *rotation*, times the
+  scene basis, frame by frame. The actor projects inside the frame at every sampled key
+  (e.g. 1227,631 and 782,641 in a 1920×1080 image). The placed track is written beside the take
+  as `motion_camera.npz`, so the VMD plays the same camera without doing the world maths itself.
+- **The preview surface follows the deliverable (2026-12-01).** "放在原点" moves the BVH to the
+  origin but `export_mesh` ignored it, so the viewport drew the body 7 m away from its own
+  skeleton (the surface at (-1.12, 1.03, 6.81), the BVH root at (0, 0.96, 0)). The surface now
+  takes the same `--origin`, and its first frame sits at the origin with the skeleton.
 
 ### B2g. VMD resamples any frame rate (2026-12-01)
 

@@ -1427,22 +1427,6 @@
         pmx.className = "wide";
         pmx.id = "export-pmx";
         row("dialog.export.pmx", pmx);
-        const pmxRow = document.createElement("div");
-        pmxRow.className = "side-row";
-        const pmxFile = document.createElement("input");
-        pmxFile.type = "file";
-        pmxFile.className = "assembly-file";
-        pmxFile.id = "export-pmx-file";
-        pmxFile.accept = ".pmx,.pmd";
-        const pmxUpload = document.createElement("button");
-        pmxUpload.type = "button";
-        pmxUpload.className = "button";
-        pmxUpload.id = "export-pmx-upload";
-        pmxUpload.textContent = t("dialog.export.pmxUpload");
-        const pmxStatus = document.createElement("span");
-        pmxStatus.className = "panel-note";
-        pmxStatus.id = "export-pmx-status";
-        pmxRow.append(pmxFile, pmxUpload, pmxStatus);
         const vmdRow = document.createElement("div");
         vmdRow.className = "side-row";
         const vmdButton = document.createElement("button");
@@ -1454,8 +1438,9 @@
         const vmdStatus = document.createElement("span");
         vmdStatus.className = "panel-note";
         vmdStatus.id = "export-vmd-status";
-        // The models offered are the PMX/PMD files already uploaded here, by name. A file that
-        // is not there yet is added with the same upload the character import uses, then picked.
+        // The models offered are the characters assembled here from a PMX/PMD, by name. An
+        // upload nobody assembled is not a deliverable target, so this list does not offer it —
+        // the model is configured in the rig panel, and the export only picks it.
         const loadModels = async (preferred) => {
           let answer = null;
           try {
@@ -1482,27 +1467,6 @@
           vmdButton.disabled = models.length === 0;
           if (preferred && models.some((model) => model.name === preferred)) pmx.value = preferred;
         };
-        pmxUpload.addEventListener("click", () => pmxFile.click());
-        pmxFile.addEventListener("change", async () => {
-          const picked = pmxFile.files && pmxFile.files[0];
-          if (!picked) return;
-          pmxStatus.textContent = t("dialog.export.pmxUploading", {name: picked.name});
-          try {
-            const target = `${RGB.Api.projectPath(project.id)}/characters` +
-                           `?name=${encodeURIComponent(picked.name)}`;
-            const reply = await fetch(target, {method: "POST", body: picked});
-            if (!reply.ok) {
-              const text = (await reply.text()).trim();
-              throw new Error(text || `upload failed (${reply.status})`);
-            }
-            const done = await reply.json();
-            pmxStatus.textContent = "";
-            await loadModels(done && done.name);
-          } catch (problem) {
-            pmxStatus.textContent = problem.message || String(problem);
-          }
-          pmxFile.value = "";
-        });
         vmdButton.addEventListener("click", async () => {
           const model = pmx.value;
           if (!model) {
@@ -1526,7 +1490,7 @@
           }
         });
         vmdRow.append(vmdButton, vmdStatus);
-        body.append(pmxRow, vmdRow);
+        body.appendChild(vmdRow);
         loadModels();
         // The project remembers the model it last exported to, the way it remembers every other
         // export choice; the route hands its name back in the last receipt.

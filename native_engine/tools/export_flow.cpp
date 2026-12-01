@@ -708,6 +708,8 @@ int main(int argc, char** argv) {
     // The camera the motion was reconstructed against, written beside the skeleton: one
     // camera-to-world matrix per frame, the OpenCV camera axes turned into FBX's.
     const std::string camera_path = option(argc, argv, "--camera");
+    // The world the placement solved: the take lives in it, so the camera has to as well.
+    const std::string world_path = option(argc, argv, "--world");
     fbx_writer::Camera camera;
     if (!camera_path.empty()) {
         artifacts::Archive camera_file;
@@ -735,32 +737,93 @@ int main(int argc, char** argv) {
                          "intrinsics and an image size\n");
             return 1;
         }
+        // The reconstruction world is camera-centric: the tracked translation is not a scene
+        // position. The placement fits the body against the mask as seen from a camera standing
+        // at the scene origin at `camera_height`, carrying only its rotation (times the scene
+        // basis) over from the track. That is the camera the deliverable has to carry — the
+        // reference app's own recipe — and it is why the raw translation must not be used.
+        double scene_basis[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+        double camera_height = 0.0;
+        if (!world_path.empty()) {
+            std::ifstream world_stream(world_path, std::ios::binary);
+            std::string world_text;
+            if (world_stream)
+                world_text.assign(std::istreambuf_iterator<char>(world_stream),
+                                  std::istreambuf_iterator<char>());
+            Value world;
+            std::string parse_error;
+            if (world_text.empty() || !Value::parse(world_text, world, parse_error) ||
+                !world.is_object()) {
+                std::fprintf(stderr, "error: cannot read the scene world: %s\n",
+                             parse_error.c_str());
+                return 1;
+            }
+            const Value* basis = world.find("scene_basis");
+            if (basis == nullptr || !basis->is_array() || basis->items().size() != 3) {
+                std::fprintf(stderr, "error: the scene world has no scene_basis\n");
+                return 1;
+            }
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    scene_basis[row * 3 + column] =
+                        basis->items()[static_cast<size_t>(row)]
+                            .items()[static_cast<size_t>(column)].number();
+            if (const Value* height_value = world.find("camera_height"))
+                if (height_value->is_number()) camera_height = height_value->number();
+        }
+        double shift[3] = {0.0, 0.0, 0.0};
+        if (flag(argc, argv, "--origin")) {
+            // The same move the skeleton gets: first frame at x = z = 0, height unchanged.
+            shift[0] = -roots[0];
+            shift[2] = -roots[2];
+        }
         const int available = static_cast<int>(poses->shape[0]);
         camera.present = true;
         camera.animated = flag(argc, argv, "--animate-camera");
         camera.count = (std::min)(frames, available);
         camera.frames.assign(static_cast<size_t>(frames) * 16, 0.0);
+        std::vector<float> placed_poses(static_cast<size_t>(frames) * 16, 0.0f);
+        const double eye[3] = {shift[0], camera_height + shift[1], shift[2]};
         for (int frame = 0; frame < frames; ++frame) {
             const float* pose =
                 poses->f32() + static_cast<size_t>((std::min)(frame, available - 1)) * 16;
-            // Camera-to-world is the transpose of the rigid world-to-camera, and the eye is
-            // -R^T t. The camera's own axes are OpenCV's (+Z forward, +Y down); FBX wants a
-            // camera looking down -Z with +Y up, which is that same rotation with its y and z
-            // columns negated.
+            // World-to-camera, expressed in the scene basis: the camera has no translation of
+            // its own beyond standing at the origin, so this is the whole pose.
+            double rotation[9];
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column) {
+                    double sum = 0.0;
+                    for (int inner = 0; inner < 3; ++inner)
+                        sum += pose[row * 4 + inner] *
+                               scene_basis[column * 3 + inner];
+                    rotation[row * 3 + column] = sum;
+                }
+            // The same view as a plain world-to-camera matrix, for whoever plays the take.
+            float* stored = &placed_poses[static_cast<size_t>(frame) * 16];
+            for (int row = 0; row < 3; ++row) {
+                for (int column = 0; column < 3; ++column)
+                    stored[row * 4 + column] = static_cast<float>(rotation[row * 3 + column]);
+                stored[row * 4 + 3] = static_cast<float>(
+                    -(rotation[row] * eye[0] + rotation[3 + row] * eye[1] +
+                      rotation[6 + row] * eye[2]));
+            }
+            stored[15] = 1.0f;
+
+            // Camera-to-world for the FBX, from that world-to-camera.
+            double placed_rotation[9];
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 3; ++column)
+                    placed_rotation[row * 3 + column] = rotation[column * 3 + row];
+            // The camera's own axes are OpenCV's (+Z forward, +Y down); FBX wants a camera
+            // looking down -Z with +Y up, which is that rotation with its y and z columns
+            // negated.
             double* cell = &camera.frames[static_cast<size_t>(frame) * 16];
             double basis[9] = {0.0};
             for (int row = 0; row < 3; ++row) {
-                double eye = 0.0;
-                for (int column = 0; column < 3; ++column)
-                    eye -= pose[column * 4 + row] * pose[column * 4 + 3];
-                // The camera-to-world rotation is the *transpose* of world-to-camera, so each
-                // row here is a column of the stored matrix; and the camera's own axes are
-                // OpenCV's (+Z forward, +Y down) while FBX wants -Z forward with +Y up, which
-                // is that rotation with its y and z columns negated.
-                basis[row * 3 + 0] = pose[0 * 4 + row];
-                basis[row * 3 + 1] = -pose[1 * 4 + row];
-                basis[row * 3 + 2] = -pose[2 * 4 + row];
-                cell[row * 4 + 3] = eye;
+                basis[row * 3 + 0] = placed_rotation[row * 3 + 0];
+                basis[row * 3 + 1] = -placed_rotation[row * 3 + 1];
+                basis[row * 3 + 2] = -placed_rotation[row * 3 + 2];
+                cell[row * 4 + 3] = eye[row];
             }
             // An FBX camera node carries a quarter turn of its own: Blender's own exporter
             // writes (-90, 0, -90) for a camera at zero rotation, and an importer takes it back
@@ -775,6 +838,29 @@ int main(int argc, char** argv) {
         const float* k = intrinsics->f32();
         const double focal_px = k[0];
         camera.focal_mm = focal_px > 1e-6 ? 36.0 * focal_px / width_px : 35.0;
+        // The camera in the take's own world, beside the take: the VMD writer plays it as-is,
+        // so one transform decides where the shot is instead of every consumer guessing.
+        if (!out_path.empty()) {
+            const fs::path placed_path = fs::path(out_path).parent_path() / "motion_camera.npz";
+            artifacts::Archive placed;
+            artifacts::Array poses_array = artifacts::Array::make_f32(
+                "camera_RT_yup", {static_cast<size_t>(frames), size_t{4}, size_t{4}});
+            std::memcpy(poses_array.bytes.data(), placed_poses.data(),
+                        placed_poses.size() * sizeof(float));
+            placed.add(std::move(poses_array));
+            artifacts::Array kept_k = artifacts::Array::make_f32(
+                "K", {intrinsics->shape[0], size_t{3}, size_t{3}});
+            std::memcpy(kept_k.bytes.data(), intrinsics->f32(), kept_k.bytes.size());
+            placed.add(std::move(kept_k));
+            artifacts::Array size_array = artifacts::Array::make_i64("image_size_hw", {2});
+            const int64_t size_values[2] = {static_cast<int64_t>(height_px),
+                                            static_cast<int64_t>(width_px)};
+            std::memcpy(size_array.bytes.data(), size_values, sizeof(size_values));
+            placed.add(std::move(size_array));
+            if (!artifacts::save_npz(placed_path.generic_string(), placed, error))
+                std::fprintf(stderr, "warning: cannot write %s: %s\n", placed_path.c_str(),
+                             error.c_str());
+        }
         std::printf("camera=%d frames animated=%d focal=%.2fmm\n", camera.count,
                     camera.animated ? 1 : 0, camera.focal_mm);
     }

@@ -138,17 +138,18 @@ def main() -> int:
             print(f"  a PMX that does not exist is refused ({status}) -> "
                   f"{'OK' if refused else 'FAIL'}")
 
-            # The dialog no longer types a path: it picks one of the models uploaded to this
-            # project, by name. The route lists them, and exports from the name alone — the
-            # resolved path stays on the server.
+            # The dialog no longer types a path: it picks a character that was assembled here,
+            # by the model's name. A file that was only uploaded is not offered — the model is
+            # configured in the rig panel — while the route still exports one by name for a
+            # headless caller.
             incoming = project / "characters" / ".incoming"
             incoming.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(PMX, incoming / PMX.name)
             status, listed = call("GET", "/api/projects/demo/characters/models")
             names = [entry.get("name") for entry in listed.get("models") or []]
-            listed_ok = status == 200 and PMX.name in names
+            listed_ok = status == 200 and PMX.name not in names
             ok.append(listed_ok)
-            print(f"  the uploaded models are listed by name ({names}) -> "
+            print(f"  an unassembled upload is not offered ({names}) -> "
                   f"{'OK' if listed_ok else 'FAIL'}")
 
             status, by_name = call("POST", "/api/projects/demo/vmd", {"model": PMX.name})

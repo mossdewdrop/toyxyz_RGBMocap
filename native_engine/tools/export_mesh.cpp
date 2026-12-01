@@ -26,6 +26,12 @@ std::string option(int argc, char** argv, const char* name) {
     return {};
 }
 
+bool flag(int argc, char** argv, const char* name) {
+    for (int index = 1; index < argc; ++index)
+        if (std::strcmp(argv[index], name) == 0) return true;
+    return false;
+}
+
 double value_at(const artifacts::Array* array, size_t index) {
     switch (array->dtype) {
         case artifacts::Dtype::F64:
@@ -110,6 +116,15 @@ int main(int argc, char** argv) {
     std::vector<float> translations(static_cast<size_t>(frames) * 3, 0.0f);
     for (size_t index = 0; index < translations.size(); ++index)
         translations[index] = static_cast<float>(value_at(trans, index));
+
+    if (flag(argc, argv, "--origin")) {
+        // The delivered BVH puts its first frame at x = z = 0; the surface has to follow it, or
+        // the viewport draws the body a scene away from its own skeleton.
+        for (int frame = 0; frame < frames; ++frame) {
+            translations[static_cast<size_t>(frame) * 3] -= translations[0];
+            translations[static_cast<size_t>(frame) * 3 + 2] -= translations[2];
+        }
+    }
 
     // The FlowHMR chain skins without pose correctives, so the preview matches it.
     std::vector<float> surface;
