@@ -120,6 +120,10 @@ fi
 if [ "$(uname -s)" != "MINGW"* ] && [ "$(uname -s)" != "MSYS"* ] && [ -d "$BUILD_DIR" ]; then
     (cd "$BUILD_DIR" && [ -e Release ] || ln -s . Release)
     (cd "$BUILD_DIR" && for f in *; do
+        # A name that already ends in `.exe` is a previous run's alias: aliasing it would leave
+        # `tool.exe.exe` behind, and the next run another. Shared libraries are not the checks'
+        # targets either, and `libfoo.so.exe` only adds noise.
+        case "$f" in *.exe|*.so|*.so.*|*.dll) continue ;; esac
         if [ -f "$f" ] && [ -x "$f" ] && [ ! -e "$f.exe" ]; then ln -sf "$f" "$f.exe"; fi
     done)
 fi

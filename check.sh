@@ -40,6 +40,19 @@ export RGB_MOCAP_NATIVE_VGGT_MODEL="$MODELS/graphs/flow/vggt_pose_enc_mha.onnx"
 export RGB_MOCAP_NATIVE_HAMER_EXE="$ENGINE/hamer_service"
 export RGB_MOCAP_NATIVE_HAMER_MODEL="$MODELS/graphs/hamer/hand_pose.onnx"
 
+# The page checks drive a Chromium-family browser and say "no browser installed" without one, which
+# reads like a pass. A Linux host usually has none in the places they look, so a Chrome-for-Testing
+# download beside the tree is picked up here; `RGB_MOCAP_BROWSER` in the environment still wins.
+if [ -z "${RGB_MOCAP_BROWSER:-}" ]; then
+    for candidate in "$HERE/../tools/chrome-headless-shell-linux64/chrome-headless-shell" \
+                     "$HERE/tools/chrome-headless-shell-linux64/chrome-headless-shell"; do
+        if [ -x "$candidate" ]; then
+            export RGB_MOCAP_BROWSER="$candidate"
+            break
+        fi
+    done
+fi
+
 if [ $# -gt 0 ]; then
     ONE=$1
     shift

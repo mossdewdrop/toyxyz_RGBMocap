@@ -332,10 +332,63 @@ runs of at most 6, jaw span 0.86, 100% of frames within 60 deg of frontal (yaw -
 First, the detector's box disagrees with a Haar proxy by ~40 px, and a second measurement withdrew
 the "decode is a cell off" reading that the first one suggested: the disagreement is 42 px whatever
 the crop is, and a bias in the anchor decode would scale with the crop, so the proxy is the weaker
-witness — what the stage does instead is offer the landmarker both the detector's crop and the
-reference's own body square and let its presence logit choose. Second, squint is, from 478
+witness. Second, squint is, from 478
 landmarks, the same measurement as blink: it is defined as the narrowing that is *not* a blink, a
 convention rather than a trained distinction.
+
+### The face stage on a talking-head clip, and the mesh on the page
+
+A user's clip — a 1080p bust shot, the face ~250 px wide — produced `0 tracked` from 257 frames
+with `best presence -5.3`. Three defects were behind it, and the first one hid the other two:
+
+- **The landmarker's "face present" head does not cross its own 50 % point on this conversion.**
+  Fed the crop whose 478 points sit exactly on the eyes, nose and jaw it reads -12..-22, against
+  -32 on a wall and -15 on a chest. It cannot gate anything; the earlier rule ("offer both the
+  detector's box and the body square, let presence choose") therefore always chose the body
+  square and then rejected it.
+- **The face detector's anchor layout was wrong, so its box was garbage.** Solved against the same
+  clip, whose landmark box is known: the 896 outputs are 16x16 cells with 2 anchors at stride 8
+  and 8x8 cells with 6 at stride 16, positioned at `(column*stride, row*stride)` — on that table
+  the argmax (index 776) is the cell holding the face, and its centre regressors decode to that
+  centre to within 1.5 px. The SSD-style table the stage shipped with put the same index at the
+  top of the frame, which is why the box always sat above the actor's head. The size regressors
+  are **pixels of the 128-wide crop**, not anchor-stride units: `raw[2]` = 51.8 against a 46-71 px
+  face, where the old `/128*stride` gave a 6 px box.
+- **The crop was the body square, which is out of distribution.** The landmarker is trained on a
+  face-filled square; the body square shows the face at 35-50 %, and since the model answers in
+  crop space the image-space face swung with the body box — measured 93-263 px wide across eight
+  seconds of a fixed camera, i.e. a face that visibly breathes and deforms. With the detector
+  fixed, the crop is the detector's box widened by 1.5 (MediaPipe's own recipe, and `face_margin`
+  in the stage) and presence turns positive on real footage (+25.9 on this clip).
+
+What the stage does now, and what the rest of the page relies on:
+
+- **The crop and the gate**: the detector's 1.5x box when it fires; gate at **detector score 0.75**,
+  the measured split between a face (0.84-0.99) and a face-like surface that is not one (the
+  recorded take's mannequin, 0.56-0.69 — 0.5, which MediaPipe uses, admits it). The body square
+  survives only as the fallback for a frame the detector does not score; `check_face_track_cpp`
+  holds the mannequin at "no face" while the real clip tracks 257/257.
+- **The tracked cloud is smoothed** with a causal exponential filter (alpha 0.35, about a
+  three-frame window) before it is written: per-frame landmark wobble reads as a shimmering face
+  on the overlay even when the 24 parameters behind it are smooth. Measured frame-to-frame change
+  in face width 9.07 -> 1.23 px.
+- **The mesh is written beside the parameters**: `face_landmarks.npy` (frames x 478 x 3 float32,
+  in clip pixels) next to `face_params.npz`, and served as a project file. The page draws it over
+  the clip — the only place an expression is visible at all, because the 3D viewport draws the
+  body surface and has no face of its own — and only for the take's own frames: clamping the index
+  pasted a stale mesh onto later pictures, which reads as a badly tracked face.
+- **The topology is MediaPipe's** (`FACEMESH_TESSELATION` plus the eye, brow, lip, oval and iris
+  contour sets from `mediapipe/python/solutions/face_mesh_connections.py`, Apache-2.0), packed as
+  base64 uint16 in `web/face_mesh.js` with the licence named in the file. Nothing else was
+  downloaded: the graphs were already in the tree.
+- **The chain's face stage has a switch** (`flow_options.face`, default on) beside HaMeR; a
+  `from: "face"` job — the sidebar's 重跑人脸 — runs it whatever the switch says. The page hides
+  the mesh checkbox until the project has a track.
+
+The tessellation is only drawn once the face is at least ~90 px on screen, with the contours over
+it either way: at the size the clip panel usually has, 2556 edges read as a green blob.
+
+
 
 Both limits of C1c's *gate* have since been closed as far as this machine allows: the blink now
 has to follow an independent OpenCV eye detector (0.91 on eye-less frames against 0.55, where it
@@ -873,7 +926,19 @@ the checks that promise them.
   `artifacts: 3/6 missing motion.fbx,motion_mesh.json,motion_vertices.f32` — which reads like a
   packaging regression. It is not: the `log tail:` line under it names the holders (measured
   once: msedge 9.4 GiB, the chain's own `sam_service` 7.9 GiB, VS Code 4.2, Blender 2.8). Read
-  that line before believing the artifact list, and re-run when the machine is quiet.
+  that line before believing the artifact list, and re-run when the machine is quiet. Measured
+  again on 2026-11-30 — `failed in 16s`, `Windows allocation headroom 0.56 GiB`, holders `msedge.exe
+  13.5 GiB, blender.exe 7.6 GiB, vggt_service.exe 6.0 GiB, Code.exe 4.8 GiB` — with the machine
+  otherwise healthy, and the same check green standalone minutes later. The `msedge` there is the
+  user's own browser (51 processes at the time), not a leak from the page checks: a `--dump-dom`
+  run leaves no browser behind (measured), so look at the holders before suspecting the suite. A
+  third run on the same day put the same guard in `check_browser_flow_cpp`'s reconstruct step
+  (`reconstruct: failed in 38s`, `Processing stopped because available system memory is low`), so the
+  red moves to whichever chain check runs while the machine is full. The numbers to compare against
+  are in `memory_pressure()`: a run is refused when available RAM is under a reserve of 8 % of the
+  machine clamped to 1-4 GiB (`RGB_MOCAP_RAM_RESERVE_MIB` overrides it) **or** when Windows'
+  allocation headroom is under **1 GiB** — 0.56 GiB is why these refusals happen, and they are the
+  guard doing its job, not a stage failing.
 - **The 4090 server runs the port on Linux.** `user@host` (key auth), tree at
   `/media/user/AIData/rgbmocap` — a copy of this repository, not a git clone, so a sync is a `tar`
   of `native_engine/{src,tools,CMakeLists.txt}`, `web` and `docs` into its `src/` (keep a backup
@@ -885,6 +950,105 @@ the checks that promise them.
   that interpreter. `build.sh` leaves `Release -> .` and `<tool>.exe -> <tool>` aliases in the build
   directory on non-Windows hosts, because the checks name Windows executables and a single-config
   generator writes them flat; without the aliases every check reports "not built" and skips.
+- **On Linux the server leaves through `std::_Exit`, and has to.** `main` breaks out of the accept
+  loop, logs `stopped`, lets the answer flush, and then ends the process outright instead of
+  returning. Returning runs the static destructors, and `g_queue_signal` — the global condition
+  variable the detached `job_worker` sits in — is destroyed while that waiter is still parked in it;
+  glibc's `pthread_cond_destroy` then waits on the waiter's futex forever. The symptom was
+  `POST /api/shutdown` logging `shutdown requested` and `stopped` while the process lived on, which
+  `check_shutdown_cpp` reported as `stopped: rc=None in 15.0s`. Windows' equivalent destroy is a
+  no-op, which is why only the 4090 saw it. Nothing needs unwinding: every log line is flushed as it
+  is written and stage children die with the parent (`PR_SET_PDEATHSIG`). Found by starting the
+  server under `gdb` — that host's `ptrace_scope=1` refuses an attach — and interrupting it after
+  the hang: thread 1 in `__run_exit_handlers` → `pthread_cond_destroy` → `futex_wait`, thread 2 in
+  `job_worker`'s `cond_wait`.
+- **An uninitialized `std::array` reads as zeros under MSVC and NaN under GCC.** `bvh_symmetric::apply`
+  parsed a BVH hierarchy into `std::array<Vec3, kBones> offsets; ends;` and wrote only the bones the
+  file names an `End Site` for; the rest were indeterminate. On Windows the memory happened to be
+  zero, which is exactly the convention the export skeleton uses, so nothing showed. On the 4090 the
+  same code reported `export_flow failed: error: symmetric: Non-finite rest pose: LeftHandMiddle2 end`,
+  naming a *different* bone each run — the tell for a garbage read. Value-initialized (`{}`), it is
+  deterministic and `check_export_cpp` / `check_fbx_export_cpp` pass on both hosts. The error message
+  now names the bone and the table (`rest` or `end`) for this reason. When a value differs between
+  MSVC and GCC and the input file is byte-identical, look for an unassigned aggregate before the
+  maths.
+- **The 4090 is shared.** ComfyUI has held ~18 GiB of the 24 GiB card for days, so the checks that
+  run the whole chain need a quiet card and fail otherwise: `check_multi_person_cpp` reports
+  `chain: failed` with the job log's `error:` line under it, and `check_full_chain_cpp` does the same
+  with its `vram:` peaks. On the busy card `flowhmr` reached `23971 MiB of 24564 MiB (idle 18934
+  MiB)` and died in `BFCArena::AllocateRawInternal`. Read the `idle` figure before believing a stage
+  regression — the plan correctly chose the fused SAM+VGGT layout for the *card*, and the card was
+  not ours. Measured in one suite on 2026-11-30: `check_camera_policy_cpp`'s `automatic` case reported
+  the same `BFCArena` line as `-> FAIL` while its other cases passed, and `check_sam_cpp`'s GPU pass
+  *stalled* — `sam_tokens` parked in `pipe_read`, `sam_service` with 59 threads all in `futex_wait`
+  or `poll`, 6.4 GiB resident and no CPU used for eleven minutes. `check_sam_cpp` now gives the token
+  pass a 20-minute deadline and says so, so a busy card fails one check instead of stopping the suite;
+  `--cpu` is the answer there (the CPU provider is bit-stable and measured cosine 0.998-0.999 against
+  the recorded GPU tokens on the same host). With `nvidia-smi` reporting **45 MiB free of 24 GiB**, a
+  full suite on 2026-11-30 came back `FAILED: check_camera_policy_cpp.py check_full_chain_cpp.py
+  check_multi_person_cpp.py check_sam_cpp.py` — 108 of 112 green, and all four are that contention;
+  the same tree is `ALL 112 CHECKS OK` on the Windows machine. `check_sam_cpp` failed through its
+  deadline (`sam_tokens did not finish in 20 minutes`) and the suite carried on, which is the point
+  of the deadline: a shared card costs one check, not the run. With the card released the same
+  checks pass — SAM ran on the GPU in minutes (cosine 0.9994-1.0000 against the recorded tokens, so
+  the provider really was used) and the chains completed; treat a `BFCArena` line in a suite log as
+  "someone else is on the card", not as a port defect.
+- **Two asset trees are not in the repository.** `_legacy_python/` (the Python reference the checks
+  diff against) and `models/graphs/face/` (6.9 MB: detector, landmarker, blendshapes) are ignored by
+  git, so a fresh deployment has neither. The missing face graphs are what turned the whole chain
+  into `error: no landmarker graph at .../models/graphs/face/face_landmarks_detector.onnx` →
+  `face stage failed` on the 4090, which reads like a broken install of the *binaries*; copy the
+  three `.onnx` files (and `_legacy_python/`) with the tree.
+- **`cmake --install` rewrites the RPATH on Linux.** `dist/engine/<tool>` is therefore not
+  byte-identical to `build_gpu/<tool>` even when it is the same build — same size, different bytes.
+  `check_deploy_cpp` compares bytes on Windows and sizes on POSIX for that reason; before this it
+  globbed `*.exe` in the installed tree, found nothing on Linux, and passed vacuously.
+- **The page checks need a Chromium, and found none on Linux.** Their candidate list was three
+  Windows paths, so ten checks reported `skipped: no browser installed` on the 4090 — which reads
+  like a pass. `runtime_names.browser()` now takes `RGB_MOCAP_BROWSER` first, then the Windows
+  paths, then `google-chrome` / `chromium` / `chrome-headless-shell` on `PATH`. Firefox is
+  deliberately not a candidate: the dumps need `--dump-dom`. A Chrome-for-Testing headless shell
+  (unpacked as a user, no `--no-sandbox` needed) sits at
+  `/media/user/AIData/rgbmocap/tools/chrome-headless-shell-linux64/chrome-headless-shell` on the
+  4090 and `check.sh` picks it up from `../tools/` when `RGB_MOCAP_BROWSER` is unset. With it, `check_workspace_cpp`
+  (export dialog, panels, lit controls, preview render), `check_contacts_ui_cpp`,
+  `check_language_ui_cpp`, `check_multi_actor_cpp`, `check_hands_cpp` and `check_cameras_cpp` all
+  pass on Linux. `check_browser_flow_cpp` then found a check bug of its own: it asked to trim
+  `[0, 24)` of whichever clip it got, and the fallback clip is twelve frames, so the server answered
+  `400 the range must fit the clip` and the page reported `window=none`. The requested take length
+  is now clamped to the clip's own frame count, and the whole page-driven chain (detect → trim →
+  reconstruct → 7/7 artifacts → playback → export dialog → preview) passes on Linux.
+- **`check_detect_cpp` is allowed a thousandth of a pixel.** With `RGB_MOCAP_CUDNN_ALGO` pinned the
+  detector is bit-stable in almost every run, but one run of an unchanged build on 2026-11-30 still
+  differed from the cached pass at frame 2 by 4.883e-04 px / 4.888e-06 in score. The limits are now
+  1e-3 px / 1e-5 (the pre-fix shape was 24 px / 2.8e-2), so a real regression is still three orders
+  of magnitude away while a rare sub-thousandth wobble no longer reads as red.
+
+
+- **Three reference checks skip on Linux, visibly.** `check_correct_cpp`, `check_correct_flow_cpp`
+  and `check_motion_correction_cpp` diff the C++ against `mocap.correction.correct_arrays`, whose
+  compiled runtime ships only as `_motion_correction.cp310-win_amd64.pyd`. They print
+  `skipped: the correction reference runtime is only built for Windows` and return 0;
+  `backend_available()` looks for a `.so` too, so building one for Linux would enable them. The
+  4090 also had no `dist/` tree at first, which made the packaged-chain checks skip; that is built
+  now (`build.sh <ort>`, without `--no-install`) and `check_dist_flow_cpp` runs there against the
+  repository's model store, because an install ships none.
+- **The 4090's SAM store already carries the fused graphs.** `models/graphs/sam` there has
+  `body_loop.onnx` (537 files against this tree's 523), so the fused layout loads instead of being
+  refused, and `check_vram_cpp` says so rather than calling the exit 0 a regression.
+- **Two checks write stub stage executables and must use the host's name.** The server spawns a stage
+  through `platform::exe()`, so a fixture that copies `project_probe.exe` to `people_stage.exe` is not
+  found on Linux and the job dies before it starts — which then read as `cancel queued: running -> FAIL`
+  in `check_jobs_cpp`. `native_engine/tools/runtime_names.py` holds `exe(name)` and `link_tree(target,
+  link)` (junction on Windows, symlink elsewhere), and the checks that build a temporary root use them
+  for both the stage names and the `models`/`data`/`web`/`engine` links.
+- **The legacy reference is git-ignored, so a deployment needs it copied.** `_legacy_python/` is not in
+  the repository; the 4090 has its own copy, and two of its modules needed the same platform pass:
+  `native_cuda.py` passed `creationflags` (a Windows-only argument) to `subprocess.run`, which raised
+  `ValueError: creationflags is only supported on Windows platforms` and took `check_detect_cpp`,
+  `check_reid_cpp` and `check_track_cpp` down with it; `correction.py` looked for the runtime by the
+  single `.pyd` suffix.
+
 
 - **The SMPL-X model is in the reference tree, not this one.** This tree installs
   `models/body_models/smplh` only; `E:	oyxyz_RGBMocap\modelsody_models` carries `smplx`

@@ -432,6 +432,24 @@ Three findings from the fixture that the descriptor now states explicitly:
   so `rest_local` translations read 40 where the world positions read 1.0166 m.
   `unit_scale` and `source_units` are recorded, and the descriptor's buffers are
   metres and world space — the two spaces are never mixed silently again.
+- **A file can label itself centimetres and hold metre-sized numbers (2026-12-01).**
+  `Mio Main Outfit.fbx` declares `UnitScaleFactor 1.0` — centimetres — and was
+  rebuilt by Blender 2.79's FBX IO: 24 of its 335 model nodes carry `Lcl Scaling 100`
+  under a parent that divides it back out, so Blender believes the label and the
+  whole character arrives at 1.66 cm (mesh and armature agree; the take followed
+  at the same scale, root offset 9.8 mm). The importer now reads the file's own
+  record — `UnitScaleFactor`, the count of model nodes at 100 (or 0.01), `Creator`
+  — and, when the measured figure falls outside 5 cm–20 m, multiplies by the power
+  of ten that lands it near 1.7 m: ×100 here → 1.553 m, recorded as
+  `normalized {factor, height_before, note, creator, unit_scale_factor,
+  models_at_100}`. A figure inside that band is taken as it arrived, so a chibi
+  rig is not "corrected".
+- **A joint-only FBX has no lengths, only a default.** Blender fills the same
+  0.01 in for all 239 bones of that rig, and the panel drew every leaf at it —
+  65% of a 1.66 cm body became a spike. When the declared lengths of a rig never
+  vary, the importer measures them from the joints (mean distance to children,
+  leaves 0) and the panel sizes a leaf's nub from its own joint gap, capped at a
+  typical segment; a declared leaf length is never used.
 - **`Bone.matrix_local` is armature-absolute, not parent-relative.** The
   parent-relative matrix has to be derived per bone; writing the absolute one as
   "local" is the mistake that made the first draft compose 289 m of offset.
@@ -441,6 +459,82 @@ Three findings from the fixture that the descriptor now states explicitly:
 A vocabulary hint is worthless on this rig (137 of 149 bones get none, and
 `topology` calls the hands, hips and chest "fans" exactly as it calls the hair),
 which is the evidence for B2's rule: geometry decides, hints only order the UI.
+
+**PMX arrives through MMD Tools (2026-12-01).** `rig_import.py` reads the file's own
+header (`PMX `, `Kaydara FBX Binary`, `; FBX`), so a PMX imports even when the caller
+still says `--kind fbx`; it enables the vendored MMD Tools 4.5.14 (GPL, under
+`third_party/character_import`, shipped to `engine/` by CMake) together with the
+pure-Python OpenCC it imports, and imports at 0.08 — one MMD unit is eight centimetres,
+the reference importer's own scale. Measured on `ShiniNet式マーちゃん_V0.9.2.pmx`:
+387 bones, 28,291 vertices, 1.589 m tall, mapped to 22/22 body slots and 27/30 finger
+bones by the Japanese vocabulary the mapper already carried (ひじ / 手首 / ひざ /
+足首 / つま先 / 上半身 / 下半身). Three things that rig forced:
+
+- **A controller is not anatomy.** The importer now hints IK targets, deform copies,
+  dummies and 補助 bones as `helper` (twist bones, 捩, are *not* helpers — they carry
+  the limb), and the leg search skips a candidate set that is nothing but helpers:
+  足IK親, a child of the master root at floor height, used to take the thigh slot.
+- **The thigh is the knee's parent.** MMD hangs its thighs off 腰キャンセル under
+  下半身, a sibling of the spine's 上半身 and never on the spine, so a symmetric-pair
+  search down the spine cannot see them; the knee a name claimed gives the thigh.
+- **Finger roots are read from the hand the map names**, not from the end of the arm
+  chain: the chain stops on the twist bones (腕捩 / 手捩) but the finger roots hang
+  off 手首.
+
+The character id keeps its UTF-8 name (only path-hostile characters are replaced);
+`ShiniNet式マーちゃん_V0.9.2` used to become a row of underscores, because every byte
+of a non-ASCII name failed `std::isalnum` under the C locale.
+
+- **The export dialog picks a model, it does not take a path (2026-12-01).** The VMD row used to
+  be a text box for a server-side `.pmx` path; it is now a list of the models already uploaded
+  to the project (`GET …/characters/models`, by name, with the character built from each) and an
+  upload button that reuses the character upload. `POST …/vmd {model}` resolves the name inside
+  `characters/.incoming/` on the server, and the receipt returns `pmx_name` so the dialog reopens
+  on the same model — the path never reaches the page.
+
+- **A bone name is bytes, and MMD names its bones in Japanese (2026-12-01).** `fbx_writer`
+  refused every byte above 0x7F, so `retarget_rig` failed the whole take on 杏山カズサ and
+  ShiniNet式マーちゃん with `error: fbx: invalid bone name` — and because the FBX was written
+  *before* the BVH, no animation came out at all. The check now accepts valid UTF-8 (still
+  refusing the `:` separator, control bytes and malformed sequences), and the BVH is written
+  first so an export that fails afterwards cannot cost the operator the motion. Both MMD rigs
+  retarget (187 and 387 joints) and Blender reads the produced FBX back with 全ての親 /
+  下半身 / 足.L intact.
+
+### B2f. The camera travels with the deliverable (2026-12-01)
+
+Every export used to leave the camera behind: the VMD carried bones and expressions only, the
+FBX carried bones, and the `.blend` bundle always used whatever camera it found on disk. All
+three now take the reconstructed view (`<project>/flow_camera.npz`: `camera_RT_yup` as
+(frames,4,4) world-to-camera in OpenCV's frame, `K` as (frames,3,3), `image_size_hw`).
+
+- **VMD camera track.** `vmd_export --camera` writes one MMD camera key per 30 Hz frame:
+  position is the point the camera looks at (MMD puts the eye `distance` further along the
+  view), rotation is euler in MMD's own order, the field of view is the vertical angle from `K`
+  in whole degrees. Verified against MMD's semantics through the vendored MMD Tools: a key that
+  lands on a source frame decodes back to **0.019° of direction and 1e-6 units of position**;
+  the 1.07° worst case across the track is the 25→30 fps interpolation between source frames,
+  not the convention.
+- **FBX camera animation.** `export_flow --camera --animate-camera` adds a camera Model plus a
+  camera NodeAttribute (35 mm, `ApertureMode Horizontal`, near/far 0.01/10000) under the scene
+  root, with `Lcl Translation` and `Lcl Rotation` curves on the same key grid as the skeleton.
+  An FBX camera node carries a quarter turn of its own — Blender's own exporter writes
+  `Lcl Rotation (-90, 0, -90)` for a camera at zero rotation — so the basis is turned into that
+  convention before it is written. Measured in Blender: **position exact (0.0000 m)**, view
+  within **2.3°** at the most tilted frames (0° at the first).
+- **The camera is a choice, not a constant.** The export dialog carries "camera animation" (FBX)
+  and a camera source: the take's tracked view, or the shared scene camera the placement was
+  solved against. `camera_source: "scene"` is what a cast needs; a project that asks for it and
+  has none is refused rather than silently exported with the other one.
+
+### B2g. VMD resamples any frame rate (2026-12-01)
+
+The writer used to accept only whole multiples of 30 and refused a 25 fps take — which is the
+common MMD case, and it made the VMD deliverable unreachable for this project entirely. It now
+resamples *between* frames (linear on the take's channel values, the same clock for the
+expression track), so 25→30 writes 1,413 keys from 1,178 frames with the timing unchanged.
+`check_vmd_export_cpp.py` asserts both directions: 60 fps decimates to 6 keys, 24 fps
+interpolates to 7.
 
 **The import is a stage (2026-11-28).** `tools/rig_import_stage.cpp` starts
 Blender with the shipped script, imports into `<out>.partial`, validates what came
@@ -498,6 +592,32 @@ What the panel still has to add: the browser overlay, the one-click L/R flip and
 per-slot correction, and writing `map.json` back into the project. Until then
 `rig_infer --out` produces the file the export stage will read.
 
+**2026-12-01 — the limb walk was rewritten, because it only worked on clean rigs.**
+On Flayn (301 bones) it filled 16 of 22 slots: `LeftArm`/`RightArm` empty, and the
+clavicles reported as forearms. The walk had been "follow the deepest child until a joint
+with four or more children", which reads the *first helper cluster* as the hand — Flayn
+hangs a ring of twelve bones off each wrist and three more off each elbow, so the arm
+stopped at its clavicle. The rules now:
+
+| Step | Rule |
+|---|---|
+| Pelvis | the spine bone the two floor-reaching chains hang from, provided they sit on opposite sides of the midline and at least 0.06 H apart; the 0.62 H height ratio is only the fallback |
+| Limb chain | from the limb root, follow the child *furthest away* at each joint (distance, not projection — a foot reaches forward as well as down) |
+| End of limb | the joint that fans out into three or more outward branches: a palm, or the ball of a foot |
+| Split wrist / ankle | a hair-thin joint feeding a full-length one is followed through and then dropped: the trim removes the joint the limb passes straight through, else the tip |
+
+Flayn now comes out at 20 of 22 — the two empty slots are toes the rig does not have —
+with the arm chain `Bone_25/27/29/31` (clavicle, upper arm, forearm, hand) and proportions
+arm 0.442 m, leg 0.729 m, shoulders 0.262 m on a 1.517 m body. Fingers go from 14 to 20 of
+30 (the rig's hands are incomplete). The split-joint rules were checked on two synthetic
+descriptors — the same skeleton built with a plain arm and leg, and again with a wrist and
+an ankle joint of its own — and both come out 22 of 22.
+
+**Not yet re-run: `check_rig_infer_cpp.py` on Anna.** Her descriptor needs Blender to
+build and the 4090 has none, so that check has to run on the Windows machine before this
+ships. Anna's expected answer is unchanged (hips `jnt_002`, arms `015/017/019/021`, toes
+empty), but nothing has confirmed it since the walk changed.
+
 ### B2b. The map's HTTP surface (done 2026-11-28)
 
 The endpoints the panel will use are in `server.cpp` and tested against a real
@@ -553,6 +673,412 @@ slot list into nodes captured at render time left the visible panel empty once t
 dialog re-rendered, so every write now looks the node up by id; and the selftest
 read values from rows that `refresh()` had already replaced, which reported a
 successful assignment as `null`.
+
+### B2c. The assembly panel, second pass (2026-12-01)
+
+The click-the-slot-then-click-the-joint gesture is gone, and with it the walk that
+advanced the list by itself. Three gestures remain, and nothing else assigns a bone:
+drag a bone from the canvas onto a slot row; click a slot to open the bone menu
+(searchable, hierarchical, opened only on demand — it used to be permanently docked);
+click a slot's pipette and then a bone on the canvas. A bare click on a bone does
+nothing, which is now verified rather than assumed.
+
+The panel also draws the character's own surface behind the bones, at a third of an
+opacity and with no outline. Two defects kept it from appearing at all:
+
+- **It was empty, not missing.** All 31k triangles went into one `Path2D` and got a single
+  `fill`. A closed surface cancels itself under the nonzero winding rule — every ray that
+  enters comes back out — so a 499×514 canvas had 1420 painted pixels. Coverage is now
+  accumulated span by span into an `ImageData`, which cannot cancel.
+- **It took 880 ms a frame**, so the view stalled whenever it settled. The same scanline
+  pass costs 10 ms full and 7 ms decimated; the earlier `Path2D` fill was the whole cost.
+
+Bone lengths came from the wrong place too. A chain bone is now exactly as long as the rig
+says, in the direction it leaves its parent. A *leaf* bone has no child to measure and its
+declared length runs from a fingertip to a helper bone a third of the body long, so a leaf
+is drawn as a nub the size of a typical segment — 173 full-length diamonds were burying the
+rig under geometry that read as a broken skeleton.
+
+All five are checked in Chromium 158 against the 4090 through CDP
+(`Input.dispatchMouseEvent` for the drag and the pick), not by reading the code: the drag
+lands `Bone_1026` on `LeftArm`, the empty-slot pipette assigns `Bone_205` to `LeftToeBase`,
+a plain click assigns nothing, and the menu lists 301 rows indented 6/16/26/36 px.
+
+**The view itself (2026-12-01, second pass).**
+
+- The camera is the scene's own model (`renderer.js`: an orbit around a target, then a pinhole
+  projection with a 45° field of view), with the descriptor's Z up in place of the scene's Y.
+  Bones nearer the camera are longer and thicker, and zoom dollies the camera instead of
+  scaling the picture. Left drag orbits on both axes, shift-drag or the middle button pans,
+  the wheel zooms, and `复位视角` puts all four back. Measured through CDP: a 60×40 drag moved
+  yaw 0.25 / pitch 0.40, a shift-drag moved the pan 60/36 px, reset returned every value.
+- **The surface follows the pan.** The raster is built in a layer 420 px larger than the
+  canvas, without the pan, and blitted at the pan offset — so panning moves it instead of
+  leaving it behind, and does not rebuild it (the layer key is unchanged across a pan; a
+  rebuild costs 15 ms and would have to run every frame).
+- `绑定姿势 / 动作姿势` switch what the rig shows. The pose switch reuses `posedPositions()` —
+  the take's own joints — which was already there for the preset thumbnails.
+- **`目标 A-pose`** is the target list drawn as a figure: the 22 slots laid out on a body in
+  A-pose, beside the rig and never instead of it. Each joint is a drop target for a carried
+  bone, opens its slot's menu when clicked, and shows the slot name (the mapped bone on hover).
+  Verified: dragging a bone onto the Hips joint replaced its mapping.
+- A hovered bone is filled bright over its whole length, not just at the joints, and a
+  carried bone shows a floating name plate while the slot row or target joint under the
+  pointer takes the drop highlight.
+- The slot column is the body's tree (hips → spine → neck/arms, hips → legs), indented by
+  depth, instead of 22 flat rows.
+- **The hands are editable too** (2026-12-01): each hand carries its five fingers of three
+  phalanges — the same 30 slots the export rig writes — interleaved under the hand slot, with
+  the same three gestures as the body (drag, menu, pipette) and the same flip/save path. The
+  map's `fingers` group is what the retarget reads, so a finger corrected here is a finger
+  corrected in the take.
+  Adding them broke the A-pose figure for a while: the figure was built from the slot list,
+  and a finger slot has no canonical position on a mannequin, so every bone's head came out
+  undefined and the canvas painted nothing. The figure now reads the twenty body slots and
+  nothing else. It also draws the slots as the same octahedra the rig uses (filled, so a drop
+  target looks like a bone rather than a stick), and a joint under a carried bone repaints
+  amber — the highlight lives in the figure's own canvas, so the drag has to ask for that
+  repaint itself.
+- **Feet on the floor.** The preview used to anchor the character vertically on its lowest
+  *joint*, and a sole sits two or three centimetres below its ankle, so the character stood
+  sunk into the grid. It now compares the lowest *vertex* of the body's surface with the
+  lowest vertex of the character's baked one, which puts both on the same floor.
+- **The same draw call as the body.** The character's triangles used to go through back-face
+  culling while the body's did not; an imported mesh has no guaranteed winding, so a skirt or
+  a sleeve could come out inside-out — a hole rather than a surface. Both passes now draw
+  two-sided, with the same shader, the same vertex-stream layout and the same
+  one-upload-per-frame path.
+- The panel's own surface used to fall back to one triangle in eight while the view was being
+  turned — a hedge from when the rasteriser took 880 ms. The scanline one takes 10 ms, and
+  the decimated copy read as loose shards of triangles, so the whole surface is drawn even
+  mid-drag now.
+
+**The palm, and the highlight that was not repainting (2026-12-01, third pass).**
+
+- The drop highlight in the figure was written but never seen: the drag branch called
+  `markDrop`, which only moved classes on the list rows, and the repaint it needs was left to
+  the release. `markDrop` now asks the figure to redraw itself whenever the slot changes, so
+  the joint under a carried bone turns amber *before* the button comes up. Measured through
+  CDP: the joint reads amber (55 px) while the bone is held over it.
+- The finger slots got their own page: `身体 / 手掌` at the figure's bottom-right corners the
+  mannequin, and `左手 / 右手` picks the hand — sixteen bones (wrist plus five fingers of
+  three), thumb splayed, each phalanx fed by the same three gestures and the same drop
+  highlight. It exists because a hand is two centimetres on the mannequin: at that size no
+  finger joint can be hit, which is why the body figure never drew them. Verified: the page
+  shows sixteen segments, a bone carried onto `LeftHandIndex1` lights it and lands in the
+  map's `fingers` group, and `右手` mirrors the figure.
+- A finger now lands in `fingers` by the slot's **name**, not by whether the map already has
+  that group: a map built before the finger slots existed carries no `fingers` group at all,
+  and the old test wrote the finger into `body`, where the export never looks.
+- Every filled slot row carries an **✕** that empties it: the map entry goes to null (or to
+  the `fingers` group's null) and its confidence to 0, the row turns to `—` one gesture from
+  being filled again, and the save button lights. It is its own button, so a click on it never
+  opens the bone menu. Verified on Dedue: 40 filled rows carry exactly 40 ✕ and no empty row
+  carries one; `LeftArm` went `Bone_27` → null and `LeftHandIndex1` `Bone_46` → null. The fifth
+  column needed the name and bone tracks to be `minmax(0, …)` with ellipsis, or the deepest
+  finger rows pushed a horizontal scrollbar into the column.
+- The list and the figure now highlight the same slot. The figure's amber fill follows the
+  **armed** slot, and a row under the pointer arms it, so scanning the column lights the joint
+  it stands for (`Hips` returns to its mapped blue as the pointer moves on). A finger row of
+  the other hand also turns the palm page to that hand, since otherwise the row's joint is not
+  on the page at all. Clicking a joint does the reverse: it arms the slot, scrolls its row into
+  the middle of the column and flashes it for a second before the bone menu opens — the column
+  is 52 rows and `LeftLeg` sits at 46, well below the fold. Verified: hovering `LeftLeg` paints
+  its joint amber while `Hips` stays blue; hovering `RightHandIndex1` from the left palm turns
+  the page to the right one; a click on `Hips` with the column scrolled to 1213 px brings it to
+  0, in view, with the menu open.
+- The click-to-locate half did not work at first for any row below the top, and the fix is two
+  structural details. The menu was an absolutely positioned child of the *scrolling* column,
+  so it travelled with the content — opened for row 46, it scrolled out of sight. And
+  `search.focus()` after opening it scrolls its scroller so the input is visible, which dragged
+  the column straight back to the top. The rows now scroll in their own box (`#assembly-rows`)
+  under a menu that overlays the column, and the focus takes `preventScroll`. Verified:
+  `LeftToeBase` (row 49 of 52) from `scrollTop` 0 lands at 1196 and in view, `Hips` from the
+  bottom lands at 0, and the menu's top stays at 533 px while the list scrolls to 600 under it.
+- **The orbit was inverted.** The scene's camera sits at `(sin yaw, -cos yaw)` of the target,
+  so adding the drag to yaw walked the camera *with* the pointer and turned the model against
+  it. Drag right now subtracts, which turns the model the way the hand goes (measured: an
+  80 px drag takes yaw −0.35 → −1.15, so the camera orbits left and the model turns right).
+
+**Bone thickness.** A leaf — a fingertip, a hair tip, the top of a head — is as thick as its
+parent, because a rig gives a leaf whatever length it likes and a nub sized from that length
+covered the bones around it. A bone with no parent to inherit from takes the average of the
+rig's ten thinnest bones.
+
+### B2e. The take builds itself when the character is played (2026-12-01)
+
+The generate button is gone, and so is the panel's own retargeting. Assembling now only edits
+the map: an assignment, a clear or a flip is written to `map.json` half a second later —
+quietly, because the status line belongs to what the operator did, not to bookkeeping — and
+the retarget reads that file from disk. The motion is produced where it is watched: selecting
+a character in the viewport, or pressing play with one selected, asks for the take receipt,
+and a take that is missing or stale — the rig, the map or the solver changed since it was
+written — is rebuilt there and then (`building <name>'s motion…` in the status line) before
+the character is loaded and played. The panel only reads a take that already exists: the pose
+preview and the `take.fbx` download work after the first play and say so before it.
+
+Why the move: retargeting after every edit spent a second of GPU work per keystroke for an
+animation nobody was watching, and a take built while the map was half-finished is exactly
+the one the operator forgets is stale. Play is the only moment the motion is needed.
+
+### B3e. The hand chain, measured (2026-12-01)
+
+The hand and the fingers were only rest-aligned behind `--align-hands`, off by default, and
+on a rig whose rest hand differs from the source's that hands it the source's world frame
+whole. Dedue's mapped fingers came out **60.0–61.7 degrees** off on every phalanx at every
+frame of the recorded take; the palm normal was 44.6 degrees off. With the alignment on, every
+phalanx pair tracks the source's own deltas exactly (**0.0 degrees**, and the take's finger
+motion over 1100 frames reproduces the source's: 172.4, 98.4, 101.7, 134.1 degrees) and the
+palm normal is 24.8. So the alignment is now the default — `retarget_rig --no-align-hands`
+keeps the old behaviour for a rig whose hand already matches its source, and the server's
+take request defaults `align_hands` to true.
+
+**One direction is not enough to place a palm.** Rest-aligning the hand on a single finger
+left the palm rolled: the finger *directions* were exact but the hand they grew out of was
+turned, and the fingers were splayed 37–47 degrees wider than the source's at every frame
+because five fingers share one hand bone. The hand is now aligned on its **plane** — wrist to
+index and wrist to pinky — which fixes the whole rotation. Measured on Dedue, same frames:
+
+| | single finger (before) | palm plane (now) |
+|---|---|---|
+| palm normal against the source | 24.8 deg | **0.0** |
+| index base direction | 37.3 deg | **0.0** |
+| middle / ring / pinky base | 40.5 / 43.8 / 46.5 | **2.3 / 4.8 / 7.1** |
+| thumb base | 0.0 | 29.8 |
+| every bent phalanx pair | 0.0 | 0.0 |
+
+Where the fingertips land, against the source's own scaled to the hand (Dedue's hand is
+1.047 times the source's): index 1.8–2.0 cm, middle 1.1–1.8, ring 1.8–2.3, pinky 1.7–2.2 — on
+a 15 cm hand, with two bones where the source has three. The thumb is 4.6–4.9 cm, which is
+mostly its base: it is the one direction a hand bone cannot move.
+
+The thumb is the one that moved the other way, and it is the honest trade: it hangs off the
+same bone but outside the index–pinky span, so a plane fitted to those two leaves Dedue's
+thumb, which sits 30 degrees off that plane in its own rest pose, where its rest puts it. Any
+plane through the wrist trades one finger against the others; the plane of the index and the
+pinky puts the four bent fingers right and lets the thumb keep its own shape.
+
+Two things remain true and are now stated as numbers rather than impressions:
+
+- **The palm spread cannot be fixed by the hand bone.** Five fingers hang off one bone; where
+  each grows is the rig's own rest geometry. Dedue's hand is 35–47 degrees wider than the
+  source's, and no rotation of that one bone moves it. The check reports it and does not
+  assert it.
+- **Only mapped phalanges are driven.** Dedue maps two bones per finger, so the third slot is
+  empty and the take writes 20 finger bones, not 30 (`retarget fingers: 20 bones driven, 10
+  slots unmapped`).
+
+`check_retarget_pose_cpp.py` now compares the ten bent-phalanx pairs as well (its map lookup
+reads both the `body` and `fingers` groups), holds them to the same `--max-deg`, and prints the
+palm spread beside the foot gap. On the restored Dedue take it reads: worst 5.6 deg on the
+left clavicle, every finger 0.0, palm spread up to 46.5 (not asserted) — `ok`.
+
+### B2d. The character in the scene (2026-12-01)
+
+The retargeted take used to be visible only inside the assembly panel, as a 2D pose. The
+3D viewport now has a character selector beside **Frame All**: it lists the project's
+`characters/*` and plays the chosen one's `take.bvh` through the timeline.
+
+- `renderer.js` gains `state.character` and `setCharacter({name, parsed})`. The take is
+  drawn as one more actor — its bones in a warm colour, so the motion's skeleton and the
+  character's read apart — and the badge above it carries the character's name.
+- The take is one frame per motion frame (`retarget_rig` writes the same count), so the
+  scene's frame indexes it directly.
+- **The take's root travels the source path scaled by the leg-length ratio** — the
+  reference's rule, verified on a real take: over 1177 frames the source's hips move
+  (Δx 1.53, Δz 3.44) m and the character's move (1.29, 2.90) m, a ratio of 0.84. Drawn as
+  written, the character walks a metre behind the person it was retargeted from. The
+  preview therefore anchors the character horizontally on the actor's root and vertically
+  on the same floor. That is a display decision: the exported file is untouched.
+- The list is re-read when the control is used, so a character imported in the assembly
+  panel appears without reloading the page; a character that is retired takes its take
+  with it.
+- **The default model steps aside.** With a character selected, the motion's body and its
+  skeleton are not drawn at all — the pair of a body and a rig in the same place is what
+  made the view unreadable — and the character's own badge is the only one left.
+- **`Only mapped bones`** (viewport footer, shown once a character is selected) drops every
+  joint the map did not fill: Flayn's 301 joints come down to the 29 the slots name.
+
+**The character's own surface (2026-12-01, third pass).** It renders now, and the rule that
+made it work is the take's own convention, verified rather than guessed:
+
+> a bone's skin matrix is `q = pose + R · C · (p − rest)`
+
+`pose` and `R` are the take's world position and rotation for that bone, `rest` is the
+bone's bind position from the descriptor, and `C` maps the descriptor's Z-up into the BVH's
+Y-up, `(x, y, z) → (x, z, −y)`. The check: applying that transform to a bone's child lands
+the child exactly where the take puts it — **0.0000 m error over all 98 single-child
+chains**, against 0.078 m for the inverse-bind formulation and 5 m for a raw one. The take
+stores its channels as deltas from the rest pose (`retarget_rig`: `delta = pose · rest⁻¹`),
+which is why an inverse bind built from the descriptor's own world matrices was the wrong
+input for it: positions survive that misreading, rotations do not, and the character's legs
+bent 90° under an upright skeleton.
+
+Against the standard person it cost about **45 ms a frame** in the browser (31k triangles,
+20k vertices, four influences each, re-skinned on every frame change), so it got the body's
+treatment:
+
+- `tools/export_character_mesh` bakes the take into `char_vertices.f32` (frames × vertices
+  × 3), `char_faces.u32` and `char_mesh.json` beside it, using the rule above. The take
+  export runs it automatically after `retarget_rig`; a bake that fails leaves the take
+  usable.
+- The server serves those three files from the character folder and answers byte ranges.
+  Streaming one 243 kB frame per seek was the first cut and the wrong one: a network round
+  trip per frame cannot keep up with playback, so the character fell behind the skeleton it
+  belongs to — the complaint "it does not update in real time, unlike the standard one". It
+  is now held **whole**, exactly like the body's vertices (`Float32Array` once, then a
+  `subarray` view per frame), and the renderer builds that frame's triangles and normals the
+  same way it does for the body. Measured on the 4090: a seek costs 32–38 ms without a
+  character and 40–48 ms with one, i.e. the surface adds ~6 ms cold and nothing once a frame
+  has been drawn.
+
+### B3d. Two-bone leg IK, and why it is not on yet (2026-12-01)
+
+`retarget_rig --leg-ik` solves each leg so the ankle lands on the source's ankle position
+(relative to the hip, scaled by the leg ratio), keeping the bend plane the transfer chose.
+It works — the ankle in the written take matches the solver's target to **0.000 m**, checked
+by reading the file back — and it is off by default, because the numbers say it does not yet
+buy what it looks like it should:
+
+- **Foot gap.** The check's figure (5–9.7 cm) normalises by the *straight* hip-to-ankle
+  distance ratio (1.028), while the solver scales by the reference's rule — thigh plus shin,
+  averaged over the legs (≈1.135). Both are "right" for their own definition, so the gap
+  cannot reach zero against the solver's target: it is a metric mismatch, not foot error.
+- **Slide.** While the source's foot is planted (it moves < 2 cm in a frame, 821 frames on
+  the left foot and 847 on the right), the take's foot moves at most **2.4–3.3 cm a frame
+  without IK and 2.5–3.0 cm with it** — no real difference, because the IK target itself
+  travels with the hips.
+
+What the feet actually need is a **foot-lock**: while the source's foot is planted, hold the
+IK target where it was rather than where the hips took it. That is written and measured:
+
+- A held foot is **perfectly still** — the slide metric reads 0.000 m over 721 and 708
+  planted frames, against 1.4–1.6 cm a frame with the plain transfer.
+- But a naive hold snaps the pose when it has to let go: held through a step, the leg was
+  dragged straight and the right shin came out **37.9° off** with the ankle 30 cm short, and
+  releasing the hold makes the foot jump, so the worst per-frame slide rose to 17 cm.
+- Bounding the hold (release once the leg reaches 99% of its length, or the hip has moved
+  12 cm) restores the pose — shins back to 1.5–2.4°, worst angle 5.6° — and brings the jumps
+  down, but not to zero.
+- Easing the hold in and out (a 0.25-per-frame blend instead of a switch) takes the worst
+  per-frame slide to **1.4 cm and 2.3 cm**, i.e. back to the plain transfer's own figure,
+  with no snap. What it does not fix is a single frame of the dance (900) where the held
+  foot is dragged and then released: the right shin reads 28–36° off there whatever bound is
+  applied, which says the contact detector is mistaking a slow swing for a plant.
+
+A height-aware contact detector (planted means slow **and** within 6 cm of the clip's lowest
+ankle, three frames in a row) brings the worst shin error down to **19.9°**, and the metric
+itself was wrong besides: a take that locks a planted foot *must* bend its shin differently
+from a shorter or longer source's, so planted frames are now held to the slide figure and
+exempt from the direction one. With that correction the comparison is honest and unflattering:
+
+| | slide, left | slide, right | worst direction |
+|---|---|---|---|
+| plain transfer (ships) | 1.6 cm | 1.4 cm | 5.6° |
+| IK + eased lock | 2.5 cm | 5.3 cm | 5.6° (planted frames exempt) |
+
+So the plain transfer still ships: 0–2° in every limb direction and 1.4–1.6 cm a frame of
+foot movement while the source's foot is planted — and neither lock variant measured here
+beats it yet. **The experiment is gone** (2026-12-01): the flag, the two-bone solve, the
+contact detector and the blend were removed rather than left switched off, because a path
+that underperforms its own baseline is a maintenance cost, not an option. What stays is the
+measurement: the check's foot gap, its planted-frame exemption and its slide figure are how
+the next attempt will be judged.
+
+The check also compares the head (neck to head) and the feet (ankle to toe) now, on every
+sampled frame, along with the eleven body segments it already had. `--leg-ik` stays an experiment until the
+lock eases in and out instead of switching, which needs a contact detector with hysteresis
+in both time and distance — and the slide metric is the acceptance test for it.
+
+### B3c. Root travel as a choice (2026-12-01)
+
+The take's root has always travelled the source's path *scaled by the leg-length ratio* —
+the original's rule, and the reason a 1.5 m character does not stride like a 1.65 m source
+(measured on a real take: 0.84 of the source's travel). That is one answer to a question
+with three:
+
+| `--root-motion` | travel over one take | for |
+|---|---|---|
+| `reference` (default) | 4.27 m where the source moves 3.77 m on this character | the app's own parity |
+| `exact` | 3.77 m — the source's translation verbatim | lining a take up with its original |
+| `in-place` | 0 — the height kept, the horizontal frozen | game engines that drive the root |
+|  |  |  |
+
+`retarget_rig` takes the flag, `POST …/characters/<id>/take` accepts `root_motion`, and the
+assembly panel's take row has the three-way selector next to the hand-alignment box; changing
+it re-exports the take. All three were produced from one character and the travel measured:
+4.27 / 3.77 / 0.00 m.
+
+### B3b. Rest alignment for the whole body (done 2026-12-01)
+
+Dedue retargeted correctly in the joints it mapped but his arms came out 60° low, at every
+frame. The cause was the rotation transfer's alignment step: `target_world(bone) =
+source_world · rest_align · rest_world` needs `rest_align` for any rig whose rest directions
+differ from the source's, and it was computed for the hand chain only (`--align-hands`).
+Flayn's arm rests happen to agree with the source's, so nothing showed; Dedue's do not.
+
+Measuring it took a comparator rather than an eye: both files are BVH with the same reader,
+so a bone's world position is comparable directly, and the angle between the source's limb
+direction and the take's — per frame — is the number to drive down. Before: Dedue's upper
+arms 60° at every frame, Flayn's 40–140° (her take had been written against a stale map —
+its strings still named `Bone_26` a forearm). After:
+
+| | torso | thigh | shin | upper arm | forearm | clavicle |
+|---|---|---|---|---|---|---|
+| Dedue | 1.6–2.8° | 0.0° | 0.0° | 0.0° | 0.0° | 5.6° |
+| Flayn | 1.6–2.8° | 0.0° | 0.0° | 0.0° | 0.0° | 5.6° |
+
+Two rules made that:
+
+- The segment to align runs to the **nearest mapped descendant**, not to a direct child.
+  Dedue's rig puts helper joints inside each limb (clavicle → helper → upper arm → helper →
+  forearm), and the direct child is a helper with no source joint, so the upper arm was left
+  unaligned.
+- A joint with **one** mapped branch is aligned; one with several (a pelvis with legs and a
+  spine, a chest with a neck and two arms) is left on the plain transfer. Aligning the pelvis
+  on a leg tilted the torso 16°; the plain transfer leaves it at 2°.
+
+The residual 5.6° on the clavicle is the upstream clavicle calibration, not the alignment.
+
+`tools/check_retarget_pose_cpp.py` is that comparator, kept: `--motion`, `--take`, `--map`,
+a `--max-deg` threshold (8 by default), and a table per sampled frame. It fails the run when
+a segment drifts past the limit, which is the check this defect needed and did not have.
+
+It also reports a **foot gap**: the distance between where the take's ankle lands and where
+the source's ankle is, relative to the hips and scaled by the rigs' leg-length ratio. That is
+the part of retargeting that copying rotations cannot get right — the limbs are different
+lengths — and the number a position-based (IK) solve would drive to zero. On Dedue it is
+**5–7.5 cm** at the sampled frames, which is the size of the foot slide an operator feels.
+
+Names are read before geometry now — the half of the mapping every commercial tool leads
+with, and ours did not have:
+
+- A bone whose own name claims a slot keeps it at 0.95 confidence, and geometry fills only
+  what the names left empty. Mixamo, VRM, MMD and the DCCs' default humanoids all name the
+  same few joints; the vocabulary covers English and Japanese (`forearm`/`ひじ`,
+  `upleg`/`太もも`, `shoulder`/`肩`, …), and a side comes from the *name* — `left`, `l_`,
+  `.L`, `左` — never from the geometry, which is the guess.
+- Fingers are the same story: a named hand lists its fingers (`Thumb`, `Index`, `親指`,
+  `人指`…), so the angular-order guess is only used when the names say nothing.
+- The descriptor's `name_hint` (`body` / `finger` / `accessory`) is used too: an
+  accessory-hinted chain is no longer eligible as a leg or an arm while a plain one exists.
+
+On a synthetic Mixamo-named rig the mapper goes from geometry's 22/22 with 20/30 fingers to
+**22/22 and 30/30 from names alone**; on the anonymous rigs (Flayn, Dedue, every joint named
+`Bone_NNN`) the output is byte-for-byte what it was.
+
+Two more guards, both measured on synthetic rigs:
+
+- **Facing.** The map's convention — "+x is the character's left" — only holds for a rig that
+  faces −y. The mapper now reads the forward axis from the rig's own legs (the toe sits ahead
+  of the ankle; with no toe bones the knee still bends forward) and flips
+  `plus_x_is_left` when the rig faces +y. On a mirrored fixture the report goes from
+  `+x is the character's left` to `right`, and an anonymous +y rig's `LeftUpLeg` lands on the
+  bone at −x. Named rigs are unaffected: their names decide, geometry never overrides them.
+- **Confidence, in the operator's way.** `advance()` walking the slot list used to stop at
+  the next *empty* slot. With every slot filled it now stops at the first one the inference
+  was unsure about (< 0.6), and the status line says how many were guessed — a map built from
+  geometry is a proposal, not a result.
 
 ### B3a. The rotation-transfer solve (done 2026-11-28)
 
@@ -1249,8 +1775,8 @@ Four facts about the shipped conversion, each measured rather than assumed:
 
 | Fact | Evidence |
 |---|---|
-| The landmarker takes **0…255**, not `[0,1]` | a `/255` input reads "no face" (presence −7…−11) on every frame; 0…255 gives presence +11…+272 |
-| The presence output is a **logit**, thresholded at 0 | a crop without a face sits at −9; a tracked frame is positive |
+| The landmarker takes **`(x - 127.5)/127.5`** | 89% of its landmarks land inside the crop it was shown, against 22% for raw 0…255, whose points come back *outside* the crop. The earlier 0…255 reading came from a clip with no face in it (corrected 2026-11-30, see `docs/handover.md`) |
+| The presence output is a **logit**, and is **not usable as a gate on this conversion** | 0 is the 50% point and a crop without a face sits near −9, but a crop whose 478 points sit exactly on a face still reads −12..−22 (wall −32, chest −15, the recorded take's mannequin −16..−26). The detector's score separates them: 0.84-0.99 on a face against 0.56-0.69 on the mannequin |
 | Each landmark is a triplet ordered **`(x, depth, y_up)`** | measured on a detector-framed face: forehead-to-chin (10/152) separates along channel 2 (99.8 against 11.7 in channel 1) as do the lips (35.0), the eye corners (33/263) separate along channel 0 (96.5), and the iris ring is coherent only when the triplets are read as one point |
 | The last ten landmarks (the irises) **do not land inside the eye rings** they belong to | the iris ring measures 54 px against a 45 px eye width, and its centroid sits tens of pixels from the eye it belongs to |
 
