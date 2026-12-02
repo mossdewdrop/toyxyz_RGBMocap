@@ -1995,6 +1995,9 @@ struct ExportSettings {
     // `camera_source` says which one — this take's tracked view or the shared scene camera.
     bool camera = false;
     std::string camera_source = "source";
+    // How much of the camera's real travel the deliverable carries, in percent: 0 keeps it
+    // standing at the calibrated centre, 100 is the tracked movement.
+    double camera_move = 100.0;
     // What was last exported: the file format the dialog was set to and the download
     // name the user typed. `name` empty means "never exported", so the UI falls back to
     // the take's own name instead of remembering a stale one.
@@ -2032,6 +2035,8 @@ bool read_export_settings(const fs::path& project, ExportSettings& out, std::str
             if (value->is_bool()) out.camera = value->boolean();
         if (const Value* value = record->find("camera_source"))
             if (value->is_string()) out.camera_source = value->text();
+        if (const Value* value = record->find("camera_move"))
+            if (value->is_number()) out.camera_move = value->number();
         if (const Value* value = record->find("format"))
             if (value->is_string()) out.format = value->text();
         if (const Value* value = record->find("name"))
@@ -2073,6 +2078,8 @@ std::vector<std::string> export_arguments(const fs::path& root, const fs::path& 
             const fs::path world = project / "flow_world.json";
             if (fs::is_regular_file(world, code))
                 arguments.insert(arguments.end(), {"--world", world.generic_string()});
+            arguments.insert(arguments.end(),
+                             {"--camera-move", std::to_string(settings.camera_move / 100.0)});
         }
     }
     return arguments;
@@ -4332,11 +4339,13 @@ Response route(const fs::path& root, const std::string& method,
             const Value* scene = request.find("scene");
             const Value* camera = request.find("camera");
             const Value* camera_source = request.find("camera_source");
+            const Value* camera_move = request.find("camera_move");
             const Value* format = request.find("format");
             const Value* name = request.find("name");
             if (profile == nullptr && tpose == nullptr && origin == nullptr &&
                 symmetric == nullptr && fbx == nullptr && mesh == nullptr &&
                 scene == nullptr && camera == nullptr && camera_source == nullptr &&
+                camera_move == nullptr &&
                 format == nullptr && name == nullptr)
                 return error_response(400, "send profile, tpose, origin, symmetric and/or fbx");
             if (profile != nullptr && (!profile->is_string() ||
@@ -4361,6 +4370,10 @@ Response route(const fs::path& root, const std::string& method,
                                              (camera_source->text() != "source" &&
                                               camera_source->text() != "scene")))
                 return error_response(400, "camera_source must be source or scene");
+            if (camera_move != nullptr && (!camera_move->is_number() ||
+                                           camera_move->number() < 0.0 ||
+                                           camera_move->number() > 100.0))
+                return error_response(400, "camera_move must be 0..100 percent");
             if (format != nullptr && (!format->is_string() || (format->text() != "bvh" &&
                                                                format->text() != "fbx" &&
                                                                format->text() != "blend")))
@@ -4388,6 +4401,7 @@ Response route(const fs::path& root, const std::string& method,
             if (scene != nullptr) record.set("scene", *scene);
             if (camera != nullptr) record.set("camera", *camera);
             if (camera_source != nullptr) record.set("camera_source", *camera_source);
+            if (camera_move != nullptr) record.set("camera_move", *camera_move);
             if (format != nullptr) record.set("format", *format);
             if (name != nullptr) record.set("name", *name);
             manifest.set("export", std::move(record));
@@ -4406,6 +4420,7 @@ Response route(const fs::path& root, const std::string& method,
         document.set("scene", Value(settings.scene));
         document.set("camera", Value(settings.camera));
         document.set("camera_source", Value(settings.camera_source));
+        document.set("camera_move", Value(settings.camera_move));
         {
             std::error_code track_code;
             document.set("camera_available",

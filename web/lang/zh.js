@@ -203,6 +203,8 @@ window.RGB.I18n.register("zh", {
   "dialog.export.cameraSource": "相机",
   "dialog.export.cameraSourceSource": "源视频相机（跟踪）",
   "dialog.export.cameraSourceScene": "场景共享相机",
+  "dialog.export.cameraMove": "相机位移比例",
+  "dialog.export.cameraMoveNote": "导出保留多少跟踪到的相机位移（百分比）。",
   "dialog.export.pmx": "MMD 模型",
   "dialog.export.pmxNone": "还没有装配过 MMD 角色——先在角色装配里导入并配置",
   "dialog.export.vmd": "导出 VMD",

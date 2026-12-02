@@ -203,6 +203,8 @@ window.RGB.I18n.register("es", {
   "dialog.export.cameraSource": "Cámara",
   "dialog.export.cameraSourceSource": "Cámara del vídeo original (seguida)",
   "dialog.export.cameraSourceScene": "Cámara compartida de la escena",
+  "dialog.export.cameraMove": "Desplazamiento cámara",
+  "dialog.export.cameraMoveNote": "Cuánto del movimiento de cámara seguido se exporta (por ciento).",
   "dialog.export.pmx": "Modelo MMD",
   "dialog.export.pmxNone": "Aún no hay ningún personaje MMD montado: impórtalo antes en el panel de montaje",
   "dialog.export.vmd": "Exportar VMD",

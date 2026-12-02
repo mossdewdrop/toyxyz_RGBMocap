@@ -203,6 +203,8 @@ window.RGB.I18n.register("de", {
   "dialog.export.cameraSource": "Kamera",
   "dialog.export.cameraSourceSource": "Quellvideo-Kamera (verfolgt)",
   "dialog.export.cameraSourceScene": "Gemeinsame Szenenkamera",
+  "dialog.export.cameraMove": "Kamerabewegung",
+  "dialog.export.cameraMoveNote": "Wie viel der verfolgten Kamerabewegung exportiert wird (Prozent).",
   "dialog.export.pmx": "MMD-Modell",
   "dialog.export.pmxNone": "Noch kein zusammengesetzter MMD-Charakter – zuerst im Charakter-Panel importieren",
   "dialog.export.vmd": "VMD exportieren",

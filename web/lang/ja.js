@@ -203,6 +203,8 @@ window.RGB.I18n.register("ja", {
   "dialog.export.cameraSource": "カメラ",
   "dialog.export.cameraSourceSource": "元動画のカメラ（追跡）",
   "dialog.export.cameraSourceScene": "シーン共有カメラ",
+  "dialog.export.cameraMove": "カメラ移動量",
+  "dialog.export.cameraMoveNote": "追跡したカメラ移動をどれだけ書き出すか（パーセント）。",
   "dialog.export.pmx": "MMD モデル",
   "dialog.export.pmxNone": "MMD キャラクターがまだありません。先にキャラクターの割り当てで読み込んでください",
   "dialog.export.vmd": "VMDを書き出す",

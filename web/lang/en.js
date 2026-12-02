@@ -283,6 +283,8 @@ window.RGB.I18n.register("en", {
   "dialog.export.cameraSource": "Camera",
   "dialog.export.cameraSourceSource": "Source video camera (tracked)",
   "dialog.export.cameraSourceScene": "Shared scene camera",
+  "dialog.export.cameraMove": "Camera travel",
+  "dialog.export.cameraMoveNote": "How much of the tracked camera movement the export keeps (percent).",
   "dialog.export.pmx": "MMD model",
   "dialog.export.pmxNone": "No assembled MMD character yet — import one in the rig panel first",
   "dialog.export.vmd": "Export VMD",

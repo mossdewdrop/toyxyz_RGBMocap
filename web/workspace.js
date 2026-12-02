@@ -1419,6 +1419,19 @@
         }
         row("dialog.export.cameraSource", cameraSource);
 
+        // How much of the camera's real travel the export keeps: the tracked movement is
+        // centimetres of a hand-held shot, and the reference scales it rather than dropping it.
+        const cameraMove = document.createElement("input");
+        cameraMove.type = "number";
+        cameraMove.min = "0";
+        cameraMove.max = "100";
+        cameraMove.step = "5";
+        cameraMove.value = "100";
+        cameraMove.className = "compact";
+        cameraMove.id = "export-camera-move";
+        cameraMove.title = t("dialog.export.cameraMoveNote");
+        row("dialog.export.cameraMove", cameraMove);
+
         // The MMD deliverable. The model is one of the files already uploaded to this project —
         // the page picks it by name, never by path — and a local file can be added here without
         // leaving the dialog. The take is the project's own and the expression track comes from
@@ -1518,6 +1531,7 @@
           scene.disabled = choice !== "blend";
           camera.disabled = choice !== "fbx";
           cameraSource.disabled = choice === "bvh";
+          cameraMove.disabled = choice === "bvh";
           const extension = choice === "fbx" ? ".fbx" : choice === "blend" ? ".zip" : ".bvh";
           name.value = name.value.replace(/\.(bvh|fbx|zip)$/i, "") + extension;
         };
@@ -1537,7 +1551,8 @@
                             tpose: tpose.checked, origin: origin.checked,
                             symmetric: symmetric.checked, mesh: mesh.checked,
                             scene: scene.checked, camera: camera.checked,
-                            camera_source: cameraSource.value, name: name.value});
+                            camera_source: cameraSource.value,
+                            camera_move: Number(cameraMove.value), name: name.value});
         api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
           profile.value = settings.profile || "generic";
           tpose.checked = Boolean(settings.tpose);
@@ -1547,6 +1562,7 @@
           scene.checked = Boolean(settings.scene);
           camera.checked = Boolean(settings.camera);
           if (settings.camera_source === "scene") cameraSource.value = "scene";
+          if (typeof settings.camera_move === "number") cameraMove.value = String(settings.camera_move);
           // Reopen where it was left: the format last used, then the name that was typed.
           // Format goes first because `syncFormat` rewrites the extension, and the name is
           // only restored when one was actually saved — a fresh project keeps the take's.
@@ -1587,6 +1603,8 @@
                      mesh: Boolean(settings.mesh), scene: Boolean(settings.scene),
                      camera: Boolean(settings.camera),
                      camera_source: settings.camera_source === "scene" ? "scene" : "source",
+                     camera_move: Number.isFinite(Number(settings.camera_move))
+                       ? Number(settings.camera_move) : 100,
                      format};
     if (settings.name) payload.name = settings.name;
     await api.post(`${api.projectPath(id)}/export`, payload);

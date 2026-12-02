@@ -535,6 +535,14 @@ three now take the reconstructed view (`<project>/flow_camera.npz`: `camera_RT_y
   scene basis, frame by frame. The actor projects inside the frame at every sampled key
   (e.g. 1227,631 and 782,641 in a 1920×1080 image). The placed track is written beside the take
   as `motion_camera.npz`, so the VMD plays the same camera without doing the world maths itself.
+- **The tracked camera's travel is real, and now exported (2026-12-02).** An independent COLMAP
+  solve of 148 frames of the same clip (background only, person unmasked; 148/148 registered,
+  0.81 px mean reprojection) agrees with the VGGT track: focal 1644.1 vs 1640.4 px, camera path
+  0.574 vs 0.594 m, and after one similarity alignment a mean residual of **2.7 cm** (max 23 cm).
+  So the movement is not an artefact — it is ~0.6 m of hand-held drift. The export now carries
+  it: the camera stands at the calibrated centre and moves by the tracked displacement, scaled by
+  the export dialog's "camera travel" (0–100 %, default 100, the reference's own
+  `translation_scale`). Measured in the delivered VMD: 7.8 MMD units (0.72 m) of peak travel.
 - **The preview surface follows the deliverable (2026-12-01).** "放在原点" moves the BVH to the
   origin but `export_mesh` ignored it, so the viewport drew the body 7 m away from its own
   skeleton (the surface at (-1.12, 1.03, 6.81), the BVH root at (0, 0.96, 0)). The surface now

@@ -783,12 +783,45 @@ int main(int argc, char** argv) {
         camera.count = (std::min)(frames, available);
         camera.frames.assign(static_cast<size_t>(frames) * 16, 0.0);
         std::vector<float> placed_poses(static_cast<size_t>(frames) * 16, 0.0f);
+        // How far the camera travels between frames is real — an independent COLMAP solve of the
+        // same clip agrees with the track to 2.7 cm on average — but the world it lives in is
+        // the take's, so the movement is applied on top of the standing centre, scaled by the
+        // operator's choice (0 keeps the camera still, the reference's own option).
+        double camera_move = 1.0;
+        if (const std::string value = option(argc, argv, "--camera-move"); !value.empty())
+            camera_move = std::atof(value.c_str());
+        if (!(camera_move >= 0.0) || !std::isfinite(camera_move)) camera_move = 1.0;
+        std::vector<std::array<double, 3>> raw_centres(static_cast<size_t>(frames));
+        for (int frame = 0; frame < frames; ++frame) {
+            const float* pose =
+                poses->f32() + static_cast<size_t>((std::min)(frame, available - 1)) * 16;
+            for (int row = 0; row < 3; ++row) {
+                double centre = 0.0;
+                for (int column = 0; column < 3; ++column)
+                    centre -= pose[column * 4 + row] * pose[column * 4 + 3];
+                raw_centres[static_cast<size_t>(frame)][static_cast<size_t>(row)] = centre;
+            }
+        }
+        const std::array<double, 3>& first_centre = raw_centres.front();
         const double eye[3] = {shift[0], camera_height + shift[1], shift[2]};
         for (int frame = 0; frame < frames; ++frame) {
             const float* pose =
                 poses->f32() + static_cast<size_t>((std::min)(frame, available - 1)) * 16;
-            // World-to-camera, expressed in the scene basis: the camera has no translation of
-            // its own beyond standing at the origin, so this is the whole pose.
+            // The camera's travel, relative to the first frame and expressed in the scene basis.
+            double travel[3] = {0.0, 0.0, 0.0};
+            if (camera_move > 0.0) {
+                const std::array<double, 3>& centre = raw_centres[static_cast<size_t>(frame)];
+                for (int row = 0; row < 3; ++row) {
+                    double sum = 0.0;
+                    for (int inner = 0; inner < 3; ++inner)
+                        sum += scene_basis[row * 3 + inner] *
+                               (centre[static_cast<size_t>(inner)] -
+                                first_centre[static_cast<size_t>(inner)]);
+                    travel[row] = sum * camera_move;
+                }
+            }
+            const double at[3] = {eye[0] + travel[0], eye[1] + travel[1], eye[2] + travel[2]};
+            // World-to-camera, expressed in the scene basis.
             double rotation[9];
             for (int row = 0; row < 3; ++row)
                 for (int column = 0; column < 3; ++column) {
@@ -804,8 +837,8 @@ int main(int argc, char** argv) {
                 for (int column = 0; column < 3; ++column)
                     stored[row * 4 + column] = static_cast<float>(rotation[row * 3 + column]);
                 stored[row * 4 + 3] = static_cast<float>(
-                    -(rotation[row] * eye[0] + rotation[3 + row] * eye[1] +
-                      rotation[6 + row] * eye[2]));
+                    -(rotation[row] * at[0] + rotation[3 + row] * at[1] +
+                      rotation[6 + row] * at[2]));
             }
             stored[15] = 1.0f;
 
@@ -823,7 +856,7 @@ int main(int argc, char** argv) {
                 basis[row * 3 + 0] = placed_rotation[row * 3 + 0];
                 basis[row * 3 + 1] = -placed_rotation[row * 3 + 1];
                 basis[row * 3 + 2] = -placed_rotation[row * 3 + 2];
-                cell[row * 4 + 3] = eye[row];
+                cell[row * 4 + 3] = at[row];
             }
             // An FBX camera node carries a quarter turn of its own: Blender's own exporter
             // writes (-90, 0, -90) for a camera at zero rotation, and an importer takes it back
@@ -861,8 +894,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "warning: cannot write %s: %s\n", placed_path.c_str(),
                              error.c_str());
         }
-        std::printf("camera=%d frames animated=%d focal=%.2fmm\n", camera.count,
-                    camera.animated ? 1 : 0, camera.focal_mm);
+        std::printf("camera=%d frames animated=%d focal=%.2fmm move=%.2f\n", camera.count,
+                    camera.animated ? 1 : 0, camera.focal_mm, camera_move);
     }
     if (!fbx_path.empty()) {
         // How far the foot joints sit above the rest body's lowest vertex, measured

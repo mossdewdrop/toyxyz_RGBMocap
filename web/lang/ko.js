@@ -203,6 +203,8 @@ window.RGB.I18n.register("ko", {
   "dialog.export.cameraSource": "카메라",
   "dialog.export.cameraSourceSource": "원본 영상 카메라(추적)",
   "dialog.export.cameraSourceScene": "장면 공유 카메라",
+  "dialog.export.cameraMove": "카메라 이동량",
+  "dialog.export.cameraMoveNote": "추적한 카메라 이동을 얼마나 반영할지(퍼센트).",
   "dialog.export.pmx": "MMD 모델",
   "dialog.export.pmxNone": "아직 조립한 MMD 캐릭터가 없습니다. 먼저 캐릭터 조립에서 가져오세요",
   "dialog.export.vmd": "VMD 내보내기",
