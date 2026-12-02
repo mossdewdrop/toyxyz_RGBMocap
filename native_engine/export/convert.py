@@ -8,7 +8,9 @@ of what the engine will actually load.
 
 `torch/` here is a byte-identical snapshot of those export scripts plus
 `sam_export_body_pieces.py`, which restores the one exporter the reference tree
-lost (the body head pieces). `convert.py torch` copies the snapshot into the
+lost (the body head pieces). `native_engine/proto/` holds the module wrappers
+those exporters import (`mhr_torch`, `mhr_head_torch`, `sam_head_post`,
+`sam_kp_update`, `sam_token_init`). `convert.py torch` copies both into the
 reference tree first, so the two never drift.
 
     python3 native_engine/export/convert.py list
@@ -33,6 +35,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TREE = HERE.parents[1]
 SNAPSHOT = HERE / "torch"
+PROTO = TREE / "native_engine" / "proto"
 SAM_WEIGHT = "mhr/onnx::MatMul_3654"
 
 
@@ -174,19 +177,51 @@ def reference_export_dir(tree: Path) -> Path:
     return tree / "native_engine" / "export"
 
 
+def reference_code_missing(tree: Path) -> bool:
+    """Is there nowhere for the exporters to import `mocap` from?
+
+    They do `sys.path.insert(0, ROOT)` and then `from mocap...`, so the reference
+    implementation has to sit at `<tree>/mocap` or be on `PYTHONPATH`. Without it
+    the run would die much later with an ImportError, after files had already
+    been copied; this tree is the common mistake (it keeps `mocap/` under
+    `_legacy_python/`, which is validation-only).
+    """
+    if (tree / "mocap").is_dir():
+        return False
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if entry and (Path(entry) / "mocap").is_dir():
+            return False
+    return True
+
+
 def sync_snapshot(tree: Path) -> int:
-    """Copy the versioned export scripts into the reference tree."""
-    target = reference_export_dir(tree)
-    if not target.is_dir():
-        raise SystemExit("no export directory in the reference tree: %s" % target)
+    """Copy the versioned export scripts and proto wrappers into the tree.
+
+    Both `native_engine/export` and `native_engine/proto` are created when the
+    reference tree does not have them yet. The exporters resolve
+    `ROOT = parents[2]`, so they have to run from `<tree>/native_engine/export/`
+    and this copy is what puts them there.
+    """
+    if reference_code_missing(tree):
+        raise SystemExit(
+            "%s has no mocap/ and no PYTHONPATH entry provides one, so the "
+            "exporters have nothing to import. Point --tree at the checkout "
+            "that holds the Python reference implementation (this repository "
+            "keeps its copy under _legacy_python/, which is validation-only)."
+            % tree)
     copied = 0
-    for script in sorted(SNAPSHOT.glob("*.py")):
-        destination = target / script.name
-        if destination.exists() and destination.read_bytes() == script.read_bytes():
-            continue
-        shutil.copy2(script, destination)
-        copied += 1
-    log("synced %d script(s) into %s" % (copied, target))
+    for source, name in ((SNAPSHOT, "export"), (PROTO, "proto")):
+        target = tree / "native_engine" / name
+        target.mkdir(parents=True, exist_ok=True)
+        fresh = 0
+        for script in sorted(source.glob("*.py")):
+            destination = target / script.name
+            if destination.exists() and destination.read_bytes() == script.read_bytes():
+                continue
+            shutil.copy2(script, destination)
+            fresh += 1
+        copied += fresh
+        log("synced %d file(s) into %s" % (fresh, target))
     return copied
 
 
