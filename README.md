@@ -1,19 +1,22 @@
 # RGB MoCap — native C++ engine
 
 Turns a video into editable human animation. The whole application is C++: a
-browser front end served by `mocap_server` (loopback by default), and a set of
-ONNX Runtime services that run the FlowHMR reconstruction, motion correction and
-export chain. One source tree builds for Windows and Linux. No Python is needed
-at run time — the one exception is the optional Blender project export, which
-runs scripts inside Blender's own interpreter (see
+browser front end served by `mocap_server` (loopback by default), ONNX Runtime
+services for the learned stages, and native code for the rest of the pipeline —
+FlowHMR reconstruction, the face pass, motion correction, character retargeting
+and the export chain. One source tree builds for Windows and Linux. No Python is
+needed at run time — the only interpreter is Blender's own, and only when a
+portable `.blend` bundle is built or a character rig is read (see
 [Blender integration](#blender-integration)).
 
-> **Scope: only the FlowHMR path is ported.** This tree implements one
-> reconstruction pipeline end to end — FlowHMR with its detection, VGGT camera,
-> SAM body/hand features, HaMeR finger pass, motion correction and BVH/FBX export.
-> The upstream models ExMR, GVHMR, MAMMA, PromptHMR and PEAR, and the add-ons HTD
-> Refine, FootMR and HandFlow, are not part of this port; the workspace keeps
-> their controls in place, disabled, with a translated note. See
+> **Scope.** This tree implements the FlowHMR reconstruction path end to end —
+> FlowHMR with its detection, VGGT camera, SAM body/hand features, HaMeR finger
+> pass, face tracking, motion correction and BVH/FBX/VMD export — and the
+> character side: importing a PMX or FBX rig, mapping it to the body, retargeting
+> a take onto it, and carrying it into the Blender project. The upstream models
+> ExMR, GVHMR, MAMMA, PromptHMR and PEAR, and the add-ons HTD Refine, FootMR and
+> HandFlow, are not part of this port; the workspace keeps their controls in
+> place, disabled, with a translated note. See
 > [What is not ported](#what-is-not-ported).
 
 ## Origin and provenance
@@ -72,8 +75,7 @@ and other people reach.
 
 The costs are stated plainly: converted ONNX graphs are a user step (none are
 shipped here), the engine needs the CUDA build of ONNX Runtime, and the
-non-FlowHMR models, the desktop import/retarget workflow and a native window are
-not part of this tree.
+non-FlowHMR models and a native window are not part of this tree.
 
 ## Licensing
 
@@ -98,14 +100,18 @@ full notice file; the components that matter for this tree are:
 | [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) | vendored under FlowHMR | Apache-2.0 |
 | [HaMeR](https://github.com/geopavlakos/hamer) | via the export chain | MIT source; weights keep provider terms |
 | [Ultralytics YOLO](https://www.ultralytics.com/license) | detector graph | AGPL-3.0 by default, or a separate provider agreement |
+| [MMD Tools](https://github.com/UuuNyaa/blender_mmd_tools) | `third_party/character_import/mmd_tools/` | GPL-3.0 ([MMD_LICENSE.txt](third_party/character_import/MMD_LICENSE.txt)); installed beside the engine and enabled by the importer inside Blender |
+| [OpenCC](https://github.com/BYVoid/OpenCC) | `third_party/character_import/opencc/` | Apache-2.0 ([OPENCC_LICENSE.txt](third_party/character_import/OPENCC_LICENSE.txt)); the pure-Python build MMD Tools imports for name conversion |
+| [MediaPipe](https://github.com/google-ai-edge/mediapipe) | `web/face_mesh.js` | Apache-2.0; only the 468-point face-mesh topology is carried |
 | SMPL / SMPL-X / SMPL-H / MANO | not bundled | registered body models; obtain under your own agreement, no public redistribution |
 
 **Weights are not in this repository, and a release is not automatically
 distributable.** Redistributing a build means satisfying each of the terms above
 at once: the AGPL-3.0 detector, the noncommercial-research weights (SAM 3D Body,
-DINOv3, VGGT-Omega), and the registered body models all constrain a combined
-distribution in different ways. The MIT grant here resolves none of that, and
-keeping a component in a separate process does not change its license. See
+DINOv3, VGGT-Omega), the registered body models, and the GPL-3.0 character
+importer, which travels as a separate Blender add-on and is not linked into the
+engine. The MIT grant here resolves none of that, and keeping a component in a
+separate process does not change its license. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the retained notices and
 provider terms.
 
@@ -120,11 +126,15 @@ dist/
   RGBMoCap.cmd  the launcher on Windows (server + browser); RGBMoCap.sh on Linux
   bin/       mocap_server, the ONNX Runtime library and its providers
   engine/    inference services (detector, reid, sam, flow_dit, vggt, hamer)
-             and the pipeline stages (people_stage, flowhmr_project, correct_flow,
-             export_flow, export_mesh, make_take, probes)
+             and the pipeline stages (people_stage, flowhmr_project, face_track,
+             correct_flow, export_flow, export_mesh, export_character_mesh,
+             rig_import, rig_infer, retarget_rig, vmd_export, face_arkit_export,
+             refine_camera, make_take, probes), plus the Blender-side importer
+             (rig_import.py, mmd_tools/, opencc/)
   models/    graphs/*.onnx, body_models/smplh/neutral/model.npz,
              yolo/, reid/
-  data/      engine data: flow/decode_stats.npz, sam/constants.bin
+  data/      engine data the conversion installs: flow/decode_stats.npz,
+             sam/constants.bin
   web/       the static front end
 ```
 
@@ -161,18 +171,20 @@ VPN before exposing it.
 | `POST /api/projects/<id>/{open,copy,trim,workspace}` | workspace selection, project copy, take trimming, served workspace files |
 | `POST /api/projects/<id>/{person,take}` | follow a different actor; select or create a take |
 | `GET/POST /api/projects/<id>/{contacts,correction,hands,options}` | timeline contacts, correction settings, the HaMeR switch, FlowHMR options — each reads and writes the same resource |
-| `POST /api/projects/<id>/{export,preview}` | BVH/FBX export; preview video encode |
+| `GET/POST/DELETE /api/projects/<id>/characters[/<name>…]` | upload a rig, list the project's characters, read and write a character's slot map, build its take, retire it |
+| `POST /api/projects/<id>/{export,vmd,preview}` | BVH/FBX export; VMD motion (and morph keys); preview video encode |
 | `GET /api/projects/<id>/{log,people/<n>/thumbnail.png,blend.zip}` | run log, person stills, the portable Blender bundle |
-| `GET/POST /api/jobs`, `DELETE /api/jobs/<id>` | start a chain (optionally from a stage), poll, cancel |
+| `GET /api/jobs`, `POST /api/jobs`, `DELETE /api/jobs/<id>` | start a chain (optionally from a stage), poll, cancel |
 | `GET /api/models`, `GET /api/assets` | model store status; clips, assets and settings |
+| `GET /api/presets`, `POST/DELETE /api/presets/<id>` | saved character cards — a rig, its slot map and a picture — reusable across projects |
 | `GET/POST /api/settings`, `POST /api/shutdown` | `.env` settings; clean shutdown |
 
 A job names the project and the stage to start from (`people`, `detect`,
-`flowhmr`, `hands`, `correct`, `export`, `blend`); the server runs the chain in
-order, reports progress per stage and reports the peak VRAM each stage put on the
-card (`vram.stages`), so a caller polls one resource instead of orchestrating
-stages. Jobs are queued one at a time — two chains would need two sets of GPU
-services at once.
+`flowhmr`, `hands`, `face`, `correct`, `export`, `blend`); the server runs the
+chain in order, reports progress per stage and reports the peak VRAM each stage
+put on the card (`vram.stages`), so a caller polls one resource instead of
+orchestrating stages. Jobs are queued one at a time — two chains would need two
+sets of GPU services at once.
 
 Media is streamed, not buffered: a project file is sent from disk in 256 KiB
 chunks with `Accept-Ranges` and an `ETag`, so a 2 GB export costs the server the
@@ -186,11 +198,13 @@ truncated file.
 
 The page is one project per window, laid out like the desktop original: a File/Help
 menu bar, the **Movie Clip** panel (source video with tracking overlays and the
-People strip), the **3D Viewport** (bone overlay, view presets, floor/correction
-floor/motion path/lock/name/follow toggles), the **Timeline** (frame ruler, video
-row with trim grips, motion row and four contact rows) and the right sidebar
-(model, FlowHMR settings, Motion Correction, resources, models, actions), with a
-status bar and a collapsible console at the bottom.
+People strip), the **3D Viewport** (bone overlay, character takes, face overlay,
+view presets, floor/correction floor/motion path/lock/name/follow toggles), the
+**Rig Assembly** view (a character's skeleton in an orthographic front view, its
+slots and presets), the **Timeline** (frame ruler, video row with trim grips,
+motion row and four contact rows) and the right sidebar (model, FlowHMR settings,
+Motion Correction, resources, models, actions), with a status bar and a
+collapsible console at the bottom.
 
 - Reconstruct one or several people from a clip with FlowHMR, then track and
   reconnect identities across the take.
@@ -210,6 +224,15 @@ status bar and a collapsible console at the bottom.
   returns fifteen rotations per hand, and the smoothed result is merged into the
   prediction before correction. The FlowHMR settings switch turns it on or off
   (on by default); the motion chain then reuses the refined prediction.
+- The face pass runs with the motion chain when the FlowHMR `face` option is on,
+  and can be started alone: `face_track` follows the face through the take and
+  reduces its 478-point landmark set to 24 named channels — jaw open, side and
+  forward, blink and squint per eye, gaze, head yaw/pitch/roll — into
+  `face_params.npz`. The ARKit export maps those onto a 52-name blendshape head
+  and writes the 28 weights the supplied head can actually show, reporting what it
+  cannot rather than writing a key that animates nothing; a rotation stays a pose
+  and is never folded into a weight. Expression bones and MMD morph keys read the
+  same channels.
 - Export BVH as the plain skeleton or the Character Studio flavour (3ds Max
   Biped), optionally led by a T-pose frame, placed at the origin, or with a
   symmetric rest pose (paired limbs averaged and mirrored, central chain
@@ -220,6 +243,40 @@ status bar and a collapsible console at the bottom.
   keep the BVH's world-aligned rest frames instead of the reference's registered
   neutral frames — the export chain has no preview pass to derive that conversion,
   and matching the BVH keeps the two files describing the same pose.
+- The camera travels with the animation. The tracked displacement is applied to
+  the export scaled by a **camera travel** setting (0–100 %, default 100 — the
+  reference's own translation scale) through the FBX, and through the VMD as
+  `motion_camera.npz` placed beside the take; the export dialog chooses the take's
+  tracked view or the shared scene camera. An independent COLMAP solve of the same
+  clip lands on the same path (0.574 m against 0.594 m, 2.7 cm mean residual after
+  one similarity alignment), so the travel is measured, not invented.
+- Import a character: File ▸ Rig Assembly… takes an FBX or a PMX/PMD. The import
+  runs inside Blender with the vendored MMD Tools add-on; it reads the file's own
+  unit record (a file can label itself centimetres and hold metre-sized numbers),
+  normalises a character that arrives outside 5 cm..20 m to metres, measures bone
+  lengths from the joints when a joint-only FBX hands every bone the same default,
+  and keeps UTF-8 bone names. IK targets, deform copies and dummies are not
+  treated as limbs.
+- Assemble it: the rig panel lists the slots down the chains rather than as one
+  flat column — hips carry the spine and the legs, the spine carries the neck and
+  the arms, hands have their own pages — fills in what geometry can prove and
+  leaves the rest to the operator, who can click a bone, type its name or walk the
+  list in order. An edit is written back to the project quietly; a finished map
+  can be saved as a preset card (rig, slot map and a picture) and reused in
+  another project.
+- Retarget: a take is built where it is watched — when the character is selected
+  or played — and only when it is missing or stale. Fingers come from the hand a
+  name claimed, not from the end of a chain that stops on twist bones; the ankle
+  is not re-aligned to the source (the shoe is modelled flat at the model's own
+  rest, and aligning it to SMPL's pitched it nose-up by 13°). The BVH is written
+  before the FBX, so a retarget that fails afterwards cannot cost the operator the
+  motion; on the true positions BVH and FBX agree to 1.5e-6 m.
+- Export VMD for MMD: the take and the camera are resampled onto the 30 Hz clock
+  (a 25 fps clip is not refused), the model's own foot IK is muted and bones it
+  cannot express are refused instead of silently dropped; with `--face` the face
+  channels become morph keys under the model's own names. A Blender project can
+  also carry the imported PMX instead of the recorded surface: the model, a take
+  solved from the same BVH, and one Copy Transforms constraint per bone.
 - Export the preview video: File ▸ Export Preview… composes the clip and the
   viewport side by side, frame by frame, and the server encodes an H.264 MP4 with
   the OS encoder (no external ffmpeg). If the browser cannot decode the clip, the
@@ -231,9 +288,17 @@ status bar and a collapsible console at the bottom.
 
 ### Blender integration
 
-Today a take leaves the app as BVH or FBX (skeleton, bind pose, hips translation
-and per-bone rotation curves), with the T-pose, origin and symmetric-rest options
-of the original.
+Today a take leaves the app as BVH, FBX or VMD (skeleton, bind pose, hips
+translation and per-bone rotation curves; the VMD resampled onto MMD's 30 Hz clock
+with the camera and, on request, morph keys), with the T-pose, origin and
+symmetric-rest options of the original.
+
+Blender is also where a character is read. `rig_import` starts Blender headless
+with `rig_import.py`, which enables the vendored MMD Tools add-on from the folder
+beside the engine — nothing has to be installed into the user's Blender profile —
+imports the PMX or FBX and writes the rig descriptor the mapper and the assembly
+panel work from. The same invocation keeps UTF-8 bone names intact, which is what
+MMD rigs need.
 
 Portable `.blend` bundles ship as well: the skeleton, the source video, the shared
 camera and — on request — the person's body skinned to that skeleton, in one file.
@@ -292,7 +357,9 @@ need two sets of GPU services at once.
 | Kimodo MotionCorrection (Apache-2.0) | build — the trajectory solver, linked as a static library | vendored in `third_party/KimodoMotionCorrection` |
 | FlowHMR and its vendored research code — SAM 3D Body, Fast SAM 3D Body, DINOv3, VGGT-Omega, YOLOX | conversion and parity checks only; the engine loads the converted graphs | vendored in `third_party/FlowHMR` |
 | OSNet (MIT) | the ReID exporter | vendored in `third_party/OSNet` |
-| Blender | optional, run time | your own Blender install; only for portable `.blend` bundles |
+| MMD Tools (GPL-3.0) | reading a PMX/PMD character; installed as a Blender add-on | vendored in `third_party/character_import/mmd_tools` |
+| OpenCC (Apache-2.0) | name conversion inside MMD Tools | vendored in `third_party/character_import/opencc` |
+| Blender 4.5+ | run time | your own Blender install; portable `.blend` bundles and character import |
 | torch, onnx, onnxconverter-common, ultralytics, opencv-python | conversion only | a separate environment on the conversion machine (see [Models are not shipped](#models-are-not-shipped)) |
 
 Nothing in the run-time path imports Python, links torch or ships a CUDA
@@ -454,7 +521,7 @@ above are what that decision is made from; they are constants in
 docs/                 design notes: build, model conversion, Blender export,
                       configuration, roadmap
 build.cmd | build.sh  configure, build and install into dist/
-check.cmd             run the Python-parity checks (development, Windows)
+check.cmd | check.sh  run the Python-parity checks (development)
 native_engine/src/    the engine: server, services, pipeline stages, maths
                       (`platform.cpp` holds what differs between Windows and Linux)
 native_engine/tools/  pipeline executables, probes, graph rewrites, parity checks
@@ -464,18 +531,23 @@ native_engine/export/ model conversion driver + a snapshot of the exporters,
                       copied with proto/ into the reference tree
 web/                  static front end (HTML/CSS/JS, no build step)
 data/                 engine data files the model conversion installs (not committed)
-third_party/          Eigen, the Kimodo motion-correction solver,
-                      and the FlowHMR / OSNet reference sources
+third_party/          Eigen, the Kimodo motion-correction solver, the FlowHMR /
+                      OSNet reference sources, and the MMD Tools character
+                      importer with the OpenCC it imports
 sdk/                  downloaded third-party packages (ONNX Runtime)
 _legacy_python/       the Python reference implementation, kept for validation
                       only — nothing here runs it
 ```
 
-Notable pieces: `server.cpp` (HTTP, job chain, uploads, takes),
-`services.cpp` (child-process clients, CUDA DLL search path), `project.cpp`
-(receipts, atomic manifests, SHA-256), `correction.cpp` plus `correct.cpp` and
+Notable pieces: `server.cpp` (HTTP, job chain, uploads, takes), `services.cpp`
+(child-process clients, CUDA DLL search path), `project.cpp` (receipts, atomic
+manifests, SHA-256), `correction.cpp` plus `correct.cpp` and
 `motion_correction.cpp` (the banded Gauss-Newton solver), `mixamo.cpp` and
-`export_bvh.cpp` (retarget and export), `smpl.cpp` (SMPL-H surface).
+`export_bvh.cpp` (retarget and export), `smpl.cpp` (SMPL-H surface), `rig_map.cpp`
+with `rig_import.py` (rig import and slot mapping), `pmx.cpp`, `mmd_map.cpp` and
+`vmd_writer.cpp` (MMD model, bone names and motion), `face_params.cpp`,
+`face_arkit.cpp` and `face_bones.cpp` (the face stage and its delivery),
+`camera_refine.cpp` and `placement.cpp` (shared camera and floor).
 
 ## Verifying a port
 
@@ -489,6 +561,9 @@ reference tree on `PYTHONPATH` and uses the bundled interpreter when it is there
 check.cmd                          run every check and report the failures
 check.cmd check_correct_cpp.py     run one
 ```
+
+Linux uses `./check.sh` (same suite, same overrides, `PYTHON` must have numpy);
+it is what runs on the 4090, including the GPU checks.
 
 Most checks read one recorded project; `check.cmd` copies it from
 `_legacy_python\projects\_native_sam_test` into `projects\` on first run so the
@@ -504,7 +579,8 @@ the names the server spawns, which is what a clean install breaks on first.
 page does and asserts every stage, the BVH, the FBX, the preview surface and the
 export receipt.
 
-A full run is 81 checks, and they fall into five kinds:
+A full run is 113 checks — 111 `check_*_cpp.py` plus 2 `check_*_import.py` — and
+they fall into seven kinds:
 
 - **numerical parity** with the reference implementation — video decode, detector,
   ReID, tracker, SAM tokens, the FlowHMR denoiser and decoder, the VGGT camera, the
@@ -512,47 +588,68 @@ A full run is 81 checks, and they fall into five kinds:
 - **structural** where the stage itself is not reproducible — SAM (cosine over a
   token block) and HaMeR (orthonormality, masks, the merge) — because the GPU
   kernels and the two video decoders move the numbers by more than a tolerance;
+- **character** — rig import and mapping, fingers, clavicles, soles, empty
+  contacts, takes, presets and the assembly API, and VMD against a PMX name table;
+- **face** — the stage's channels, expression bones, the C1c values against a
+  close-up, and the ARKit mapping held to what a reader would expect (weights
+  clamp to 0..1, a one-sided blink stays one-sided, a gaze turns the eyes opposite
+  ways);
 - **route and job behaviour** through the server — upload, contacts, correction,
-  export, hands, preview, log, takes, project admin, the job queue;
+  export, VMD, hands, face, preview, log, takes, characters, project admin, the job
+  queue;
 - **the workspace in a headless browser** — layout, the eight languages, timeline
-  editing, the viewport renderer, upload by drag and drop;
+  editing, rig assembly, the viewport renderer, upload by drag and drop;
 - **the engine's own costs** — the card-aware residency plan and its early refusal
   (`check_vram_cpp.py`), and media responses that stream in bounded chunks with an
   `ETag` and an aborted download (`check_stream_cpp.py`).
 `check_workspace_cpp.py` drives the page in a headless browser (layout, languages,
 timeline editing), `check_i18n_cpp.py` compares the eight dictionaries with the
 English one, and `check_project_admin_cpp.py` covers the project routes the
-workspace uses (detail, thumbnails, rename, takes, copy).
+workspace uses (detail, thumbnails, rename, takes, copy). The character round adds
+`check_rig_pipeline_cpp.py` (import through Blender, map, retarget, take),
+`check_character_presets_cpp.py`, `check_face_arkit_cpp.py` and
+`check_vmd_export_cpp.py`; the last re-reads the morph keys it wrote.
 
 ## What is not ported
 
-The engine runs FlowHMR end to end and exports BVH, FBX and a preview video. The
-workspace keeps the original controls for everything the native engine cannot
-serve in place, disabled, with a translated note:
+The engine runs FlowHMR end to end, exports BVH, FBX, VMD and a preview video,
+and retargets a take onto an imported PMX or FBX rig. The workspace keeps the
+original controls for everything the native engine cannot serve in place,
+disabled, with a translated note:
 
 - Other AI models (ExMR, GVHMR, MAMMA, PromptHMR, PEAR) and their add-ons
   (HTD Refine, FootMR, HandFlow), plus the 2D-analysis stage that belongs to GVHMR.
 - Fast SAM, batching and hand-crop switches: the C++ FlowHMR service is one fused,
   batched, GPU-crop implementation, so the options are recorded and reported but do
   not change a run.
-- Character import and retargeting. BVH and FBX export, the portable `.blend`
-  bundle and its skinned body are there; bringing an outside rig in and retargeting
-  it is designed but not built (see [Blender integration](#blender-integration)).
+- The character round is written and gated, but two things are unverified because
+  this machine cannot provide them: how the VMD output and the face morph keys
+  *look* inside MMD itself (facing and ±Z handedness included), and built-in preset
+  cards, which wait on a shippable character mesh — a card carries a path and a
+  skeleton picture, never the mesh.
 - Runs are queued one at a time, because two chains would need two sets of GPU
   services at once.
 
 ## Roadmap
 
-Two follow-ups landed on 2026-11-18. **Task-scoped VRAM residency**: the FlowHMR
-stage reads the card's budget, picks the SAM graph set and decides whether SAM
-loads beside the camera solve or after it, refuses before loading anything when
-even one service does not fit, and reports each stage's peak in the job log and in
-`GET /api/jobs`. **Streaming media responses**: clips, previews and exports are
-served from disk in bounded chunks with an `ETag`, so a request costs the same
-memory whatever the file size, and a preview is only published once it is written.
+Two rounds have landed since the first release. **VRAM residency and streaming
+media** (2026-11-18): the FlowHMR stage reads the card's budget, picks the SAM
+graph set and decides whether SAM loads beside the camera solve or after it,
+refuses before loading anything when even one service does not fit, and reports
+each stage's peak in the job log and in `GET /api/jobs`; clips, previews and
+exports are served from disk in bounded chunks with an `ETag`. **The camera,
+character and face round** (2026-12-01): FlowHMR re-synced to the upstream state of
+2026-11-28 (intrinsics, background refine, export floor), the camera travels with
+the animation through the FBX, the VMD and the Blender project, a PMX or FBX rig
+is imported through Blender, mapped slot by slot, saved as a preset card and
+retargeted into a take that plays in the viewport, the VMD writer carries the
+camera and the face morph keys, and the face stage gates its 24 channels against a
+real close-up.
+
 What remains — per-layer SAM paging for cards under 5.3 GiB, a worker pool for
-stalled downloads, and the measurements both decisions rest on — is in
-[docs/roadmap.md](docs/roadmap.md).
+stalled downloads, MMD's own visual acceptance of the VMD output, and the
+measurements the earlier decisions rest on — is in [docs/roadmap.md](docs/roadmap.md)
+and [docs/round2-flowhmr-retarget-face.md](docs/round2-flowhmr-retarget-face.md).
 
 ## License
 
@@ -564,6 +661,7 @@ Third-party components and model files retain their own terms; see
 
 Everything an installation needs to know lives in `<install>/.env`: bind
 address and port, whether it may leave loopback, where Blender and ffmpeg
-are, and which Hugging Face mirror model downloads use. See
-`docs/configuration.md` for the keys and for the LAN and reverse-proxy
-recipes.
+are, and which Hugging Face mirror model downloads use. The template with every
+key documented is `packaging/.env.example`; the install writes it to `dist/.env`
+once and never overwrites it again. See `docs/configuration.md` for the keys and
+for the LAN and reverse-proxy recipes.
