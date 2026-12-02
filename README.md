@@ -350,10 +350,11 @@ python3 native_engine/export/convert.py all --tree ../torchref
 
 `--tree` points at a reference checkout that holds the upstream Python
 implementation, the source weights and a torch environment; `convert.py` copies
-its exporter snapshot into that tree, runs the exports in order, rewrites the
-graphs the engine needs, installs the result into `models/` and checks what will
-actually load. The engine refuses to start a chain without the graphs and names
-the missing file, so a half-converted store fails loudly instead of silently.
+its exporter snapshot and the `proto/` module wrappers those exporters import
+into that tree, runs the exports in order, rewrites the graphs the engine needs,
+installs the result into `models/` and checks what will actually load. The engine
+refuses to start a chain without the graphs and names the missing file, so a
+half-converted store fails loudly instead of silently.
 [docs/model-conversion.md](docs/model-conversion.md) is the full guide: the
 per-graph list, the pinned exporter versions, the rewrites (fused attention,
 the Atan/Asin replacement, fp16 backbones), the TensorRT caches and the numerics
@@ -457,9 +458,12 @@ check.cmd             run the Python-parity checks (development, Windows)
 native_engine/src/    the engine: server, services, pipeline stages, maths
                       (`platform.cpp` holds what differs between Windows and Linux)
 native_engine/tools/  pipeline executables, probes, graph rewrites, parity checks
-native_engine/export/ model conversion driver + a snapshot of the exporters
+native_engine/proto/  module wrappers the model exporters import (torch
+                      re-statements of the MHR body model, the SAM head pieces)
+native_engine/export/ model conversion driver + a snapshot of the exporters,
+                      copied with proto/ into the reference tree
 web/                  static front end (HTML/CSS/JS, no build step)
-data/                 engine data files shipped with the app
+data/                 engine data files the model conversion installs (not committed)
 third_party/          Eigen, the Kimodo motion-correction solver,
                       and the FlowHMR / OSNet reference sources
 sdk/                  downloaded third-party packages (ONNX Runtime)

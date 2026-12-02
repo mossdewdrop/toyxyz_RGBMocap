@@ -7,6 +7,10 @@ native_engine/build*/
 
 # Data, not source: exported ONNX graphs and body models are installed separately
 /models/
+# Runtime data the conversion generates: the SAM constants and the FlowHMR decode
+# statistics are extracted from the licensed model weights, so they are produced
+# locally by native_engine/export/convert.py and never committed
+/data/
 # Downloaded third-party packages (the ONNX Runtime build, for one)
 /sdk/
 /_legacy_python/

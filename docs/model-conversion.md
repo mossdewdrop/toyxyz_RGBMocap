@@ -52,23 +52,64 @@ and reports the missing graph instead of running a chain.
 The engine also builds TensorRT engines at run time from the graphs above; see
 [TensorRT engine caches](#tensorrt-engine-caches).
 
+Two rows hold extracted parameters rather than graphs: `data/sam/constants.bin`
+(the driver's initial poses, positional embeddings and hand token blocks) and
+`data/flow/decode_stats.npz` (the decode statistics plus the body model's joint
+template and shape directions). Both come out of the same licensed weights, so
+neither is committed — `data/` is ignored and a clone has nothing in it until the
+`sam-constants` and `stats` stages produce the files and `convert.py install`
+copies them in.
+
 ## Prerequisites
 
 **The reference tree.** The exporters import the reference model code, and each
 one resolves it with `ROOT = Path(__file__).resolve().parents[2]`, so they only
 work from `<reference>/native_engine/export/`. `convert.py` enforces that by
-copying the snapshot to the right place before running anything.
+copying the snapshot in before running anything: both the export scripts
+(`native_engine/export/torch/`) and the module wrappers those scripts import
+(`native_engine/proto/`) are versioned in this repository and copied into the
+reference tree, which is also why neither has to be present there beforehand.
 
 ```
 <reference>/                     e.g. torchref/
   mocap/                         the Python reference implementation
   models/                        the source weights (.pt, .pth)
   third_party/                   FlowHMR, sam-3d-body, OSNet, ...
-  projects/_native_features_test/ fixture clip + tracking.npz
-  native_engine/proto/           exportable module wrappers
-  native_engine/export/          where the export scripts run
+  projects/_native_features_test/ fixture clip + tracking.npz — you supply both
+  native_engine/proto/           exportable module wrappers — copied from this
+                                 repository by convert.py
+  native_engine/export/          where the export scripts run — likewise
   .venv/                         torch 2.14.1+cu130, onnx, onnxruntime
 ```
+
+`convert.py` creates `native_engine/export/` and `native_engine/proto/` when they
+are absent. It refuses a `--tree` that has no `mocap/` and no `PYTHONPATH` entry
+providing one, because the exporters do `from mocap...`; this repository is the
+usual mistake there, since it keeps `mocap/` under `_legacy_python/`.
+
+The fixture is the one input the repository does not ship and cannot generate on
+its own: `sam_export_spike.py` reads `gvhmr/input.mp4` and `gvhmr/tracking.npz`
+from it to run the backbone on a real frame. Any clip containing a person works;
+the tracking file comes from the detector the `yolo` stage exports —
+`native_engine/tools/native_track.py --video <clip> --tracking <path>` writes it
+(pass `--exe` when the built `detector_service` is not where its default looks,
+see [docs/build.md](build.md)). Put the clip in as `gvhmr/input.mp4` beside it.
+Only the `sam-backbone` stage and the SAM checks read it.
+
+The wrappers are five modules, each a torch re-statement of a piece the C++ port
+had to reproduce:
+
+| Module | Imported by | Holds |
+|---|---|---|
+| `mhr_torch.py` | `sam_export_mhr.py` | the MHR body model, quaternion helpers |
+| `mhr_head_torch.py` | `sam_export_body_pieces.py`, `sam_export_hand_front_pair.py` | the body head's front half |
+| `sam_head_post.py` | `sam_export_body_pieces.py`, `sam_export_hand_dynamic.py` | `HeadTail`, `CameraProject` |
+| `sam_kp_update.py` | `sam_export_body_pieces.py`, `sam_export_hand_dynamic.py` | `KeypointTokenUpdate` |
+| `sam_token_init.py` | `sam_export_body_pieces.py`, `sam_export_hand_dynamic.py`, `sam_export_hand_token_init.py` | `TokenInit` |
+
+`mhr_numpy.py` (a numpy port used to check `mhr_torch` without torch) and
+`mhr_dump.py` (dumps the body model's tensors) sit beside them and are not
+imported by the conversion itself.
 
 **The interpreter.** Use the reference tree's `.venv`; `convert.py` finds
 `<tree>/.venv/bin/python*`, `.venv/Scripts/python.exe`, or the same one level up

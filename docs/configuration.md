@@ -6,8 +6,8 @@ exported as an environment variable — so the pipeline stages and Blender inher
 exactly the same settings and nothing else has to parse it.
 
 `cmake --install` writes the file the first time and never overwrites it afterwards,
-because it belongs to whoever runs the server. `packaging/.env` in the source tree
-is the shipped copy and documents every key in place.
+because it belongs to whoever runs the server. `packaging/.env.example` in the
+source tree is the template it copies and documents every key in place.
 
 ## Precedence
 

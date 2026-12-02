@@ -138,8 +138,8 @@ beside the source tree, so a development tree produces a runnable `dist/`
 without copying multi-gigabyte graphs; `-DMOCAP_LINK_MODELS=OFF` turns that off.
 
 `.env` is written on first install and kept afterwards, because it belongs to
-whoever runs the server. The shipped copy with every key documented is
-`packaging/.env`; the keys themselves are in
+whoever runs the server. The shipped template with every key documented is
+`packaging/.env.example`; the keys themselves are in
 [configuration.md](configuration.md).
 
 The build also accepts `-DMOCAP_INSTALL_DEV_TOOLS=OFF` to leave the probes out of

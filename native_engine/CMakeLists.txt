@@ -381,7 +381,8 @@ else()
     install(FILES ${ORT_SHARED} DESTINATION engine)
 endif()
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../web/" DESTINATION web)
-# Engine data (flow decode statistics, SAM constants) travels with the app.
+# Engine data (the conversion's FlowHMR decode statistics and SAM constants) is
+# installed when it has been generated; a fresh clone has not converted yet.
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../data/" DESTINATION data
         OPTIONAL)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE"
@@ -398,8 +399,10 @@ endif()
 install(CODE "
     if(NOT EXISTS \"\${CMAKE_INSTALL_PREFIX}/.env\")
         message(STATUS \"writing the default .env\")
-        file(COPY \"${CMAKE_CURRENT_SOURCE_DIR}/../packaging/.env\"
+        file(COPY \"${CMAKE_CURRENT_SOURCE_DIR}/../packaging/.env.example\"
              DESTINATION \"\${CMAKE_INSTALL_PREFIX}\")
+        file(RENAME \"\${CMAKE_INSTALL_PREFIX}/.env.example\"
+             \"\${CMAKE_INSTALL_PREFIX}/.env\")
     else()
         message(STATUS \"keeping the existing .env\")
     endif()
