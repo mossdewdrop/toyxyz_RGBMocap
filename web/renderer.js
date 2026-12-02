@@ -687,10 +687,14 @@ RGB.StageRenderer = function (canvas, options) {
     if (frame < 0 || frame >= frames) return null;
     const rig = avatarRig(parsed);
     const head = rig.head >= 0 ? joints[rig.head] : null;
-    const neck = rig.neck >= 0 ? joints[rig.neck] : null;
-    if (!head || !neck) return null;
-    let up = normalize(sub(head, neck));
-    if (lengthOf(sub(head, neck)) < 1e-5) up = [0, 1, 0];
+    const hips = rig.hips >= 0 ? joints[rig.hips] : null;
+    if (!head) return null;
+    // The face's up is the torso's, not the neck to head bone: this rig's Head bone runs up
+    // and back over the skull (measured 53 degrees off vertical on an upright frame), and a
+    // plane built from it stands the face on the crown instead of on the face.
+    let up = hips ? sub(head, hips) : [0, 1, 0];
+    if (lengthOf(up) < 1e-5) up = [0, 1, 0];
+    up = normalize(up);
     const { basis } = camera();
     let right = sub(basis[0], scale(up, dot(basis[0], up)));
     if (lengthOf(right) < 1e-4) right = cross(up, basis[2]);
@@ -707,6 +711,9 @@ RGB.StageRenderer = function (canvas, options) {
       if (y < lowY) lowY = y;
       if (y > highY) highY = y;
     }
+    // A frame before the first detection is all zeros: drawing it would put every point on
+    // one pixel and stain the head with a dot.
+    if (!(highX - lowX > 1e-3) || !(highY - lowY > 1e-3)) return null;
     const height = Math.max(1e-3, highY - lowY);
     // The head joint sits at the base of the skull, so the face's centre is a third of a head
     // above it and the mesh is about four fifths of a head tall. Head size comes from the body's
@@ -720,8 +727,10 @@ RGB.StageRenderer = function (canvas, options) {
       const x = points[base + index * 3] - (lowX + highX) * 0.5;
       const y = points[base + index * 3 + 1] - (lowY + highY) * 0.5;
       const z = points[base + index * 3 + 2];
-      out.push(add(centre, add(scale(right, x * k),
-                  add(scale(up, -y * k), scale(front, -z * k * 0.5)))));
+      // The stage writes z towards its camera, and `front` is towards this one, so the nose
+    // comes out of the head instead of sinking into it.
+    out.push(add(centre, add(scale(right, x * k),
+                  add(scale(up, -y * k), scale(front, z * k * 0.5)))));
     }
     return out;
   }

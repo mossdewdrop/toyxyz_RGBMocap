@@ -1998,6 +1998,12 @@ struct ExportSettings {
     // How much of the camera's real travel the deliverable carries, in percent: 0 keeps it
     // standing at the calibrated centre, 100 is the tracked movement.
     double camera_move = 100.0;
+    // A Blender project whose body is an imported MMD character instead of the recorded
+    // surface: `pmx` is that model and `character` the assembled rig its take is solved on.
+    bool mmd = false;
+    std::string pmx;
+    std::string pmx_name;
+    std::string character;
     // What was last exported: the file format the dialog was set to and the download
     // name the user typed. `name` empty means "never exported", so the UI falls back to
     // the take's own name instead of remembering a stale one.
@@ -2037,6 +2043,14 @@ bool read_export_settings(const fs::path& project, ExportSettings& out, std::str
             if (value->is_string()) out.camera_source = value->text();
         if (const Value* value = record->find("camera_move"))
             if (value->is_number()) out.camera_move = value->number();
+        if (const Value* value = record->find("mmd"))
+            if (value->is_bool()) out.mmd = value->boolean();
+        if (const Value* value = record->find("pmx"))
+            if (value->is_string()) out.pmx = value->text();
+        if (const Value* value = record->find("pmx_name"))
+            if (value->is_string()) out.pmx_name = value->text();
+        if (const Value* value = record->find("character"))
+            if (value->is_string()) out.character = value->text();
         if (const Value* value = record->find("format"))
             if (value->is_string()) out.format = value->text();
         if (const Value* value = record->find("name"))
@@ -2048,7 +2062,8 @@ bool read_export_settings(const fs::path& project, ExportSettings& out, std::str
 // The export stage's arguments.
 std::vector<std::string> export_arguments(const fs::path& root, const fs::path& project,
                                           const std::string& prediction,
-                                          const std::string& out, std::string& error) {
+                                          const std::string& out, std::string& error,
+                                          const fs::path& tracking = {}) {
     ExportSettings settings;
     if (!read_export_settings(project, settings, error)) return {};
     const std::string model =
@@ -2080,6 +2095,14 @@ std::vector<std::string> export_arguments(const fs::path& root, const fs::path& 
                 arguments.insert(arguments.end(), {"--world", world.generic_string()});
             arguments.insert(arguments.end(),
                              {"--camera-move", std::to_string(settings.camera_move / 100.0)});
+            // The person's own tracked box, written beside their prediction: with it the
+            // camera is rebuilt around the actor so the shot frames the take the way the clip
+            // does, which the reconstruction's own body path does not manage later in a take.
+            const fs::path boxes = tracking.empty()
+                                       ? fs::path(prediction).parent_path() / "tracking.npz"
+                                       : tracking;
+            if (fs::is_regular_file(boxes, code))
+                arguments.insert(arguments.end(), {"--camera-fit", boxes.generic_string()});
         }
     }
     return arguments;
@@ -2875,7 +2898,8 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 std::string argument_error;
                 const std::vector<std::string> arguments = export_arguments(
                     fs::path(root_text), project, prediction, out_text + "/motion.bvh",
-                    argument_error);
+                    argument_error,
+                    project / "people" / person_folder_text(target.slot) / "tracking.npz");
                 if (arguments.empty()) {
                     error = argument_error;
                     remember("flow_export", "failed", 0.0, error);
@@ -2985,7 +3009,24 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                     "--stem",    stem,
                     "--profile", settings.profile};
                 if (settings.tpose) arguments.push_back("--prepend-tpose");
-                if (settings.mesh) arguments.push_back("--mesh");
+                // An imported character replaces the recorded body: its own mesh and rig come
+                // from the PMX, and the take is solved from the same BVH in the staging folder.
+                std::error_code model_code;
+                const bool character_body =
+                    settings.mmd && !settings.character.empty() && !settings.pmx.empty() &&
+                    fs::is_regular_file(settings.pmx, model_code);
+                if (settings.mesh && !character_body) arguments.push_back("--mesh");
+                if (character_body) {
+                    arguments.insert(arguments.end(),
+                                     {"--character", settings.pmx,
+                                      "--character-dir",
+                                      (project / "characters" / settings.character).generic_string(),
+                                      "--character-name", settings.character});
+                }
+                // The bundle's body goes through the same export the deliverable does, so it
+                // follows the same origin setting; without it the body and the take's placed
+                // camera would stand in two different worlds.
+                if (settings.origin) arguments.push_back("--origin");
                 // Which camera the project carries. "scene" is the shared camera the placement
                 // was solved against — what a cast needs, since its actors stand in that world;
                 // "source" is this take's own tracked view; empty keeps the long-standing
@@ -4342,10 +4383,12 @@ Response route(const fs::path& root, const std::string& method,
             const Value* camera_move = request.find("camera_move");
             const Value* format = request.find("format");
             const Value* name = request.find("name");
+            const Value* mmd = request.find("mmd");
+            const Value* model = request.find("model");
             if (profile == nullptr && tpose == nullptr && origin == nullptr &&
                 symmetric == nullptr && fbx == nullptr && mesh == nullptr &&
                 scene == nullptr && camera == nullptr && camera_source == nullptr &&
-                camera_move == nullptr &&
+                camera_move == nullptr && mmd == nullptr && model == nullptr &&
                 format == nullptr && name == nullptr)
                 return error_response(400, "send profile, tpose, origin, symmetric and/or fbx");
             if (profile != nullptr && (!profile->is_string() ||
@@ -4374,10 +4417,14 @@ Response route(const fs::path& root, const std::string& method,
                                            camera_move->number() < 0.0 ||
                                            camera_move->number() > 100.0))
                 return error_response(400, "camera_move must be 0..100 percent");
-            if (format != nullptr && (!format->is_string() || (format->text() != "bvh" &&
-                                                               format->text() != "fbx" &&
-                                                               format->text() != "blend")))
-                return error_response(400, "format must be bvh, fbx or blend");
+            if (format != nullptr && (!format->is_string() ||
+                                      (format->text() != "bvh" && format->text() != "fbx" &&
+                                       format->text() != "blend" && format->text() != "vmd")))
+                return error_response(400, "format must be bvh, fbx, blend or vmd");
+            if (mmd != nullptr && !mmd->is_bool())
+                return error_response(400, "mmd must be true or false");
+            if (model != nullptr && !model->is_string())
+                return error_response(400, "model must be a file name");
             if (name != nullptr) {
                 // The name becomes a download filename, so it may not carry a directory.
                 if (!name->is_string() || name->text().empty() || name->text().size() > 128 ||
@@ -4404,6 +4451,39 @@ Response route(const fs::path& root, const std::string& method,
             if (camera_move != nullptr) record.set("camera_move", *camera_move);
             if (format != nullptr) record.set("format", *format);
             if (name != nullptr) record.set("name", *name);
+            if (mmd != nullptr) record.set("mmd", *mmd);
+            if (model != nullptr && !model->text().empty()) {
+                // The page names the model; the server resolves it to the uploaded PMX and the
+                // assembled character whose rig and slot map its take is solved on. Neither
+                // path goes back to the page.
+                const std::string wanted = model->text();
+                if (fs::path(wanted).filename().generic_string() != wanted)
+                    return error_response(400, "model must be a file name");
+                const fs::path pmx_path = folder / "characters" / ".incoming" / wanted;
+                if (!fs::is_regular_file(pmx_path, code))
+                    return error_response(400, "that model is not uploaded yet: " + wanted);
+                record.set("pmx", Value(pmx_path.generic_string()));
+                record.set("pmx_name", Value(wanted));
+                // Which assembled character came from this file: its rig.json and map.json are
+                // what retargets the take onto the model.
+                std::string owner;
+                for (const auto& entry : fs::directory_iterator(folder / "characters", code)) {
+                    if (code || !entry.is_directory(code)) continue;
+                    Value origin;
+                    bool stored = false;
+                    if (!project::read_json((entry.path() / "import.json").generic_string(),
+                                            stored, origin, error) ||
+                        !stored)
+                        continue;
+                    const Value* source = origin.find("source");
+                    if (source == nullptr || !source->is_string()) continue;
+                    if (fs::path(source->text()).filename().generic_string() == wanted)
+                        owner = entry.path().filename().generic_string();
+                }
+                if (owner.empty())
+                    return error_response(400, "that model has not been assembled: " + wanted);
+                record.set("character", Value(owner));
+            }
             manifest.set("export", std::move(record));
             if (!project::atomic_json((folder / "project.json").generic_string(), manifest, error))
                 return error_response(500, error);
@@ -4421,6 +4501,8 @@ Response route(const fs::path& root, const std::string& method,
         document.set("camera", Value(settings.camera));
         document.set("camera_source", Value(settings.camera_source));
         document.set("camera_move", Value(settings.camera_move));
+        document.set("mmd", Value(settings.mmd));
+        if (!settings.pmx_name.empty()) document.set("pmx_name", Value(settings.pmx_name));
         {
             std::error_code track_code;
             document.set("camera_available",

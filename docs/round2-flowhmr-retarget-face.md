@@ -535,6 +535,16 @@ three now take the reconstructed view (`<project>/flow_camera.npz`: `camera_RT_y
   scene basis, frame by frame. The actor projects inside the frame at every sampled key
   (e.g. 1227,631 and 782,641 in a 1920×1080 image). The placed track is written beside the take
   as `motion_camera.npz`, so the VMD plays the same camera without doing the world maths itself.
+- **The exported camera frames the actor the way the clip does (2026-12-02).** The
+  reconstruction's own body path drifts from the footage — projecting the take's root with the
+  tracked camera lands on the tracked box at the start of the take and is 0.2–0.35 of the frame
+  width off by the middle — so the shot was rebuilt around the person: the export reads the
+  person's `people/person_000N/tracking.npz` boxes, turns the camera so the actor lands on each
+  box's centre, and moves it along the line of sight until the actor's apparent height is the
+  box's. Measured on `bee-gees`: the projected root is within **23 px mean** (1.2 % of the
+  width) of the box centre over 48 sampled frames, against 320 px before. The camera's path is
+  now the actor's rather than the physical camera's; the tracked view remains the starting
+  frame and the intrinsics, and `--camera-move 0` still freezes it at the calibrated centre.
 - **The tracked camera's travel is real, and now exported (2026-12-02).** An independent COLMAP
   solve of 148 frames of the same clip (background only, person unmasked; 148/148 registered,
   0.81 px mean reprojection) agrees with the VGGT track: focal 1644.1 vs 1640.4 px, camera path
@@ -547,6 +557,28 @@ three now take the reconstructed view (`<project>/flow_camera.npz`: `camera_RT_y
   origin but `export_mesh` ignored it, so the viewport drew the body 7 m away from its own
   skeleton (the surface at (-1.12, 1.03, 6.81), the BVH root at (0, 0.96, 0)). The surface now
   takes the same `--origin`, and its first frame sits at the origin with the skeleton.
+- **The origin shift only moved frame 0 (2026-12-02, corrected).** That loop subtracted
+  `translations[0]`/`translations[2]` from every frame *while writing into them*: frame 0
+  zeroed the origin, so every later frame subtracted 0 and the body was drawn a take away from
+  its skeleton from frame 1 on (measured in the browser: 6.9 m, while frame 0 still lined up —
+  which is why reading frame 0 alone said the files agreed). The origin is captured before the
+  loop now; the surface centroid and the BVH root agree at every sampled frame (within 3–6 cm,
+  the body's lean between pelvis and centroid).
+- **The placed camera's translation was transposed (2026-12-02, corrected).**
+  `camera_RT_yup` wrote `-Rᵀ·eye` where a world-to-camera matrix needs `-R·eye`: the implied
+  centre was `RᵀRᵀ·eye`, which only lands on the camera while the shot does not turn. With
+  camera travel at 0 the track showed 3.5 cm of drift and 3.8° of rotation for a camera that
+  must stand still; it is exactly static now. The FBX and the npz describe the same camera to
+  **0.0000 m** over all 1,177 frames (2.4° view residual, the FBX camera convention's own).
+- **A Blender project's body and camera stood in two worlds (2026-12-02, corrected).**
+  `blend_bundle` built its own body with `export_flow` but never passed `--origin`, while the
+  take's placed camera is written with it: the body stood at (-1.11, 0.96, 6.83) and the camera
+  at (1.11, 1.58, -6.83), filming the actor from 13.7 m instead of 6.8. The server passes the
+  export's origin setting through, the body rig applies it to the SMPL translations, and the
+  bundle prefers `motion_camera.npz` over the raw `flow_camera.npz` (which has the camera at
+  the world origin and the actor a scene away). Measured in Blender: the camera exactly on the
+  track at every sampled frame, the pelvis within 3 cm of the origin, the actor in frame.
+  A shared-scene bundle keeps the unshifted world, which is the one the cast stands in.
 
 ### B2g. VMD resamples any frame rate (2026-12-01)
 
@@ -571,6 +603,43 @@ whichever sorts first; and the checks resolve Blender through
 `tools/blender_path.py`, which mirrors `src/blender.cpp`'s search order (including
 the install-folder fallback) so a local launcher install is found without any
 environment variable.
+
+**The shoe was pitched nose-up (2026-12-02, fixed).** The retarget rest-aligns every bone to
+the source's rest frame before transferring, which is what makes a rig whose arms hang 60°
+lower still track the source. For the ankle it is wrong: the shoe mesh is modelled with its
+sole flat at the model's *own* rest, and SMPL's ankle-to-toe sits 22° below horizontal where
+the PMX's sits 35°, so aligning the foot to the source pitched every shoe 13° nose-up in a
+frame where the person stands flat. The ankle and toe slots now skip that alignment and take
+the source's delta from the model's rest instead — measured after the fix, the character's
+foot differs from the body's by a constant 17° (the rest difference) at every sampled frame,
+and reads flat on the floor. The take is solved per character, so existing takes rebuild on
+their next selection.
+
+**A stale take played on screen (2026-12-02, fixed).** The character's take is solved once
+and reused; re-exporting the motion after it was built left the scene playing the old retarget
+while the body played the new one — the two motions drift apart frame by frame, which reads as
+"the MMD model's pose does not match the default model's". Selecting a character already
+rebuilt a stale take, but a take that went stale while it sat on screen waited for the next
+play. Every finished job now re-checks the on-screen character and rebuilds it. Measured after
+the rebuild on `bee-gees`: the character's bone directions against the body's are within 7.1°
+on every sampled frame, and that angle is the neck only — the model's `首` rest direction
+against SMPL's `Neck`, constant over the take.
+
+### B2h. The export dialog carries every deliverable (2026-12-02)
+
+VMD was a second button beside the dialog's own, which made one deliverable look like an
+extra step. It is a format now — BVH, FBX, Blender project, MMD motion — and the dialog's
+single 导出 button writes and downloads whichever is chosen; `motion.vmd` is already served
+with a download disposition, so the browser saves what the stage wrote.
+
+The MMD model picker serves two formats: the VMD itself, and the Blender project. With
+"use the MMD model" ticked, the bundle carries the PMX and a take solved from the same BVH
+(`blend_bundle --character` runs `retarget_rig` on it), and the scene imports the PMX instead
+of baking the SMPL surface. The character follows the take through one Copy Transforms
+constraint per bone — the two rigs come from the same PMX, so the names and rest poses match —
+with the model's own foot IK muted, which otherwise moved the knees 15 cm off the take.
+Measured in Blender: 187/187 shared bones at **0.0 m** from the take, the character's mesh
+deforming with it, and the camera on `motion_camera.npz`.
 
 ### B2. Geometric semantic inference + assembly UI
 
@@ -1868,6 +1937,18 @@ through `one_euro_probe`, including that a wider band reaches a step sooner
 the check asserts a clear reduction and not elimination.
 
 Still to come: the sinks.
+
+**The 3D preview's face mesh (2026-12-02, corrected).** The landmark cloud is drawn on the
+head billboarded to the viewer, and three things were wrong: `up` came from the `Head` bone
+minus `Neck`, and on this BVH that bone runs up *and back over the skull* (measured 53° off
+vertical on an upright frame), so the plane stood the face on the crown, tilted, with the head
+turn reading as a wrong angle; the depth was applied with the wrong sign (the stage writes
+`z` positive towards its camera, so `-z` sank the nose into the head — the "inverted" look);
+and a frame before the first detection is all zeros, which the old scale turned into one huge
+dot on the head. The up is the torso's now (`Head − Hips`), the depth comes out along
+`front`, and a frame with no spread is skipped. The overlay still faces the viewer rather than
+the tracked head's own yaw — that would need `face_params.npz`'s per-frame `head` basis, which
+the page does not read.
 
 ### C2. Expression bones
 

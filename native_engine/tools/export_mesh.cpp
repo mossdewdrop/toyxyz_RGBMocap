@@ -119,10 +119,14 @@ int main(int argc, char** argv) {
 
     if (flag(argc, argv, "--origin")) {
         // The delivered BVH puts its first frame at x = z = 0; the surface has to follow it, or
-        // the viewport draws the body a scene away from its own skeleton.
+        // the viewport draws the body a scene away from its own skeleton. The origin is read
+        // before the loop: shifting frame 0 first would leave every later frame subtracting its
+        // own already-zeroed value.
+        const float origin_x = translations[0];
+        const float origin_z = translations[2];
         for (int frame = 0; frame < frames; ++frame) {
-            translations[static_cast<size_t>(frame) * 3] -= translations[0];
-            translations[static_cast<size_t>(frame) * 3 + 2] -= translations[2];
+            translations[static_cast<size_t>(frame) * 3] -= origin_x;
+            translations[static_cast<size_t>(frame) * 3 + 2] -= origin_z;
         }
     }
 

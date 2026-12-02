@@ -921,6 +921,14 @@ int main(int argc, char** argv) {
             // whose rest pose differs from the source's — Dedue's arms sit 60 degrees lower —
             // comes out with every arm segment 60 degrees off, at every frame.
             if (aligned_bone[static_cast<size_t>(bone)] && !align_hands) continue;
+            // The shoe keeps the model's own rest pitch. Aligning the ankle to the source's
+            // rest made a flat-footed frame render the MMD shoe nose-up by the difference
+            // between the two rigs' foot rest directions (13 degrees on the models measured
+            // here: SMPL's ankle-to-toe sits 22 degrees below horizontal, the PMX's 35), and
+            // the mesh is modelled with its sole flat at its *own* rest. The toe goes with it.
+            if (bone == bone_of_slot[7] || bone == bone_of_slot[8] ||
+                bone == bone_of_slot[10] || bone == bone_of_slot[11])
+                continue;
             // A palm is five children and no direction of its own, and one aligned finger is
             // not enough to place it: the palm stays rolled and the fingers come out splayed
             // wider than the source's (Dedue measured 35-47 degrees of spread and 23.6 of palm

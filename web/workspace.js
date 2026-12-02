@@ -1217,6 +1217,9 @@
     else if (state_ === "cancelled") shell.setStatus("footer.jobFailed", "bad", {message: "cancelled"});
     else shell.setStatus("footer.jobFailed", "bad", {message: shell.state.lastTail || state_});
     await refreshProject();
+    // A job that rewrote the motion leaves the on-screen character's take answering the old
+    // one: its pose would drift from the body until the next play. Rebuild it now.
+    if (state_ === "finished") refreshStaleCharacter();
     if (options && options.then) options.then(state_);
     else if (state_ === "finished") reloadMotion();
   }
@@ -1345,6 +1348,7 @@
           ["bvh", "dialog.export.formatBvh"],
           ["fbx", "dialog.export.formatFbx"],
           ["blend", "dialog.export.formatBlend"],
+          ["vmd", "dialog.export.formatVmd"],
         ]) {
           const option = document.createElement("option");
           option.value = value;
@@ -1432,22 +1436,18 @@
         cameraMove.title = t("dialog.export.cameraMoveNote");
         row("dialog.export.cameraMove", cameraMove);
 
-        // The MMD deliverable. The model is one of the files already uploaded to this project —
-        // the page picks it by name, never by path — and a local file can be added here without
-        // leaving the dialog. The take is the project's own and the expression track comes from
-        // the face stage when it has run, so this button adds a format rather than an export.
+        // The MMD model. Two formats use it: the VMD deliverable, and a Blender project whose
+        // body is the character instead of the recorded surface. The model is one of the files
+        // already uploaded to this project — the page picks it by name, never by path.
+        const useMmd = document.createElement("input");
+        useMmd.type = "checkbox";
+        useMmd.id = "export-mmd";
+        useMmd.title = t("dialog.export.useMmdNote");
+        row("dialog.export.useMmd", useMmd);
         const pmx = document.createElement("select");
         pmx.className = "wide";
         pmx.id = "export-pmx";
         row("dialog.export.pmx", pmx);
-        const vmdRow = document.createElement("div");
-        vmdRow.className = "side-row";
-        const vmdButton = document.createElement("button");
-        vmdButton.type = "button";
-        vmdButton.className = "button";
-        vmdButton.id = "export-vmd";
-        vmdButton.textContent = t("dialog.export.vmd");
-        vmdButton.title = t("dialog.export.vmdNote");
         const vmdStatus = document.createElement("span");
         vmdStatus.className = "panel-note";
         vmdStatus.id = "export-vmd-status";
@@ -1477,33 +1477,9 @@
             pmx.appendChild(option);
           }
           pmx.disabled = models.length === 0;
-          vmdButton.disabled = models.length === 0;
           if (preferred && models.some((model) => model.name === preferred)) pmx.value = preferred;
         };
-        vmdButton.addEventListener("click", async () => {
-          const model = pmx.value;
-          if (!model) {
-            vmdStatus.textContent = t("dialog.export.pmxNone");
-            return;
-          }
-          vmdStatus.textContent = t("dialog.export.vmdRunning");
-          try {
-            const answer = await RGB.Api.post(`${RGB.Api.projectPath(project.id)}/vmd`,
-                                              {model});
-            let done = t("dialog.export.vmdDone", {bytes: (answer.vmd_stat || [0])[0]});
-            // A 60 fps take is resampled onto the 30 Hz VMD clock; say so, or the timing change
-            // is something the user discovers in MMD.
-            if (answer.resampled)
-              done = t("dialog.export.vmdResampled",
-                       {from: Math.round(answer.fps_in || 0),
-                        to: Math.round(answer.fps_out || 30)}) + " · " + done;
-            vmdStatus.textContent = done;
-          } catch (problem) {
-            vmdStatus.textContent = RGB.Api.localize(problem);
-          }
-        });
-        vmdRow.append(vmdButton, vmdStatus);
-        body.appendChild(vmdRow);
+        body.appendChild(vmdStatus);
         loadModels();
         // The project remembers the model it last exported to, the way it remembers every other
         // export choice; the route hands its name back in the last receipt.
@@ -1530,11 +1506,17 @@
           mesh.disabled = choice !== "blend";
           scene.disabled = choice !== "blend";
           camera.disabled = choice !== "fbx";
-          cameraSource.disabled = choice === "bvh";
-          cameraMove.disabled = choice === "bvh";
-          const extension = choice === "fbx" ? ".fbx" : choice === "blend" ? ".zip" : ".bvh";
-          name.value = name.value.replace(/\.(bvh|fbx|zip)$/i, "") + extension;
+          cameraSource.disabled = choice === "bvh" || choice === "vmd";
+          cameraMove.disabled = choice === "bvh" || choice === "vmd";
+          useMmd.disabled = choice !== "blend";
+          // The model only matters to the two MMD-carrying formats: the VMD itself, and a
+          // Blender project that swaps the recorded body for the character.
+          pmx.disabled = !(choice === "vmd" || (choice === "blend" && useMmd.checked));
+          const extension = choice === "fbx" ? ".fbx"
+            : choice === "blend" ? ".zip" : choice === "vmd" ? ".vmd" : ".bvh";
+          name.value = name.value.replace(/\.(bvh|fbx|zip|vmd)$/i, "") + extension;
         };
+        useMmd.addEventListener("change", syncFormat);
         format.addEventListener("change", syncFormat);
         syncFormat();
 
@@ -1552,7 +1534,8 @@
                             symmetric: symmetric.checked, mesh: mesh.checked,
                             scene: scene.checked, camera: camera.checked,
                             camera_source: cameraSource.value,
-                            camera_move: Number(cameraMove.value), name: name.value});
+                            camera_move: Number(cameraMove.value),
+                            mmd: useMmd.checked, model: pmx.value, name: name.value});
         api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
           profile.value = settings.profile || "generic";
           tpose.checked = Boolean(settings.tpose);
@@ -1562,6 +1545,7 @@
           scene.checked = Boolean(settings.scene);
           camera.checked = Boolean(settings.camera);
           if (settings.camera_source === "scene") cameraSource.value = "scene";
+          useMmd.checked = Boolean(settings.mmd);
           if (typeof settings.camera_move === "number") cameraMove.value = String(settings.camera_move);
           // Reopen where it was left: the format last used, then the name that was typed.
           // Format goes first because `syncFormat` rewrites the extension, and the name is
@@ -1594,7 +1578,8 @@
   async function runExport(id, values) {
     const settings = values || {format: "bvh", profile: "generic", tpose: false};
     const format = settings.format === "fbx" ? "fbx"
-      : settings.format === "blend" ? "blend" : "bvh";
+      : settings.format === "blend" ? "blend"
+      : settings.format === "vmd" ? "vmd" : "bvh";
     // The run remembers itself: format and name go with the other options, so the next
     // `exportDialog` opens on the same choice. `name` is only sent when there is one.
     const payload = {profile: settings.profile, tpose: settings.tpose,
@@ -1605,9 +1590,20 @@
                      camera_source: settings.camera_source === "scene" ? "scene" : "source",
                      camera_move: Number.isFinite(Number(settings.camera_move))
                        ? Number(settings.camera_move) : 100,
-                     format};
+                     mmd: Boolean(settings.mmd), model: settings.model || "", format};
     if (settings.name) payload.name = settings.name;
     await api.post(`${api.projectPath(id)}/export`, payload);
+    if (format === "vmd") {
+      // The VMD writer is a stage of its own: the route writes motion.vmd from the take, the
+      // model and the expression track, and the browser then downloads what it wrote.
+      const answer = await api.post(`${api.projectPath(id)}/vmd`, {model: settings.model});
+      downloadFile(id, "motion.vmd", settings.name || "motion.vmd");
+      if (answer && answer.resampled)
+        shell.setStatus("dialog.export.vmdResampled",
+                        "", {from: Math.round(answer.fps_in || 0),
+                             to: Math.round(answer.fps_out || 30)});
+      return;
+    }
     if (format === "blend") {
       // Blender itself saves the project, so the bundle is a job; the zip follows.
       await startJob("blend", {

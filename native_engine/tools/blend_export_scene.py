@@ -53,6 +53,76 @@ def collection(name):
     return group
 
 
+def load_mmd_addon():
+    """MMD Tools, from the copy that ships beside this script."""
+    import addon_utils
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    for name in [item for item in list(sys.modules)
+                 if item == 'opencc' or item.startswith('opencc.')]:
+        del sys.modules[name]
+    import opencc  # noqa: F401  (the pure-Python build beside the addon)
+    import mmd_tools  # noqa: F401
+    addon_utils.enable('mmd_tools', default_set=False, persistent=False)
+
+
+def import_character(actor, first, end, group):
+    """The imported MMD character: its own mesh and rig, driven by the retargeted take.
+
+    The take is the exported skeleton (same bone names, same rest pose, both from this PMX),
+    so a Copy Transforms constraint per bone drives the character exactly, and nothing has to
+    be baked: the character stays editable and the take stays the deliverable.
+    """
+    load_mmd_addon()
+    before = set(scene.objects)
+    bpy.ops.mmd_tools.import_model(filepath=str(folder / actor['character']['pmx']),
+                                   types={'MESH', 'ARMATURE'}, scale=0.08, clean_model=True,
+                                   log_level='ERROR')
+    character = set(scene.objects) - before
+    arms = [item for item in character if item.type == 'ARMATURE']
+    if len(arms) != 1:
+        raise ValueError('The MMD character did not import as one armature')
+    model = arms[0]
+    driver_before = set(scene.objects)
+    bpy.ops.import_scene.fbx(filepath=str(folder / actor['character']['take']),
+                             anim_offset=first,
+                             automatic_bone_orientation=False, use_prepost_rot=True,
+                             ignore_leaf_bones=True)
+    driver_objects = set(scene.objects) - driver_before
+    drivers = [item for item in driver_objects if item.type == 'ARMATURE']
+    if len(drivers) != 1:
+        raise ValueError('The character take did not import as one armature')
+    driver = drivers[0]
+    # The model brings its own IK: MMD legs carry a foot IK that moves the knee, and it would
+    # fight the take's own solution. The take is the animation, so those solvers are switched off.
+    for bone in model.pose.bones:
+        for existing in bone.constraints:
+            if existing.type == 'IK':
+                existing.mute = True
+    linked = 0
+    for bone in model.pose.bones:
+        source = driver.pose.bones.get(bone.name)
+        if source is None:
+            continue
+        constraint = bone.constraints.new('COPY_TRANSFORMS')
+        constraint.target = driver
+        constraint.subtarget = bone.name
+        linked += 1
+    for item in driver_objects:
+        # The take stays in the project as the editable reference the character follows.
+        for old_group in list(item.users_collection):
+            old_group.objects.unlink(item)
+        group.objects.link(item)
+        item.show_in_front = False
+    for item in character:
+        for old_group in list(item.users_collection):
+            old_group.objects.unlink(item)
+        group.objects.link(item)
+    print('@@CHARACTER', actor['character'].get('name', ''), 'bones', linked, flush=True)
+    return model
+
+
 def move(obj, group):
     for old in list(obj.users_collection):
         old.objects.unlink(obj)
@@ -91,6 +161,9 @@ for index, actor in enumerate(actors):
     progress(index, len(actors), 'Building animated body: ' + actor['name'])
     first = int(actor.get('first', 0))
     end = int(actor.get('end', job['frames']))
+    if actor.get('character'):
+        import_character(actor, first, end, bodies)
+        continue
     before = set(scene.objects)
     bpy.ops.import_scene.fbx(filepath=str(folder / actor['fbx']),
                              anim_offset=first,
@@ -243,6 +316,9 @@ scene['RGBMoCap camera'] = job.get('camera_mode', 'Stored reference camera')
 scene['RGBMoCap video'] = 'Keep video.mp4 next to this Blender project'
 if job.get('mesh'):
     scene['RGBMoCap surface'] = 'SMPL-H body skinned to its rig (Armature modifier)'
+for actor in actors:
+    if actor.get('character'):
+        scene['RGBMoCap character'] = 'MMD character: ' + actor.get('name', '')
 for screen in bpy.data.screens:
     for area in screen.areas:
         if area.type == 'VIEW_3D':

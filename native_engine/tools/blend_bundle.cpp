@@ -167,6 +167,10 @@ struct Actor {
     std::string body;      // the body's own rig, bound by the skinned surface
     std::string geometry;  // skinned surface, relative
     std::string bind;      // bone names beside the animation, relative
+    // An imported MMD character stands in for the recorded body: its PMX (mesh and rig) and
+    // the retargeted take that drives it, both relative to the bundle folder.
+    std::string character_pmx;
+    std::string character_take;
 };
 
 bool parse_color(const std::string& text, std::array<double, 3>& out) {
@@ -415,7 +419,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: blend_bundle --project <dir> --out <bundle dir> --model <npz> "
                      "--engine <dir> (--prediction <npz> | --cast <cast.json>) "
-                     "[--scene-camera <json>] [--stem <name>] [--mesh] "
+                     "[--scene-camera <json>] [--stem <name>] [--mesh] [--origin] "
                      "[--animate-camera 0|1] [--camera-scale <f>] [--prepend-tpose 1] "
                      "[--profile <name>] [--blender <exe>]\n");
         std::fprintf(stderr, "received:");
@@ -439,6 +443,19 @@ int main(int argc, char** argv) {
     }
     const bool prepend_tpose = flag(argc, argv, "--prepend-tpose");
     const std::string profile = option(argc, argv, "--profile");
+    // The MMD character the project should carry instead of the recorded surface: the PMX
+    // itself and the assembled character's rig and slot map, which the take is solved from.
+    const std::string character_pmx = option(argc, argv, "--character");
+    const std::string character_dir = option(argc, argv, "--character-dir");
+    const std::string character_name = option(argc, argv, "--character-name");
+    // The body and the camera must stand in one world. The take's own placed camera travels
+    // beside the delivered BVH, which follows the export's origin setting, so the body is moved
+    // with it; a shared scene camera is the cast's own world and the actors stay unshifted in it.
+    const bool origin = flag(argc, argv, "--origin");
+    const std::string scene_camera_text = option(argc, argv, "--scene-camera");
+    std::error_code camera_code;
+    const bool placed_camera =
+        scene_camera_text.empty() && fs::is_regular_file(project / "motion_camera.npz", camera_code);
     std::string error;
 
     Value manifest;
@@ -540,6 +557,7 @@ int main(int argc, char** argv) {
             arguments.push_back("--profile");
             arguments.push_back(profile);
         }
+        if (origin && placed_camera) arguments.push_back("--origin");
         if (prepend_tpose) {
             arguments.push_back("--tpose");
             arguments.push_back("1");
@@ -564,6 +582,37 @@ int main(int argc, char** argv) {
             (fs::path(engine_text) / platform::exe("export_flow")).generic_string();
         if (!run_child(exporter, arguments, {}, status, error)) return fail(error);
         if (status != 0) return fail("the animation export failed");
+        if (!character_pmx.empty()) {
+            // The character is retargeted from the same BVH the deliverable is cut from, in the
+            // character's own folder, so the project carries the take the page would play. A PMX
+            // and its mesh travel with the bundle; the take is written beside them.
+            const fs::path one(character_dir);
+            if (character_dir.empty() || !fs::is_regular_file(one / "rig.json", code) ||
+                !fs::is_regular_file(one / "map.json", code))
+                return fail("the character has no rig or slot map");
+            if (!copy_file_bytes(character_pmx, staging / "character.pmx", error))
+                return fail(error);
+            // `--rig` is the character folder: the descriptor is read from rig.json and
+            // rig.bin inside it.
+            std::vector<std::string> retarget{"--source",
+                                              (staging / "motion.bvh").generic_string(),
+                                              "--rig",
+                                              one.generic_string(),
+                                              "--map",
+                                              (one / "map.json").generic_string(),
+                                              "--out",
+                                              (staging / "character_take.bvh").generic_string(),
+                                              "--out-fbx",
+                                              (staging / "character_take.fbx").generic_string()};
+            if (!run_child((fs::path(engine_text) / platform::exe("retarget_rig")).generic_string(),
+                           retarget, {}, status, error))
+                return fail(error);
+            if (status != 0) return fail("the character retarget failed");
+            Actor& named = actors[index];
+            named.character_pmx = "character.pmx";
+            named.character_take = "character_take.fbx";
+            named.fbx = named.character_take;
+        }
         fs::remove(staging / "motion.bvh", code);
         const std::string rig = (staging / (with_mesh ? actor.body : actor.fbx)).generic_string();
         if (!fs::is_regular_file(rig, code)) return fail("the animation export wrote no rig");
@@ -576,14 +625,18 @@ int main(int argc, char** argv) {
     std::vector<double> track(static_cast<size_t>(frames) * 16, 0.0);
     double k[9] = {0};
     bool bake_camera = false;
-    const std::string scene_camera_text = option(argc, argv, "--scene-camera");
+    // `motion_camera.npz` is the take's camera already placed in the motion's own world, beside
+    // the delivered BVH; `flow_camera.npz` is the raw reconstruction track, whose world has the
+    // camera at its origin and the actor another scene away, so it only stands in when the
+    // export stage wrote no placed camera.
     if (!scene_camera_text.empty()) {
         if (!read_scene_camera(scene_camera_text, track.data(), k, error)) return fail(error);
         if (std::abs(k[1]) > 1e-6) return fail("the camera intrinsics carry skew");
     } else {
         artifacts::Archive camera_file;
-        if (!artifacts::load_any((project / "flow_camera.npz").generic_string(), camera_file,
-                                 error))
+        if (!artifacts::load_any((placed_camera ? project / "motion_camera.npz"
+                                                : project / "flow_camera.npz").generic_string(),
+                                 camera_file, error))
             return fail("no camera track: " + error);
         const artifacts::Array* camera_track = camera_file.find("camera_RT_yup");
         if (camera_track == nullptr || camera_track->dtype != artifacts::Dtype::F32 ||
@@ -600,13 +653,14 @@ int main(int argc, char** argv) {
                     static_cast<double>(
                         camera_track->f32()[static_cast<size_t>(frame) * 16 +
                                             static_cast<size_t>(cell)]);
-            // The reconstruction's translation is approximate display geometry; the
-            // scale only shortens or stretches how far the camera appears to travel.
-            if (animate) {
+            // The raw reconstruction's translation is approximate display geometry; the scale
+            // only shortens or stretches how far the camera appears to travel. A placed track
+            // is already metric in the take's world and is carried as it stands.
+            if (animate && !placed_camera) {
                 for (int axis = 0; axis < 3; ++axis)
                     track[static_cast<size_t>(frame) * 16 + 3 + static_cast<size_t>(axis)] *=
                         scale;
-            } else {
+            } else if (!animate) {
                 for (int cell = 0; cell < 16; ++cell)
                     track[static_cast<size_t>(frame) * 16 + static_cast<size_t>(cell)] =
                         track[static_cast<size_t>(cell)];
@@ -667,7 +721,11 @@ int main(int argc, char** argv) {
         job.set("prepend_tpose", Value(prepend_tpose));
         job.set("video_offset", Value(int64_t{take_begin}));
         job.set("camera_track", bake_camera ? Value("camera.npy") : Value());
-        job.set("camera_mode", Value("Stored FlowHMR camera; shared scene placement"));
+        job.set("camera_mode",
+                Value(!scene_camera_text.empty()
+                          ? "Stored FlowHMR camera; shared scene placement"
+                          : (placed_camera ? "Camera placed in the take's world"
+                                           : "Stored FlowHMR camera")));
         job.set("scene", Value(actors.size() > 1));
         job.set("mesh", Value(with_mesh));
         Value list = Value::array();
@@ -682,7 +740,15 @@ int main(int argc, char** argv) {
             entry.set("fbx", Value(with_mesh ? actor.body : actor.fbx));
             entry.set("first", Value(int64_t{0}));
             entry.set("end", Value(int64_t{frames}));
-            if (with_mesh) entry.set("geometry", Value(actor.geometry));
+            if (!actor.character_take.empty()) {
+                Value character = Value::object();
+                character.set("pmx", Value(actor.character_pmx));
+                character.set("take", Value(actor.character_take));
+                if (!character_name.empty()) character.set("name", Value(character_name));
+                entry.set("character", std::move(character));
+            }
+            if (with_mesh && actor.character_take.empty())
+                entry.set("geometry", Value(actor.geometry));
             list.push(std::move(entry));
         }
         job.set("actors", std::move(list));
@@ -693,12 +759,18 @@ int main(int argc, char** argv) {
         report.set("frames", Value(int64_t{frames}));
         report.set("fps", Value(fps));
         report.set("video_start_frame", Value(int64_t{prepend_tpose ? 1 : 0}));
-        report.set("camera_mode", Value("Stored FlowHMR camera"));
+        report.set("camera_mode",
+                   Value(!scene_camera_text.empty()
+                             ? "Stored FlowHMR camera; shared scene placement"
+                             : (placed_camera ? "Camera placed in the take's world"
+                                              : "Stored FlowHMR camera")));
         report.set("animate_camera", Value(!scene_camera_text.empty() ? false : animate));
         report.set("camera_movement_baked", Value(bake_camera));
         report.set("camera_movement_scale", Value(scale));
         report.set("camera_translation",
-                   Value("Approximate display estimate, not measured metric camera motion"));
+                   Value(placed_camera && scene_camera_text.empty()
+                             ? "Camera placed in the motion's world; travel follows the export setting"
+                             : "Approximate display estimate, not measured metric camera motion"));
         report.set("actors", Value(int64_t{static_cast<int64_t>(actors.size())}));
         report.set("surface", Value(with_mesh ? "SMPL-H surface skinned to the export rig"
                                               : "Skeleton only"));
@@ -757,7 +829,7 @@ int main(int argc, char** argv) {
     for (const char* name : {"blend-job.json", "blender.log", "camera.npy"})
         fs::remove(staging / name, code);
     for (const Actor& actor : actors) {
-        fs::remove(staging / actor.fbx, code);
+        if (actor.character_take.empty()) fs::remove(staging / actor.fbx, code);
         fs::remove(staging / actor.bind, code);
         if (with_mesh) fs::remove(staging / actor.body, code);
     }

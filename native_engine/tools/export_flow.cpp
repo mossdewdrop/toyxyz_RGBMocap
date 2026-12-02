@@ -94,6 +94,10 @@ void measure_frames(const std::vector<double>& matrices, double& residual, doubl
 
 using Vec3 = std::array<double, 3>;
 
+// How tall the framed body is taken to be: what the box's height is compared against when the
+// camera fit decides how far it stands. One number serves every frame of a take.
+constexpr double kBodyHeight = 1.75;
+
 // The body's own rig, as an FBX: the model's rest joints and its per-frame joint
 // transforms, in the model's joint order. A surface skinned to this skeleton
 // deforms exactly like the model's own linear blend skinning, which the retargeted
@@ -103,7 +107,7 @@ bool write_body_rig(const std::string& path, const smpl::Model& model,
                     const std::vector<float>& shape, const std::vector<double>& matrices,
                     const std::vector<float>& translations, int frames,
                     const mixamo::Skeleton& rig, const std::vector<int>& mapping, double fps,
-                    bool tpose, std::string& error) {
+                    bool tpose, bool origin, std::string& error) {
     const std::vector<int>& parents = model.parents();
     if (static_cast<int>(parents.size()) != kJoints) {
         error = "the model does not carry a 52-joint hierarchy";
@@ -174,9 +178,20 @@ bool write_body_rig(const std::string& path, const smpl::Model& model,
     take.rest_frames = take.display;
 
     // The model's own forward kinematics: every bone's world rotation and its joint
-    // position, frame by frame.
+    // position, frame by frame. The delivered skeleton is placed at the origin when the export
+    // asks for it, and the body has to follow: a Blender project's body and camera must stand
+    // in one world, or the shot films the actor from twice the distance the take was filmed at.
+    std::vector<float> placed = translations;
+    if (origin && frames > 0) {
+        const float shift_x = translations[0];
+        const float shift_z = translations[2];
+        for (int frame = 0; frame < frames; ++frame) {
+            placed[static_cast<size_t>(frame) * 3] -= shift_x;
+            placed[static_cast<size_t>(frame) * 3 + 2] -= shift_z;
+        }
+    }
     std::vector<float> points;
-    model.keypoints(matrices.data(), shape.data(), translations.data(), frames, points);
+    model.keypoints(matrices.data(), shape.data(), placed.data(), frames, points);
     std::vector<double> world(static_cast<size_t>(frames) * kJoints * 9, 0.0);
     for (int frame = 0; frame < frames; ++frame) {
         for (int joint = 0; joint < kJoints; ++joint) {
@@ -440,7 +455,8 @@ int main(int argc, char** argv) {
     const std::string body_path = option(argc, argv, "--body");
     if (!body_path.empty()) {
         if (!write_body_rig(body_path, model, shape, matrices, translations, frames, rig,
-                            mapping, fps, flag(argc, argv, "--tpose"), error)) {
+                            mapping, fps, flag(argc, argv, "--tpose"),
+                            flag(argc, argv, "--origin"), error)) {
             std::fprintf(stderr, "error: body rig: %s\n", error.c_str());
             return 1;
         }
@@ -778,6 +794,38 @@ int main(int argc, char** argv) {
             shift[2] = -roots[2];
         }
         const int available = static_cast<int>(poses->shape[0]);
+        // The person's own tracked box, when the shot is to be rebuilt around them. The
+        // reconstruction's body path drifts from the clip — depth is the weakest estimate in
+        // the chain — and a camera that stands still while the actor walks away films the floor.
+        // With the box the camera turns so the actor lands where the clip has them and pulls in
+        // or back until they stand as tall as the box. It frames the take the way the clip does;
+        // its path is the actor's, not the physical camera's.
+        std::vector<float> fit_boxes;
+        double fit_focal_x = 0.0, fit_focal_y = 0.0;
+        int fit_frames = 0;
+        if (const std::string fit_path = option(argc, argv, "--camera-fit"); !fit_path.empty()) {
+            artifacts::Archive fit_file;
+            if (artifacts::load_any(fit_path, fit_file, error)) {
+                const artifacts::Array* boxes = fit_file.find("boxes");
+                // The boxes are image pixels of this clip, so the framing is solved with the
+                // reconstruction's own intrinsics: the tracker's file carries the crop's
+                // calibration, which is a different lens.
+                if (boxes != nullptr && boxes->dtype == artifacts::Dtype::F32 &&
+                    boxes->count() >= 4 && boxes->count() % 4 == 0) {
+                    fit_frames = static_cast<int>(boxes->count() / 4);
+                    fit_boxes.assign(boxes->f32(), boxes->f32() + boxes->count());
+                    fit_focal_x = intrinsics->f32()[0];
+                    fit_focal_y = intrinsics->f32()[4];
+                } else {
+                    std::fprintf(stderr,
+                                 "warning: the camera fit needs boxes and intrinsics; ignoring %s\n",
+                                 fit_path.c_str());
+                }
+            } else {
+                std::fprintf(stderr, "warning: cannot read the camera fit: %s\n", error.c_str());
+                error.clear();
+            }
+        }
         camera.present = true;
         camera.animated = flag(argc, argv, "--animate-camera");
         camera.count = (std::min)(frames, available);
@@ -820,7 +868,7 @@ int main(int argc, char** argv) {
                     travel[row] = sum * camera_move;
                 }
             }
-            const double at[3] = {eye[0] + travel[0], eye[1] + travel[1], eye[2] + travel[2]};
+            double at[3] = {eye[0] + travel[0], eye[1] + travel[1], eye[2] + travel[2]};
             // World-to-camera, expressed in the scene basis.
             double rotation[9];
             for (int row = 0; row < 3; ++row)
@@ -831,14 +879,100 @@ int main(int argc, char** argv) {
                                scene_basis[column * 3 + inner];
                     rotation[row * 3 + column] = sum;
                 }
-            // The same view as a plain world-to-camera matrix, for whoever plays the take.
+            if (fit_frames > 0) {
+                const int box_at = (std::min)(frame, fit_frames - 1);
+                const float* box = &fit_boxes[static_cast<size_t>(box_at) * 4];
+                const double box_height = static_cast<double>(box[3]) - box[1];
+                if (box[2] - box[0] > 1.0 && box_height > 1.0 && fit_focal_x > 1e-6 &&
+                    fit_focal_y > 1e-6) {
+                    // Where the box puts the actor, as a tangent in the camera's own frame.
+                    const double centre_x = 0.5 * (box[0] + box[2]) / width_px;
+                    const double centre_y = 0.5 * (box[1] + box[3]) / height_px;
+                    const double tangent_x = (centre_x - 0.5) * width_px / fit_focal_x;
+                    const double tangent_y = (centre_y - 0.5) * height_px / fit_focal_y;
+                    // The take's own root, in the world the deliverable is written in.
+                    const size_t base = static_cast<size_t>(frame) * 3;
+                    const double body[3] = {roots[base] + shift[0], roots[base + 1],
+                                            roots[base + 2] + shift[2]};
+                    double sight[3] = {body[0] - at[0], body[1] - at[1], body[2] - at[2]};
+                    const double reach = std::sqrt(sight[0] * sight[0] + sight[1] * sight[1] +
+                                                   sight[2] * sight[2]);
+                    if (reach > 1e-6) {
+                        for (double& value : sight) value /= reach;
+                        // The tracked view's own axes are the starting image frame.
+                        const double right[3] = {rotation[0], rotation[3], rotation[6]};
+                        const double down[3] = {rotation[1], rotation[4], rotation[7]};
+                        const double along_right =
+                            right[0] * sight[0] + right[1] * sight[1] + right[2] * sight[2];
+                        const double along_down =
+                            down[0] * sight[0] + down[1] * sight[1] + down[2] * sight[2];
+                        double aim[3];
+                        for (int axis = 0; axis < 3; ++axis)
+                            aim[axis] =
+                                sight[axis] -
+                                tangent_x * (right[axis] - along_right * sight[axis]) -
+                                tangent_y * (down[axis] - along_down * sight[axis]);
+                        const double aim_length = std::sqrt(aim[0] * aim[0] + aim[1] * aim[1] +
+                                                            aim[2] * aim[2]);
+                        if (aim_length > 1e-6) {
+                            for (double& value : aim) value /= aim_length;
+                            // The image's down stays the track's own, taken off the new view.
+                            double side[3];
+                            const double down_along =
+                                down[0] * aim[0] + down[1] * aim[1] + down[2] * aim[2];
+                            for (int axis = 0; axis < 3; ++axis)
+                                side[axis] = down[axis] - down_along * aim[axis];
+                            double side_length = std::sqrt(side[0] * side[0] +
+                                                           side[1] * side[1] +
+                                                           side[2] * side[2]);
+                            if (side_length < 1e-6) {
+                                // Looking straight up or down: no roll is defined, so level it.
+                                side[0] = 0.0;
+                                side[1] = 1.0;
+                                side[2] = 0.0;
+                                side_length = 1.0;
+                            }
+                            for (double& value : side) value /= side_length;
+                            // Right = down × forward, and the down is re-squared against it.
+                            double across[3] = {side[1] * aim[2] - side[2] * aim[1],
+                                                side[2] * aim[0] - side[0] * aim[2],
+                                                side[0] * aim[1] - side[1] * aim[0]};
+                            const double across_length =
+                                std::sqrt(across[0] * across[0] + across[1] * across[1] +
+                                          across[2] * across[2]);
+                            if (across_length > 1e-6) {
+                                for (double& value : across) value /= across_length;
+                                for (int axis = 0; axis < 3; ++axis)
+                                    side[axis] = aim[(axis + 1) % 3] * across[(axis + 2) % 3] -
+                                                 aim[(axis + 2) % 3] * across[(axis + 1) % 3];
+                                for (int axis = 0; axis < 3; ++axis) {
+                                    rotation[axis] = across[axis];
+                                    rotation[3 + axis] = side[axis];
+                                    rotation[6 + axis] = aim[axis];
+                                }
+                                // The box's height is the actor's apparent height: a body of
+                                // kBodyHeight metres projects to fy · H / distance. The eye moves
+                                // along the line of sight, not along the optical axis, or the
+                                // actor would sit dead centre however far off the box is.
+                                const double distance =
+                                    fit_focal_y * kBodyHeight / box_height;
+                                for (int axis = 0; axis < 3; ++axis)
+                                    at[axis] = body[axis] - sight[axis] * distance;
+                            }
+                        }
+                    }
+                }
+            }
+            // The same view as a plain world-to-camera matrix, for whoever plays the take. The
+            // translation is -R·eye, row by row: the transposed form leaves the centre at
+            // RᵀRᵀ·eye, which only lands on the camera when the shot does not turn.
             float* stored = &placed_poses[static_cast<size_t>(frame) * 16];
             for (int row = 0; row < 3; ++row) {
                 for (int column = 0; column < 3; ++column)
                     stored[row * 4 + column] = static_cast<float>(rotation[row * 3 + column]);
                 stored[row * 4 + 3] = static_cast<float>(
-                    -(rotation[row] * at[0] + rotation[3 + row] * at[1] +
-                      rotation[6 + row] * at[2]));
+                    -(rotation[row * 3 + 0] * at[0] + rotation[row * 3 + 1] * at[1] +
+                      rotation[row * 3 + 2] * at[2]));
             }
             stored[15] = 1.0f;
 
