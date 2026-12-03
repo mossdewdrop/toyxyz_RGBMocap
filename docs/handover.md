@@ -238,6 +238,39 @@ Bone *positions* are deliberately not compared: the importer re-derives a head f
 and length, which is why `fbx_probe_positions.py` was abandoned after reporting 0.62 m on the
 known-good pair.
 
+### The character foot lock is the reference's contact solve (`src/retarget_foot.cpp`, 2026-12-03)
+
+What it is and what it measured are in round2 B3f. Here is what the next session needs that the
+numbers do not say:
+
+- **The setting is the correction panel's** (`character_foot_lock` on `/correction`, default
+  off), not a per-character option; the take route reads it when the request does not say, the
+  receipt carries `foot_lock` and the contact file, and GET judges a take built under the other
+  answer stale. The panel's save is debounced 250 ms, so the page asks for the rebuild 600 ms
+  after the box changes (`workspace.js`, beside `Sidebar.init`).
+- **The ports are not what they were.** On 2026-12-03 Windows reserved TCP 8823–8922 (Hyper-V /
+  WSL dynamic range, moved at reboot), which took 8865, 8876, 8893 and 8899 — every fixed port
+  the server checks use, and the app's own default. The server says "cannot listen" and exits,
+  and a check then reports a connection refused that reads as a server defect. `runtime_names.py`
+  now has `pick_port(preferred)`: the preferred port when it binds, else a free one. Two checks
+  use it (`check_correction_settings_cpp`, `check_character_take_cpp`); the rest still hardcode,
+  and `netsh interface ipv4 show excludedportrange protocol=tcp` says which are gone today.
+- **Two reds in this tree are not the foot lock's.** `check_character_take_cpp.py`'s panel
+  selftest waits for the align box to re-target a take (`take=false:-`), which the panel has not
+  done since B2e — its handler sets state only; the API half of that check is green, including
+  the five foot-lock cases. `check_rig_pipeline_cpp.py` expects Anna at 17 537 vertices and the
+  import now reports 21 878, which is the uncommitted `rig_import.py`/`rig_import_stage.cpp`
+  change, not the import's own regression.
+- **`check_character_take_cpp.py` asked with a bare space in the path** (`Anna - Regular`) and
+  `http.client` refuses it before the server sees it; the id is now quoted, as the page quotes
+  it. That was true before the foot lock touched the file.
+- **`retarget_rig` places unmapped bones twice** when the foot lock runs: once in the transfer
+  and once after the hips and knees turn, parents first, so a helper below the thigh follows the
+  thigh. Without the second pass Anna's leg helpers stayed with the old frame.
+- **The plain transfer is byte-identical to before** (no `--foot-lock`: `check_retarget_rig`,
+  `_soles`, `_takes`, `_face`, `check_mixamo_retarget` all green on the old numbers), and
+  `--foot-lock` without `--contacts` writes the same bytes as the plain transfer.
+
 ### There is a sole gate now (`check_retarget_soles_cpp.py`)
 
 It was blocked on the float; with the float gone it measures. The metric is bone-relative
@@ -658,9 +691,12 @@ If that work is taken on, these are the stages `retarget_rig` does not have, in 
 - `desired` — per-joint world rotations from the neutral calibration, which is where the limbs get
   snapped to the intended direction rather than inheriting the baseline's drift;
 - `refine` / `solve` — the bounded optimisation against contact and reach goals, the stage that
-  actually recovers fingertip placement;
+  actually recovers fingertip placement. **Its leg half is ported (2026-12-03, B3f):
+  `src/retarget_foot.cpp` under `retarget_rig --foot-lock` pins planted feet on the character's
+  own legs with the correction's timing; the hand half, and `characterize`/`desired`, are not.**
 - `foot_calibration` and `stabilize` — the sole and root passes this tree already has in spirit
-  (`sole_geometry`, `scene_floor`) but not wired into the character retarget.
+  (`sole_geometry`, `scene_floor`) but not wired into the character retarget. **The sole half is
+  now: the character's heel/toe patches come from its descriptor for the foot lock.**
 
 The honest estimate is days, not hours, and it would replace most of the current transfer rather
 than extend it — which is why the shipped behaviour was left as measured and reverted.

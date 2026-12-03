@@ -17,8 +17,28 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
+
+
+def pick_port(preferred: int) -> int:
+    """`preferred` when it can be bound, else a free port.
+
+    Windows reserves whole ranges of TCP ports for Hyper-V/WSL and moves them at
+    reboot (8823-8922 on the development machine on 2026-12-03), and a server asked
+    to listen inside one says "cannot listen" and exits — the check then reports a
+    connection refused that reads as a server defect. Binding port 0 asks the stack
+    for a port nothing else holds.
+    """
+    for candidate in (preferred, 0):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+            return int(probe.getsockname()[1])
+    raise SystemExit("no port to listen on")
 
 
 def exe(name: str) -> str:

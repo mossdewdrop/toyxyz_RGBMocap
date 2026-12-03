@@ -14,6 +14,7 @@ RGB.Sidebar = (function () {
     mode: document.getElementById("corr-mode"),
     foot: document.getElementById("corr-foot"),
     hand: document.getElementById("corr-hand"),
+    characterFoot: document.getElementById("corr-character-foot"),
     preset: document.getElementById("corr-preset"),
     autoFloor: document.getElementById("corr-auto-floor"),
     floor: document.getElementById("corr-floor"),
@@ -28,6 +29,7 @@ RGB.Sidebar = (function () {
     controls.mode.value = value.mode === "multi_level" ? "multi_level" : "flat";
     controls.foot.checked = value.foot_lock !== false;
     controls.hand.checked = Boolean(value.hand_lock);
+    controls.characterFoot.checked = value.character_foot_lock === true;
     controls.preset.value = value.preset || "normal";
     controls.autoFloor.checked = value.auto_floor !== false;
     controls.floor.value = String(Number(value.floor || 0));
@@ -41,6 +43,7 @@ RGB.Sidebar = (function () {
       mode: controls.mode.value,
       foot_lock: controls.foot.checked,
       hand_lock: controls.hand.checked,
+      character_foot_lock: controls.characterFoot.checked,
       preset: controls.preset.value,
       auto_floor: controls.autoFloor.checked,
       floor: Number(controls.floor.value || 0),
@@ -95,7 +98,7 @@ RGB.Sidebar = (function () {
 
   function init(options) {
     state.callbacks = (options && options.callbacks) || {};
-    for (const key of ["enabled", "mode", "foot", "hand", "preset", "autoFloor", "pelvis"])
+    for (const key of ["enabled", "mode", "foot", "hand", "characterFoot", "preset", "autoFloor", "pelvis"])
       controls[key].addEventListener("change", queueSave);
     controls.floor.addEventListener("change", queueSave);
     controls.autoFloor.addEventListener("change", () => {

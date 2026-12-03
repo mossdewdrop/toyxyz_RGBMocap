@@ -19,6 +19,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from runtime_names import pick_port
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
 PORT = 8865
@@ -66,6 +68,8 @@ def manifest(project: Path) -> dict:
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="correction_root_"))
     project = fixture(root)
+    global PORT
+    PORT = pick_port(PORT)
     server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(root)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ok = []
@@ -86,6 +90,7 @@ def main() -> int:
                     and document.get("auto_floor") is True
                     and document.get("floor") == 0.0
                     and document.get("hand_lock") is False
+                    and document.get("character_foot_lock") is False
                     and document.get("shared") is False
                     and document.get("presets") == ["weak", "normal", "strong"])
         ok.append(defaults)
@@ -134,9 +139,22 @@ def main() -> int:
         print(f"  mode: status={status} args mode={value_of(arguments, '--mode')} -> "
               f"{'OK' if modelled else 'FAIL'}")
 
+        # The character foot lock is kept with the correction settings but is consumed by the
+        # retargeter, so the correct stage's own arguments must not mention it.
+        status, document = call("POST", "/api/projects/demo/correction",
+                                {"character_foot_lock": True})
+        arguments = stage_arguments(root, project)
+        stored = manifest(project).get("correction", {})
+        locked = (status == 200 and document.get("character_foot_lock") is True
+                  and stored.get("character_foot_lock") is True
+                  and "--contacts" not in arguments and "--foot-lock" not in arguments)
+        ok.append(locked)
+        print(f"  character foot lock: status={status} stored={stored.get('character_foot_lock')}, "
+              f"correct stage's args untouched -> {'OK' if locked else 'FAIL'}")
+
         rejected = []
         for payload in ({"preset": "bogus"}, {"mode": "banana"}, {"floor": "low"},
-                        {"hand_lock": 1}):
+                        {"hand_lock": 1}, {"character_foot_lock": "yes"}):
             status, _ = call("POST", "/api/projects/demo/correction", payload)
             rejected.append(status == 400)
         unchanged = manifest(project).get("correction", {}).get("preset") == "strong"

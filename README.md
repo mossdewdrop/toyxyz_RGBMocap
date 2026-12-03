@@ -271,6 +271,13 @@ collapsible console at the bottom.
   rest, and aligning it to SMPL's pitched it nose-up by 13°). The BVH is written
   before the FBX, so a retarget that fails afterwards cannot cost the operator the
   motion; on the true positions BVH and FBX agree to 1.5e-6 m.
+- Character foot lock (the correction panel's **Character Foot**, off by default):
+  after the transfer, each planted foot is pinned on the character's own legs — the
+  correction's stances as timing, the character's skinned soles as geometry — so a
+  rig whose proportions differ from the actor's no longer slides while a foot is
+  planted (measured 0.7–2.8 cm a frame before, 0.00 after, with no snap on release).
+  It needs the correction's result; the take is rebuilt the next time the character
+  is played.
 - Export VMD for MMD: the take and the camera are resampled onto the 30 Hz clock
   (a 25 fps clip is not refused), the model's own foot IK is muted and bones it
   cannot express are refused instead of silently dropped; with `--face` the face

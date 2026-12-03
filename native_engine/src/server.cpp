@@ -1873,6 +1873,10 @@ struct CorrectionSettings {
     bool foot_lock = true;
     bool hand_lock = false;
     double pelvis_offset = 0.0;
+    // The character-side foot lock: after a take is retargeted onto a character, its
+    // planted feet are solved against the character's own legs (the correction's
+    // stances as timing). Off until the operator asks for it.
+    bool character_foot_lock = false;
     bool shared = false;  // the floor and mode come from the scene record
 };
 
@@ -1899,6 +1903,8 @@ bool effective_correction(const fs::path& project, CorrectionSettings& out, std:
         if (const Value* value = correction->find("auto_floor")) out.auto_floor = value->boolean();
         if (const Value* value = correction->find("floor")) out.floor = value->number();
         if (const Value* value = correction->find("hand_lock")) out.hand_lock = value->boolean();
+        if (const Value* value = correction->find("character_foot_lock"))
+            out.character_foot_lock = value->boolean();
     }
     scene_floor::Options settings;
     bool shared = false;
@@ -1922,6 +1928,18 @@ bool known_preset(const std::string& name) {
 
 bool known_mode(const std::string& name) { return name == "flat" || name == "multi_level"; }
 
+// The correction's contact plan, which the character foot lock reads: this tree's
+// correct stage writes it into its own result, the reference's Python-era projects
+// keep it in a separate file. Empty when the correction has not run.
+fs::path contact_plan_path(const fs::path& project) {
+    std::error_code code;
+    const fs::path own = project / "corrected_initial.npz";
+    if (fs::is_regular_file(own, code)) return own;
+    const fs::path legacy = project / "corrected_initial_contacts.npz";
+    if (fs::is_regular_file(legacy, code)) return legacy;
+    return {};
+}
+
 Value correction_json(const CorrectionSettings& settings) {
     Value document = Value::object();
     document.set("enabled", Value(settings.enabled));
@@ -1932,6 +1950,7 @@ Value correction_json(const CorrectionSettings& settings) {
     document.set("auto_floor", Value(settings.auto_floor));
     document.set("floor", Value(settings.floor));
     document.set("hand_lock", Value(settings.hand_lock));
+    document.set("character_foot_lock", Value(settings.character_foot_lock));
     document.set("shared", Value(settings.shared));
     Value presets = Value::array();
     for (const char* name : {"weak", "normal", "strong"}) presets.push(Value(name));
@@ -3921,6 +3940,8 @@ Response route(const fs::path& root, const std::string& method,
                             // every take it wrote is stale until it runs again.
                             else if (entry.first == "tool")
                                 where = root / "engine" / platform::exe("retarget_rig");
+                            // The stances the foot lock was solved against.
+                            else if (entry.first == "contacts") where = contact_plan_path(folder);
                             else continue;
                             project::Stat stat;
                             if (!project::file_stat(where.generic_string(), stat)) {
@@ -3937,6 +3958,16 @@ Response route(const fs::path& root, const std::string& method,
                     }
                 }
                 receipt.set("stale", Value(stale));
+                // The character foot lock is a project setting: a take built under the
+                // other answer is not the take the operator now asks for.
+                const Value* foot_lock = receipt.find("foot_lock");
+                if (foot_lock != nullptr && foot_lock->is_bool()) {
+                    CorrectionSettings settings;
+                    std::string ignore;
+                    if (effective_correction(folder, settings, ignore) &&
+                        settings.character_foot_lock != foot_lock->boolean())
+                        receipt.set("stale", Value(true));
+                }
                 return json_response(std::move(receipt));
             }
             if (method != "POST") return error_response(405, "GET or POST");
@@ -3954,6 +3985,10 @@ Response route(const fs::path& root, const std::string& method,
             // How the root travels: the original's scaled path by default, the source's own
             // translation for a take meant to line up with it, or no horizontal travel at all.
             std::string root_motion = "reference";
+            // The character foot lock: asked for here, or else the project's setting under
+            // the correction panel, which is where the operator keeps it.
+            bool foot_lock = false;
+            bool foot_lock_asked = false;
             for (const auto& member : request.members()) {
                 if (member.first == "root_motion") {
                     if (!member.second.is_string())
@@ -3965,11 +4000,59 @@ Response route(const fs::path& root, const std::string& method,
                             400, "root_motion takes reference, exact or in-place");
                     continue;
                 }
+                if (member.first == "foot_lock") {
+                    if (!member.second.is_bool())
+                        return error_response(400, "foot_lock must be true or false");
+                    foot_lock = member.second.boolean();
+                    foot_lock_asked = true;
+                    continue;
+                }
                 if (member.first != "align_hands" && member.first != "fbx")
                     return error_response(400, "unknown option " + member.first);
                 if (!member.second.is_bool())
                     return error_response(400, member.first + " must be true or false");
                 (member.first == "align_hands" ? align_hands : fbx) = member.second.boolean();
+            }
+            CorrectionSettings correction_settings;
+            std::string settings_error;
+            if (!effective_correction(folder, correction_settings, settings_error))
+                return error_response(500, settings_error);
+            if (!foot_lock_asked) foot_lock = correction_settings.character_foot_lock;
+            // A frozen root keeps the body over its own feet, so a planted foot travels with
+            // it by construction; there is nothing a world lock could hold it to.
+            if (foot_lock && root_motion == "in-place")
+                return error_response(400, "foot_lock needs a travelling root; root_motion "
+                                           "in-place freezes the feet with the body");
+            // The lock reads the correction's stances: timing, and the floor the anchors
+            // are measured from. A rest frame in front of the motion stays as it is.
+            fs::path contacts;
+            double source_floor = 0.0;
+            bool has_source_floor = false;
+            bool prefix_frame = false;
+            if (foot_lock) {
+                contacts = contact_plan_path(folder);
+                if (contacts.empty())
+                    return error_response(409, "foot_lock needs the correction's stances: "
+                                               "apply the correction first");
+                Value report;
+                bool reported = false;
+                if (project::read_json((folder / "corrected_initial_correction.json").generic_string(),
+                                       reported, report, error) &&
+                    reported) {
+                    if (const Value* value = report.find("floor"))
+                        if (value->is_number()) {
+                            source_floor = value->number();
+                            has_source_floor = true;
+                        }
+                }
+                Value state;
+                bool found = false;
+                if (project::read_json((folder / "project.json").generic_string(), found, state, error) &&
+                    found) {
+                    if (const Value* exported = state.find("export"))
+                        if (const Value* tpose = exported->find("tpose"))
+                            prefix_frame = tpose->boolean();
+                }
             }
             // A character nobody assembled still has the inferred map the panel opens on;
             // writing it out is what keeps the two from disagreeing.
@@ -3992,6 +4075,13 @@ Response route(const fs::path& root, const std::string& method,
             arguments.push_back(align_hands ? "--align-hands" : "--no-align-hands");
             if (root_motion != "reference")
                 arguments.insert(arguments.end(), {"--root-motion", root_motion});
+            if (foot_lock) {
+                arguments.push_back("--foot-lock");
+                arguments.insert(arguments.end(), {"--contacts", contacts.generic_string()});
+                if (has_source_floor)
+                    arguments.insert(arguments.end(), {"--source-floor", std::to_string(source_floor)});
+                if (prefix_frame) arguments.insert(arguments.end(), {"--prefix-frames", "1"});
+            }
             if (fbx)
                 arguments.insert(arguments.end(),
                                  {"--out-fbx", (one / "take.fbx").generic_string()});
@@ -4030,6 +4120,7 @@ Response route(const fs::path& root, const std::string& method,
             receipt.set("align_hands", Value(align_hands));
             receipt.set("root_motion", Value(root_motion));
             receipt.set("fbx", Value(fbx));
+            receipt.set("foot_lock", Value(foot_lock));
             Value written = Value::array();
             project::Stat stat;
             if (project::file_stat(take.generic_string(), stat)) {
@@ -4047,7 +4138,9 @@ Response route(const fs::path& root, const std::string& method,
                                           {"map", map_path},
                                           {"rig", one / "rig.json"},
                                           {"tool", root / "engine" /
-                                                       platform::exe("retarget_rig")}}) {
+                                                       platform::exe("retarget_rig")},
+                                          {"contacts", foot_lock ? contacts : fs::path{}}}) {
+                    if (entry.second.empty()) continue;
                     project::Stat stat;
                     Value kept = Value::array();
                     if (project::file_stat(entry.second.generic_string(), stat)) {
@@ -4781,8 +4874,12 @@ Response route(const fs::path& root, const std::string& method,
             const Value* hand_lock = request.find("hand_lock");
             if (hand_lock != nullptr && !hand_lock->is_bool())
                 return error_response(400, "hand_lock must be true or false");
+            const Value* character_foot = request.find("character_foot_lock");
+            if (character_foot != nullptr && !character_foot->is_bool())
+                return error_response(400, "character_foot_lock must be true or false");
             if (preset != nullptr) correction.set("preset", *preset);
             if (hand_lock != nullptr) correction.set("hand_lock", *hand_lock);
+            if (character_foot != nullptr) correction.set("character_foot_lock", *character_foot);
             if (enabled != nullptr) correction.set("enabled", *enabled);
             if (foot != nullptr) correction.set("foot_lock", *foot);
             if (pelvis != nullptr) correction.set("pelvis_offset", *pelvis);

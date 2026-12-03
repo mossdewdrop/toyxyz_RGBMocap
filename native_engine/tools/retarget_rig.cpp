@@ -2,6 +2,8 @@
 //
 // usage: retarget_rig --source <motion.bvh> --rig <characters/<name>>
 //                     [--map <map.json>] [--align-hands] --out <motion.bvh>
+//                     [--foot-lock --contacts <corrected_initial.npz>
+//                      [--source-floor <y>] [--prefix-frames <n>]]
 //
 // The rotation a source bone carries is a delta from the source's rest pose, so it
 // is applied to the *target* bone's rest frame: that is what keeps a hand or a foot
@@ -9,12 +11,20 @@
 // name keep their rest local rotation and inherit their parent's motion; the root
 // travels along the source path scaled by the leg-length ratio, which is the rule
 // the reference retargeter uses for walk travel.
+//
+// `--foot-lock` then runs the reference's contact solve on the character's own legs
+// (`src/retarget_foot.cpp`): with the correction's stances as timing and the
+// character's skinned soles as geometry, each planted foot is pinned where the
+// transfer put it at the middle of its stance, the hips move just enough for both
+// legs to reach, and only the hip and knee turn. Angles are copied by the transfer;
+// positions are what a different proportion loses, and this is what puts them back.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -34,6 +44,7 @@
 #include "../src/fbx_frames.h"
 #include "../src/fbx_writer.h"
 #include "../src/mixamo.h"
+#include "../src/retarget_foot.h"
 #include "../src/rig_map.h"
 
 namespace {
@@ -447,6 +458,224 @@ std::array<double, 3> rest_position(const std::vector<SourceJoint>& joints, int 
     return at;
 }
 
+// The correction's stances: one row per stance with its foot, its half-open frame
+// interval and the anchor's world position. `correct_flow` writes them into
+// `corrected_initial.npz`; the reference's `corrected_initial_contacts.npz` has
+// the same array.
+bool read_contacts(const std::string& path, std::vector<retarget_foot::Contact>& contacts,
+                   std::string& error) {
+    artifacts::Archive archive;
+    if (!artifacts::load_any(path, archive, error)) return false;
+    const artifacts::Array* rows = archive.find("segments");
+    if (rows == nullptr || rows->dtype != artifacts::Dtype::F64 || rows->count() % 6 != 0) {
+        error = "the contact file has no segments";
+        return false;
+    }
+    const double* values = rows->f64();
+    contacts.clear();
+    for (int64_t index = 0; index < rows->count() / 6; ++index) {
+        const double* row = values + index * 6;
+        retarget_foot::Contact contact;
+        contact.foot = row[0] >= 0.5 ? 1 : 0;
+        contact.start = static_cast<int>(row[1]);
+        contact.end = static_cast<int>(row[2]);
+        contact.anchor = {row[3], row[4], row[5]};
+        contacts.push_back(contact);
+    }
+    return true;
+}
+
+// The character's skinned feet, from the descriptor the importer wrote: the
+// vertices the ankle and the toe carry (through whatever unmapped helpers sit
+// between, which inherit their parent's motion), and the heel and toe patches
+// the sole samples come from — the lowest skin, split where the ankle-to-toe
+// direction says the ball of the foot is, as the reference's foot calibration
+// splits it.
+bool load_foot_geometry(const std::string& folder, const rig_map::Rig& rig,
+                        const std::vector<int>& bone_of_slot,
+                        const std::vector<int>& slot_of_bone,
+                        const std::vector<std::array<double, 3>>& rest,
+                        retarget_foot::Geometry& geometry, std::string& error) {
+    geometry = retarget_foot::Geometry{};
+    const std::string header = read_text(folder + "/rig.json");
+    jsonlite::Value document;
+    if (header.empty() || !jsonlite::Value::parse(header, document, error)) {
+        error = "cannot read the character's rig.json";
+        return false;
+    }
+    const std::string blob = read_text(folder + "/rig.bin");
+    if (blob.empty()) {
+        error = "cannot read the character's rig.bin";
+        return false;
+    }
+    std::map<std::string, const jsonlite::Value*> table;
+    if (const jsonlite::Value* buffers = document.find("buffers"))
+        if (buffers->is_array())
+            for (const jsonlite::Value& entry : buffers->items()) {
+                const jsonlite::Value* name = entry.find("name");
+                if (name != nullptr) table[name->text()] = &entry;
+            }
+    const auto slice_of = [&](const std::string& name, int64_t& count) -> const char* {
+        count = -1;
+        const auto found = table.find(name);
+        if (found == table.end()) return nullptr;
+        const jsonlite::Value& entry = *found->second;
+        const int64_t offset = entry.find("offset") ? entry.find("offset")->integer64() : -1;
+        count = entry.find("count") ? entry.find("count")->integer64() : -1;
+        const std::string dtype = entry.find("dtype") ? entry.find("dtype")->text() : "";
+        const int64_t width = dtype == "u16" ? 2 : dtype == "u8" ? 1 : 4;
+        if (offset < 0 || count < 0) return nullptr;
+        if (offset + count * width > static_cast<int64_t>(blob.size())) return nullptr;
+        return blob.data() + offset;
+    };
+    // The nearest mapped slot above every bone: a helper or a twist bone carries
+    // its mapped ancestor's motion, so skin on it follows that slot.
+    std::vector<int> nearest(rig.bones.size(), -1);
+    for (size_t bone = 0; bone < rig.bones.size(); ++bone)
+        for (int at = static_cast<int>(bone); at >= 0; at = rig.bones[static_cast<size_t>(at)].parent)
+            if (slot_of_bone[static_cast<size_t>(at)] >= 0) {
+                nearest[bone] = slot_of_bone[static_cast<size_t>(at)];
+                break;
+            }
+    std::vector<std::array<double, 3>> vertices;   // Y-up, like `rest`
+    std::vector<std::array<double, 2>> weights;    // (left ankle+toe, right ankle+toe) is split below
+    std::vector<std::array<double, 4>> per_vertex;  // ankle L, toe L, ankle R, toe R
+    if (const jsonlite::Value* meshes = document.find("meshes"))
+        if (meshes->is_array())
+            for (const jsonlite::Value& entry : meshes->items()) {
+                const jsonlite::Value* buffers = entry.find("buffers");
+                if (buffers == nullptr) continue;
+                const auto name_of = [&](const char* key) {
+                    const jsonlite::Value* value = buffers->find(key);
+                    return value == nullptr ? std::string() : value->text();
+                };
+                int64_t position_count = 0, weight_count = 0, pair_count = 0;
+                const char* positions = slice_of(name_of("positions"), position_count);
+                const char* weights_bytes = slice_of(name_of("weights"), weight_count);
+                const char* pairs = slice_of(name_of("pairs"), pair_count);
+                if (positions == nullptr || weights_bytes == nullptr || pairs == nullptr ||
+                    weight_count == 0 || pair_count != weight_count * 2)
+                    continue;
+                const size_t base = vertices.size();
+                vertices.resize(base + static_cast<size_t>(position_count / 3));
+                per_vertex.resize(vertices.size(), {0.0, 0.0, 0.0, 0.0});
+                for (int64_t index = 0; index < position_count / 3; ++index) {
+                    float values[3] = {0, 0, 0};
+                    std::memcpy(values, positions + index * 12, sizeof(values));
+                    // The descriptor is Blender space (Z up); the take is Y up.
+                    vertices[base + static_cast<size_t>(index)] = {values[0], values[2], -values[1]};
+                }
+                for (int64_t index = 0; index < weight_count; ++index) {
+                    int32_t pair[2] = {-1, -1};
+                    std::memcpy(pair, pairs + index * 8, sizeof(pair));
+                    float weight = 0.0f;
+                    std::memcpy(&weight, weights_bytes + index * 4, sizeof(weight));
+                    if (pair[0] < 0 || static_cast<int64_t>(pair[0]) >= position_count / 3 ||
+                        pair[1] < 0 || static_cast<size_t>(pair[1]) >= nearest.size())
+                        continue;
+                    const int slot = nearest[static_cast<size_t>(pair[1])];
+                    // Columns: left ankle, left toe, right ankle, right toe.
+                    int column = -1;
+                    if (slot == 7) column = 0;
+                    else if (slot == 10) column = 1;
+                    else if (slot == 8) column = 2;
+                    else if (slot == 11) column = 3;
+                    if (column < 0) continue;
+                    per_vertex[base + static_cast<size_t>(pair[0])][static_cast<size_t>(column)] +=
+                        weight;
+                }
+            }
+    for (int side = 0; side < 2; ++side) {
+        retarget_foot::Foot& foot = geometry.feet[static_cast<size_t>(side)];
+        const size_t ankle_bone = static_cast<size_t>(bone_of_slot[static_cast<size_t>(7 + side)]);
+        const std::array<double, 3>& ankle = rest[ankle_bone];
+        const bool has_toe = bone_of_slot[static_cast<size_t>(10 + side)] >= 0;
+        std::vector<int> ids;
+        for (size_t index = 0; index < vertices.size(); ++index) {
+            const double carried = per_vertex[index][static_cast<size_t>(side * 2)] +
+                                   per_vertex[index][static_cast<size_t>(side * 2 + 1)];
+            if (carried > 0.6) ids.push_back(static_cast<int>(index));
+        }
+        if (ids.empty()) continue;
+        foot.vertices.reserve(ids.size());
+        foot.weights.reserve(ids.size());
+        std::map<int, int> local;
+        for (const int id : ids) {
+            local[id] = static_cast<int>(foot.vertices.size());
+            foot.vertices.push_back(vertices[static_cast<size_t>(id)]);
+            foot.weights.push_back({per_vertex[static_cast<size_t>(id)][static_cast<size_t>(side * 2)],
+                                    per_vertex[static_cast<size_t>(id)][static_cast<size_t>(side * 2 + 1)]});
+        }
+        // The sole: the skin under the ankle, its lowest layer, split at the
+        // middle of the ankle-to-toe direction (or of the sole's own longest
+        // horizontal axis where the rig has no toe).
+        std::vector<int> under;
+        for (const int id : ids)
+            if (foot.vertices[static_cast<size_t>(local[id])][1] < ankle[1] + 0.02)
+                under.push_back(id);
+        if (under.empty()) under = ids;
+        std::vector<double> heights;
+        for (const int id : under) heights.push_back(foot.vertices[static_cast<size_t>(local[id])][1]);
+        std::sort(heights.begin(), heights.end());
+        const double position = 0.01 * static_cast<double>(heights.size() - 1);
+        const size_t low = static_cast<size_t>(std::floor(position));
+        const double fraction = position - static_cast<double>(low);
+        const double sole = heights[std::min(heights.size() - 1, low + 1)] * fraction +
+                            heights[low] * (1.0 - fraction);
+        std::vector<int> bottom;
+        for (const int id : under)
+            if (foot.vertices[static_cast<size_t>(local[id])][1] < sole + 0.006) bottom.push_back(id);
+        if (bottom.empty()) bottom = under;
+        std::array<double, 3> forward{0.0, 0.0, 1.0};
+        if (has_toe) {
+            const std::array<double, 3>& toe = rest[static_cast<size_t>(bone_of_slot[static_cast<size_t>(10 + side)])];
+            forward = {toe[0] - ankle[0], 0.0, toe[2] - ankle[2]};
+        } else {
+            // The sole's longest horizontal axis, by the uncentred second moment.
+            double xx = 0.0, xz = 0.0, zz = 0.0;
+            std::array<double, 3> mean{0.0, 0.0, 0.0};
+            for (const int id : bottom)
+                for (int axis = 0; axis < 3; ++axis)
+                    mean[static_cast<size_t>(axis)] += foot.vertices[static_cast<size_t>(local[id])][static_cast<size_t>(axis)] / static_cast<double>(bottom.size());
+            for (const int id : bottom) {
+                const std::array<double, 3>& v = foot.vertices[static_cast<size_t>(local[id])];
+                xx += (v[0] - mean[0]) * (v[0] - mean[0]);
+                xz += (v[0] - mean[0]) * (v[2] - mean[2]);
+                zz += (v[2] - mean[2]) * (v[2] - mean[2]);
+            }
+            const double eigen = (xx + zz) / 2.0 + std::sqrt(std::max(0.0, (xx - zz) * (xx - zz) / 4.0 + xz * xz));
+            forward = {eigen - zz, 0.0, xz};
+        }
+        const double size = std::sqrt(forward[0] * forward[0] + forward[2] * forward[2]);
+        forward = size > 1e-9 ? std::array<double, 3>{forward[0] / size, 0.0, forward[2] / size}
+                              : std::array<double, 3>{0.0, 0.0, 1.0};
+        std::vector<double> along;
+        for (const int id : bottom) {
+            const std::array<double, 3>& v = foot.vertices[static_cast<size_t>(local[id])];
+            along.push_back((v[0] - ankle[0]) * forward[0] + (v[2] - ankle[2]) * forward[2]);
+        }
+        std::vector<double> sorted = along;
+        std::sort(sorted.begin(), sorted.end());
+        const double middle = sorted.size() % 2 == 1
+                                  ? sorted[sorted.size() / 2]
+                                  : 0.5 * (sorted[sorted.size() / 2 - 1] + sorted[sorted.size() / 2]);
+        for (size_t index = 0; index < bottom.size(); ++index)
+            (along[index] <= middle ? foot.heel : foot.toe).push_back(local[static_cast<size_t>(bottom[index])]);
+        if (foot.heel.empty() || foot.toe.empty()) {
+            // A sole with no length to split keeps one patch as both samples.
+            foot.heel.clear();
+            foot.toe.clear();
+            for (size_t index = 0; index < ids.size(); ++index) {
+                (index % 2 == 0 ? foot.heel : foot.toe).push_back(static_cast<int>(index));
+            }
+        }
+        foot.valid = !foot.heel.empty() && !foot.toe.empty();
+    }
+    geometry.valid = geometry.feet[0].valid && geometry.feet[1].valid;
+    if (!geometry.valid) error = "the character's feet carry no skin";
+    return true;
+}
+
 // The clavicle calibration, constant per rig: upstream `mocap/retarget/calibration.py`
 // (`clavicle_rest_lift` / `clavicle_rotations`, e4474fa, aligned with the SMPL receiver
 // in 5a9726c). Transferring the source's *absolute* world rotation onto a target whose
@@ -506,10 +735,26 @@ int main(int argc, char** argv) {
     // `exact` copies the source's translation unchanged; `in-place` freezes the horizontal
     // travel and keeps the height.
     std::string root_motion = "reference";
+    // The contact solve on the character's legs: the correction's stances as timing,
+    // the character's own soles as geometry. `--contacts` is the npz the correction
+    // wrote (`segments`: foot, start, end, anchor xyz), `--source-floor` the floor
+    // those anchors' heights are measured from, `--prefix-frames` the rest frames in
+    // front of the motion that must stay as they are.
+    bool foot_lock = false;
+    std::string contacts_path;
+    double source_floor = 0.0;
+    int prefix_frames = 0;
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--debug-offsets") == 0) debug_offsets = true;
         else if (std::strcmp(argv[index], "--align-hands") == 0) align_hands = true;
         else if (std::strcmp(argv[index], "--no-align-hands") == 0) align_hands = false;
+        else if (std::strcmp(argv[index], "--foot-lock") == 0) foot_lock = true;
+        else if (std::strcmp(argv[index], "--contacts") == 0 && index + 1 < argc)
+            contacts_path = argv[++index];
+        else if (std::strcmp(argv[index], "--source-floor") == 0 && index + 1 < argc)
+            source_floor = std::atof(argv[++index]);
+        else if (std::strcmp(argv[index], "--prefix-frames") == 0 && index + 1 < argc)
+            prefix_frames = std::atoi(argv[++index]);
         else if (std::strcmp(argv[index], "--root-motion") == 0 && index + 1 < argc)
             root_motion = argv[index + 1];
         if (std::strcmp(argv[index], "--no-clavicle-calibration") == 0)
@@ -517,6 +762,14 @@ int main(int argc, char** argv) {
     }
     if (root_motion != "reference" && root_motion != "exact" && root_motion != "in-place") {
         std::fprintf(stderr, "error: --root-motion takes reference, exact or in-place%c", '\n');
+        return 2;
+    }
+    // A frozen root keeps the body over its own feet, so a planted foot travels with
+    // it by construction; there is nothing a world lock could hold it to.
+    if (foot_lock && root_motion == "in-place") {
+        std::fprintf(stderr, "error: --foot-lock needs a travelling root; --root-motion "
+                             "in-place freezes the feet with the body%c",
+                     '\n');
         return 2;
     }
     if (source_path.empty() || rig_path.empty() || out_path.empty()) {
@@ -1145,7 +1398,11 @@ int main(int argc, char** argv) {
     animation.values.assign(static_cast<size_t>(take.frames) * channels, 0.0);
 
     std::vector<Mat3> target_world(static_cast<size_t>(target_count), kIdentity);
-    for (int frame = 0; frame < take.frames; ++frame) {
+    std::array<std::array<double, 3>, face_bones::kCount> face_shift{};
+    // One frame's transfer: the source's world frames and root path, the target's
+    // world frames and the expression bones' shifts. It runs once to collect the
+    // slot chain for the contact solve, and again to write the file.
+    const auto transfer_frame = [&](int frame) {
         const double* row = take.values.data() + static_cast<size_t>(frame) * take.channels;
         // Source frames first: a joint's rotation is applied in its parent's frame.
         for (int joint = 0; joint < source_count; ++joint) {
@@ -1213,7 +1470,7 @@ int main(int argc, char** argv) {
         // its shift into the forward-kinematics pass below. The face frame is
         // (right, down, towards the camera) and the take is Y-up, so a shift reads
         // (x, -y, -z) here — the same mapping the rest positions took.
-        std::array<std::array<double, 3>, face_bones::kCount> face_shift{};
+        face_shift = {};
         if (!face_rig.empty()) {
             const int64_t count = static_cast<int64_t>(face::names().size());
             const int64_t faces = count > 0
@@ -1248,6 +1505,168 @@ int main(int argc, char** argv) {
             }
         }
 
+    };
+
+    // The hips' position under the root rule, which the write pass applies and the
+    // contact solve starts from. The solve's chain is rooted at the mapped Hips,
+    // which may sit above the file's root bone through unmapped helpers: those
+    // carry identity, so the hips are the root plus their rest difference.
+    const int root_bone = [&] {
+        for (int bone = 0; bone < target_count; ++bone)
+            if (rig.bones[static_cast<size_t>(bone)].parent < 0) return bone;
+        return -1;
+    }();
+    const int hips_bone = bone_of_slot[0];
+    std::array<double, 3> hips_offset{0.0, 0.0, 0.0};
+    if (root_bone >= 0 && hips_bone >= 0)
+        for (int axis = 0; axis < 3; ++axis)
+            hips_offset[static_cast<size_t>(axis)] =
+                rest[static_cast<size_t>(hips_bone)][static_cast<size_t>(axis)] -
+                rest[static_cast<size_t>(root_bone)][static_cast<size_t>(axis)];
+    const auto root_at = [&](int frame, int axis) {
+        const bool frozen = root_freezes && axis != 1;
+        return root_rest[static_cast<size_t>(axis)] +
+               (frozen ? 0.0
+                       : (root_path[static_cast<size_t>(frame)][static_cast<size_t>(axis)] -
+                          source_root_rest[static_cast<size_t>(axis)]) *
+                             root_scale);
+    };
+
+    // --- foot lock -----------------------------------------------------------------
+    //
+    // The slot chain as the transfer produced it, then the reference's contact
+    // solve on it. A slot's frame is `delta` of the bone that carries it — the
+    // frame its rest offset is multiplied by — which is what the solve rotates.
+    retarget_foot::Report foot_report;
+    bool foot_solved = false;
+    retarget_foot::Pose pose;
+    if (foot_lock) {
+        std::string foot_error;
+        std::vector<retarget_foot::Contact> contacts;
+        retarget_foot::Geometry geometry;
+        bool legs_mapped = true;
+        for (const int slot : {0, 1, 2, 4, 5, 7, 8})
+            if (bone_of_slot[static_cast<size_t>(slot)] < 0) legs_mapped = false;
+        std::vector<int> slot_of_bone(static_cast<size_t>(target_count), -1);
+        for (int slot = 0; slot < rig_map::kBodySlots; ++slot)
+            if (bone_of_slot[static_cast<size_t>(slot)] >= 0)
+                slot_of_bone[static_cast<size_t>(bone_of_slot[static_cast<size_t>(slot)])] = slot;
+        std::vector<std::array<double, 3>> slot_rest(static_cast<size_t>(22),
+                                                     std::array<double, 3>{0.0, 0.0, 0.0});
+        for (int slot = 0; slot < 22; ++slot)
+            if (bone_of_slot[static_cast<size_t>(slot)] >= 0)
+                slot_rest[static_cast<size_t>(slot)] =
+                    rest[static_cast<size_t>(bone_of_slot[static_cast<size_t>(slot)])];
+        if (!legs_mapped) {
+            std::printf("retarget foot-lock: skipped, the map names no complete legs%c", '\n');
+        } else if (contacts_path.empty()) {
+            std::printf("retarget foot-lock: skipped, no --contacts file was given%c", '\n');
+        } else if (!read_contacts(contacts_path, contacts, foot_error)) {
+            std::printf("retarget foot-lock: skipped, %s%c", foot_error.c_str(), '\n');
+        } else if (!load_foot_geometry(rig_path, rig, bone_of_slot, slot_of_bone, rest, geometry,
+                                       foot_error)) {
+            std::printf("retarget foot-lock: skipped, %s%c", foot_error.c_str(), '\n');
+        } else {
+            const double fps = take.frame_time > 0.0 ? 1.0 / take.frame_time : 30.0;
+            pose.frames = take.frames;
+            pose.root.assign(static_cast<size_t>(take.frames), std::array<double, 3>{0.0, 0.0, 0.0});
+            pose.world.assign(static_cast<size_t>(take.frames) * 22, kIdentity);
+            retarget_foot::Source source;
+            source.floor = source_floor;
+            source.world.assign(static_cast<size_t>(take.frames) * 22, kIdentity);
+            source.points.assign(static_cast<size_t>(take.frames) * 22,
+                                 std::array<double, 3>{0.0, 0.0, 0.0});
+            // The take's own joint for every slot name, and the source's rest
+            // positions for the forward kinematics below.
+            std::vector<int> source_of_slot(static_cast<size_t>(22), -1);
+            for (int slot = 0; slot < 22; ++slot) {
+                const auto found = take.by_name.find(rig_map::kBodyNames[static_cast<size_t>(slot)]);
+                if (found != take.by_name.end()) source_of_slot[static_cast<size_t>(slot)] = found->second;
+            }
+            for (int frame = 0; frame < take.frames; ++frame) {
+                transfer_frame(frame);
+                const size_t base = static_cast<size_t>(frame) * 22;
+                for (int axis = 0; axis < 3; ++axis)
+                    pose.root[static_cast<size_t>(frame)][static_cast<size_t>(axis)] =
+                        root_at(frame, axis) + hips_offset[static_cast<size_t>(axis)];
+                for (int slot = 0; slot < 22; ++slot) {
+                    const int bone = bone_of_slot[static_cast<size_t>(slot)];
+                    if (bone >= 0)
+                        pose.world[base + static_cast<size_t>(slot)] =
+                            multiply(target_world[static_cast<size_t>(bone)],
+                                     transpose(rest_world[static_cast<size_t>(bone)]));
+                    const int joint = source_of_slot[static_cast<size_t>(slot)];
+                    if (joint < 0) continue;
+                    source.world[base + static_cast<size_t>(slot)] =
+                        source_world[static_cast<size_t>(joint)];
+                    // Forward kinematics along the slot chain, which is the take's
+                    // hierarchy for these names: a joint sits at its parent plus its
+                    // rest offset carried by the parent's frame.
+                    const int parent_slot = retarget_foot::kParents[static_cast<size_t>(slot)];
+                    const int parent_joint =
+                        parent_slot >= 0 ? source_of_slot[static_cast<size_t>(parent_slot)] : -1;
+                    if (parent_joint < 0) {
+                        source.points[base + static_cast<size_t>(slot)] =
+                            root_path[static_cast<size_t>(frame)];
+                        continue;
+                    }
+                    const std::array<double, 3> offset =
+                        subtract(source_rest[static_cast<size_t>(joint)],
+                                 source_rest[static_cast<size_t>(parent_joint)]);
+                    const Mat3& carrier = source_world[static_cast<size_t>(parent_joint)];
+                    const std::array<double, 3>& origin =
+                        source.points[base + static_cast<size_t>(parent_slot)];
+                    std::array<double, 3> at{0.0, 0.0, 0.0};
+                    for (int row = 0; row < 3; ++row)
+                        at[static_cast<size_t>(row)] =
+                            origin[static_cast<size_t>(row)] +
+                            carrier[static_cast<size_t>(row * 3)] * offset[0] +
+                            carrier[static_cast<size_t>(row * 3 + 1)] * offset[1] +
+                            carrier[static_cast<size_t>(row * 3 + 2)] * offset[2];
+                    source.points[base + static_cast<size_t>(slot)] = at;
+                }
+            }
+            retarget_foot::Settings settings;
+            settings.fps = fps;
+            settings.scale = scale;
+            settings.debug = debug_offsets;
+            settings.first_frame = std::max(0, std::min(prefix_frames, take.frames));
+            retarget_foot::Pose solved;
+            if (!retarget_foot::solve(pose, slot_rest, geometry, source, contacts, settings, solved,
+                                      foot_report)) {
+                std::printf("retarget foot-lock: skipped, %s%c", foot_report.reason.c_str(), '\n');
+            } else if (!foot_report.solved) {
+                std::printf("retarget foot-lock: skipped, %s%c", foot_report.reason.c_str(), '\n');
+            } else {
+                pose = solved;
+                foot_solved = true;
+            }
+        }
+    }
+
+    for (int frame = 0; frame < take.frames; ++frame) {
+        transfer_frame(frame);
+        if (foot_solved) {
+            // The solve turned the hips and the knees; the ankles keep the frames
+            // the transfer gave them, and everything else follows. An unmapped bone
+            // below a turned bone was placed by the transfer against the old frame,
+            // so it is placed again against the new one, parents first.
+            for (const int slot : {1, 2, 4, 5}) {
+                const int bone = bone_of_slot[static_cast<size_t>(slot)];
+                target_world[static_cast<size_t>(bone)] = multiply(
+                    pose.world[static_cast<size_t>(frame) * 22 + static_cast<size_t>(slot)],
+                    rest_world[static_cast<size_t>(bone)]);
+            }
+            for (int bone = 0; bone < target_count; ++bone) {
+                if (source_of_target[static_cast<size_t>(bone)] >= 0) continue;
+                const rig_map::Bone& entry = rig.bones[static_cast<size_t>(bone)];
+                if (entry.parent < 0) continue;
+                Mat3 local{};
+                std::copy(entry.rest_rotation.begin(), entry.rest_rotation.end(), local.begin());
+                target_world[static_cast<size_t>(bone)] =
+                    multiply(target_world[static_cast<size_t>(entry.parent)], local);
+            }
+        }
         double* fbx_row = fbx_values.empty()
                               ? nullptr
                               : fbx_values.data() +
@@ -1310,12 +1729,13 @@ int main(int argc, char** argv) {
                     // their bind height and its feet 0.11 m off the floor.
                     // Axis 1 is up: `in-place` keeps the height and freezes the other two,
                     // so the character stays over its own feet and the floor still reads.
-                    const bool frozen = root_freezes && axis != 1;
-                    const double value = root_rest[static_cast<size_t>(axis)] +
-                        (frozen ? 0.0
-                                : (root_path[static_cast<size_t>(frame)][static_cast<size_t>(axis)] -
-                                   source_root_rest[static_cast<size_t>(axis)]) *
-                                      root_scale);
+                    // With the contact solve on, the hips also carry its plan; the
+                    // file's root is put where the hips it solved for sit at their
+                    // rest difference above it.
+                    const double value =
+                        foot_solved ? pose.root[static_cast<size_t>(frame)][static_cast<size_t>(axis)] -
+                                          hips_offset[static_cast<size_t>(axis)]
+                                    : root_at(frame, axis);
                     placed[static_cast<size_t>(bone)][static_cast<size_t>(axis)] = value;
                     animation.values[cursor++] = value;
                 }
@@ -1427,6 +1847,53 @@ int main(int argc, char** argv) {
                 cell[15] = 1.0;
             }
         }
+    }
+
+    if (foot_lock) {
+        if (!foot_solved) {
+            std::printf("retarget foot-lock: %s; the take is the plain transfer%c",
+                        foot_report.reason.c_str(), '\n');
+        } else {
+            std::printf(
+                "retarget foot-lock: %d segments, planted L/R %d/%d frames, floor %.3f m; "
+                "slide cm/frame while planted before L/R %.2f/%.2f, after %.2f/%.2f; "
+                "worst ankle step before %.2f after %.2f cm; planted thigh/shin %.1f deg "
+                "off the source; hips moved up to %.1f cm; unreachable L/R %d/%d; "
+                "%d iterations, pins within %.2f mm; %.2f s%c",
+                foot_report.segments, foot_report.planted[0], foot_report.planted[1],
+                foot_report.floor, foot_report.slide_before_cm[0], foot_report.slide_before_cm[1],
+                foot_report.slide_after_cm[0], foot_report.slide_after_cm[1],
+                foot_report.worst_step_before_cm, foot_report.worst_step_after_cm,
+                foot_report.planted_direction_deg, foot_report.root_shift_max_cm,
+                foot_report.unreachable[0], foot_report.unreachable[1], foot_report.iterations,
+                foot_report.contact_error_max_mm, foot_report.seconds, '\n');
+        }
+        // The numbers beside the take, for the receipt and the checks.
+        jsonlite::Value record = jsonlite::Value::object();
+        record.set("tool", jsonlite::Value(std::string("retarget_rig")));
+        record.set("solved", jsonlite::Value(foot_solved));
+        record.set("reason", jsonlite::Value(foot_report.reason));
+        record.set("segments", jsonlite::Value(foot_report.segments));
+        record.set("planted_left", jsonlite::Value(foot_report.planted[0]));
+        record.set("planted_right", jsonlite::Value(foot_report.planted[1]));
+        record.set("floor", jsonlite::Value(foot_report.floor));
+        record.set("slide_before_cm", jsonlite::Value(foot_report.slide_before_cm[0]));
+        record.set("slide_before_right_cm", jsonlite::Value(foot_report.slide_before_cm[1]));
+        record.set("slide_after_cm", jsonlite::Value(foot_report.slide_after_cm[0]));
+        record.set("slide_after_right_cm", jsonlite::Value(foot_report.slide_after_cm[1]));
+        record.set("worst_step_before_cm", jsonlite::Value(foot_report.worst_step_before_cm));
+        record.set("worst_step_after_cm", jsonlite::Value(foot_report.worst_step_after_cm));
+        record.set("planted_direction_deg", jsonlite::Value(foot_report.planted_direction_deg));
+        record.set("root_shift_max_cm", jsonlite::Value(foot_report.root_shift_max_cm));
+        record.set("unreachable_left", jsonlite::Value(foot_report.unreachable[0]));
+        record.set("unreachable_right", jsonlite::Value(foot_report.unreachable[1]));
+        record.set("iterations", jsonlite::Value(foot_report.iterations));
+        record.set("contact_error_max_mm", jsonlite::Value(foot_report.contact_error_max_mm));
+        record.set("seconds", jsonlite::Value(foot_report.seconds));
+        std::filesystem::path record_path = std::filesystem::path(out_path);
+        record_path.replace_filename("foot_lock.json");
+        if (std::ofstream stream(record_path, std::ios::binary); stream)
+            stream << record.dump() << "\n";
     }
 
     // The BVH first: it is the take the viewport plays, and an export that fails afterwards

@@ -223,10 +223,12 @@ else()
     endforeach()
 endif()
 # Source take onto a character rig: rotation transfer, root scaling, BVH on its own
-# hierarchy.
+# hierarchy, and the contact solve on the character's legs (--foot-lock).
 add_executable(retarget_rig tools/retarget_rig.cpp src/rig_map.cpp src/bvh.cpp
                src/mixamo.cpp src/fbx_writer.cpp src/fbx_frames.cpp src/artifacts.cpp
-               src/face_bones.cpp src/face_params.cpp)
+               src/face_bones.cpp src/face_params.cpp src/retarget_foot.cpp
+               src/correction.cpp src/correction_settings.cpp src/foot_contacts.cpp
+               src/least_squares.cpp src/banded.cpp src/smoothing.cpp)
 # The PMX side of the character path: a reader that refuses an unaccounted tail
 # (probe), and a VMD writer for a take retargeted onto the model's own bone names.
 add_executable(pmx_probe tools/pmx_probe.cpp src/pmx.cpp)

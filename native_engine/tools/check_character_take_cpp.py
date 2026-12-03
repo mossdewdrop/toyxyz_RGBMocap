@@ -29,10 +29,11 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from runtime_names import exe, link_tree
+from runtime_names import exe, link_tree, pick_port
 
 import numpy as np
 
@@ -114,6 +115,7 @@ def hand_errors(rig, body, bindings, source_path, take_path):
 
 
 def main() -> int:
+    global PORT
     if not SERVER.is_file():
         print("  skipped: the server is not built")
         return 0
@@ -155,6 +157,7 @@ def main() -> int:
         for name in ("engine", "models", "data"):
             link_tree(str(ROOT / "dist" / name), str(room / name))
         take_source = project / "motion.bvh"
+        PORT = pick_port(PORT)
 
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -172,7 +175,9 @@ def main() -> int:
                 print(f"  the character import failed ({status}): {imported.get('error', '')}")
                 return 1
             name = imported["id"]
-            base = f"/api/projects/demo/characters/{name}"
+            # The page asks with `encodeURIComponent`; a bare space in a path is refused
+            # by http.client before the server ever sees it.
+            base = f"/api/projects/demo/characters/{urllib.parse.quote(name)}"
 
             status, _ = call("GET", base + "/take")
             early = status == 404
@@ -235,6 +240,56 @@ def main() -> int:
                 ok.append(reported)
                 print(f"  and the map being edited makes it stale -> "
                       f"{'OK' if reported else 'FAIL'}")
+
+            # The character foot lock reads the correction's stances, so a project without
+            # them is refused; with them the take is solved on the character's legs, the
+            # setting under the correction panel is what the route applies when the request
+            # does not say, a take built under the other answer is stale, and a frozen root
+            # cannot be combined with it.
+            status, refused = call("POST", base + "/take", {"foot_lock": True})
+            ok.append(status == 409)
+            print(f"  foot lock without a correction result: {status} "
+                  f"({refused.get('error', '')[:60]}) -> {'OK' if status == 409 else 'FAIL'}")
+            recorded = ROOT / "projects" / "_native_sam_test" / "person_001"
+            shutil.copy2(recorded / "corrected_initial_contacts.npz",
+                         project / "corrected_initial_contacts.npz")
+            (project / "corrected_initial_correction.json").write_text(
+                json.dumps({"floor": -0.013}), encoding="utf-8")
+            call("POST", "/api/projects/demo/correction", {"character_foot_lock": True})
+            status, receipt = call("POST", base + "/take", {"foot_lock": True})
+            _, again = call("GET", base + "/take")
+            solved = json.loads((project / "characters" / name / "foot_lock.json")
+                                .read_text(encoding="utf-8")) if status == 200 else {}
+            asked = (status == 200 and again.get("foot_lock") is True
+                     and "contacts" in (again.get("inputs") or {})
+                     and solved.get("solved") is True and again.get("stale") is False)
+            ok.append(asked)
+            print(f"  foot lock asked for: status={status} receipt foot_lock={again.get('foot_lock')} "
+                  f"contacts input={'contacts' in (again.get('inputs') or {})} solved={solved.get('solved')} "
+                  f"-> {'OK' if asked else 'FAIL'}")
+            status, document = call("POST", "/api/projects/demo/correction",
+                                    {"character_foot_lock": False})
+            _, drifted = call("GET", base + "/take")
+            setting = (status == 200 and document.get("character_foot_lock") is False
+                       and drifted.get("stale") is True)
+            ok.append(setting)
+            print(f"  the setting turned off makes the locked take stale: stale={drifted.get('stale')} "
+                  f"-> {'OK' if setting else 'FAIL'}")
+            call("POST", "/api/projects/demo/correction", {"character_foot_lock": True})
+            status, receipt = call("POST", base + "/take", {})
+            _, settled = call("GET", base + "/take")
+            followed = (status == 200 and receipt.get("foot_lock") is True
+                        and settled.get("stale") is False)
+            ok.append(followed)
+            print(f"  the setting on: a take asked for without the option is locked and current "
+                  f"(foot_lock={receipt.get('foot_lock')}, stale={settled.get('stale')}) -> "
+                  f"{'OK' if followed else 'FAIL'}")
+            status, _ = call("POST", base + "/take", {"foot_lock": True, "root_motion": "in-place"})
+            ok.append(status == 400)
+            print(f"  foot lock with in-place root motion: {status} -> "
+                  f"{'OK' if status == 400 else 'FAIL'}")
+            call("POST", "/api/projects/demo/correction", {"character_foot_lock": False})
+            call("POST", base + "/take", {"align_hands": False})
 
             slots = json.loads((project / "characters" / name / "map.json")
                                .read_text(encoding="utf-8"))

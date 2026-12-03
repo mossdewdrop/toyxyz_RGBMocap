@@ -3124,6 +3124,14 @@
         modelManager: modelManagerDialog,
       },
     });
+    // The character foot lock is a correction setting and is saved there, debounced;
+    // the take is judged stale against the stored setting, so the rebuild waits for
+    // the save to land before it asks.
+    const characterFoot = document.getElementById("corr-character-foot");
+    if (characterFoot)
+      characterFoot.addEventListener("change", () => {
+        window.setTimeout(refreshStaleCharacter, 600);
+      });
     initShortcuts();
     loadLocalSettings();
     const hamer = document.getElementById("toggle-hamer");

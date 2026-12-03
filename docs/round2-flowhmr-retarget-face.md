@@ -1080,6 +1080,71 @@ sampled frame, along with the eleven body segments it already had. `--leg-ik` st
 lock eases in and out instead of switching, which needs a contact detector with hysteresis
 in both time and distance — and the slide metric is the acceptance test for it.
 
+### B3f. Foot lock on the character: the reference's contact solve, ported (2026-12-03)
+
+B3d's experiment was removed because its IK target travelled with the hips and its contact
+detector guessed. The reference has neither problem: `mocap/retarget/solver.py` pins each
+stance where the transfer put the foot in the middle of it (`rolling_anchor` over the
+character's own skinned sole), reaches the pin through the correction's transitions
+(`contact_offsets`), moves the hips only as far as the legs need (`root_plan`,
+`reachable_root_xz`) and turns only the hip and the knee (`two_bone`; the ankle keeps the frame
+the transfer gave it). That leg half now lives in `src/retarget_foot.cpp` and runs after the
+transfer under `retarget_rig --foot-lock`, with the timing from the correction's plan
+(`corrected_initial.npz: segments`, or the reference's `corrected_initial_contacts.npz`) and the
+geometry from the character's descriptor: the vertices the ankle and the toe carry, split into
+heel and toe patches the way the foot calibration splits them. The hands are not solved, and
+`characterize`/`desired` are not needed — this tree's leg transfer already reproduces the
+source's directions exactly, which is what those stages repair in the reference.
+
+| | slide while planted, L / R | worst ankle step, any frame | planted thigh/shin | hips moved |
+|---|---|---|---|---|
+| Anna ← the 12-frame fixture, plain | 1.51 / 0.26 cm | 18.80 cm | — | — |
+| same, locked | **0.00 / 0.00** | 18.99 cm | 3.1° | 0.2 cm |
+| Anna ← `1mdboyjeqf` (145 frames, 9 stances), plain | 0.69 / 0.74 cm | 30.76 cm | — | — |
+| same, locked | **0.00 / 0.00** | 30.76 cm | 11.3° | 4.3 cm |
+| Anna ← `3person_half` (410 frames, 21 stances, T-pose prefix), plain | 2.84 / 2.37 cm | 15.67 cm | — | — |
+| same, locked | **0.00 / 0.00** | 15.68 cm | 16.2° | 4.9 cm |
+| an MMD model (杏山カズサ) ← `1mdboyjeqf`, through the installed app, locked | 0.70 / 0.57 → **0.03 / 0.02** | 27.59 cm, unchanged | 9.5° | 3.2 cm |
+
+Slide is the sole material's XZ speed across each planted edge (the correction's
+`material_slip` measure); "worst ankle step" is the largest move any ankle makes between two
+frames, planted or not, which is what a snapping lock shows up as — it did not move. The
+planted thigh/shin angle is reported, not asserted: a shorter or longer leg must bend
+differently to put the same foot on the same floor.
+
+Four defects were found by the measurement each broke, and are worth knowing before the next
+port from this reference:
+
+1. The solve's chain is rooted at the mapped **Hips**, which on Anna sits a metre above the
+   file's root bone (`jnt_000`, at the floor). Anchoring the chain on the file's root put the
+   whole character a metre underground; the take's floor came out at −1.02 m.
+2. The skin-weight columns were indexed by slot number instead of by (ankle, toe) × (left,
+   right), so the right foot read the left foot's sole and the right pin landed 50 cm away.
+3. The pose-aware blend clipped *before* dividing by 0.25, so a standing body got a blend of up
+   to 4, smoothstepped it to −80, and the hips flew 2.4 m by the fourth iteration. Clip after.
+4. The root plan's normal equations added every off-diagonal twice — once per ordering of the
+   pair — which is not positive definite; the Cholesky refused it and a silent fallback
+   returned a zero shift. The solver's outcome is now printed under `--debug-offsets`.
+
+Also: an unmapped bone below a turned bone was placed by the transfer against the *old*
+parent frame, so Anna's leg helpers stayed behind while the thigh turned; the write pass now
+places every unmapped bone again against the new frame, parents first.
+
+The setting is `character_foot_lock` under the correction panel (`/correction`, default off),
+which is where the operator keeps it; the take route applies it when the request does not say,
+refuses `root_motion: in-place` with it (a frozen root carries the feet with the body), and a
+project without a correction result answers 409. The receipt records `foot_lock` and the
+contact file among its inputs, so an edited stance timing or a flipped setting makes the take
+stale, and it is rebuilt the next time the character is played. `check_retarget_footlock_cpp.py`
+gates the slide figure, the worst step, the bones allowed to turn (two thigh roots, ankles
+kept), the untouched prefix frame and the two degradations; the real projects are measured
+when `dist/projects` has them and skipped when it does not.
+
+What this does not do: it does not change how far the character travels (that is the leg
+ratio's job, B3c), and a constant float or sink over a whole take — the source's floor entering
+the take scaled by the leg ratio — is untouched; it pins what the transfer produced, it does
+not re-ground the take.
+
 ### B3c. Root travel as a choice (2026-12-01)
 
 The take's root has always travelled the source's path *scaled by the leg-length ratio* —
