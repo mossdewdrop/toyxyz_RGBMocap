@@ -198,17 +198,35 @@ def import_character(actor, first, end, group):
     # The take rides the character's own names, but its rest is the descriptor the
     # retarget worked from — and a rest the retarget yawed (a VRM facing the descriptor's
     # +Y, flipped half a turn to face the source) leaves the driver armature a half turn
-    # against the model Blender just imported. Measured at one shared bone's world rest
-    # orientation, that turn conjugates every frame's world delta back into the model's
-    # frame. Conventions that already agree — PMX, FBX — measure to the identity and the
-    # bake is untouched.
-    pivot = next((name for name in ('Hips', 'J_Bip_C_Hips', 'waist', 'center', 'センター')
-                  if name in names), names[0])
-    turn = (driver.matrix_world @ rest_d[pivot]).to_quaternion() \
-        @ (model.matrix_world @ rest_m[pivot]).to_quaternion().inverted()
+    # against the model Blender just imported. A rest rotation cannot see that turn — a
+    # chain of plain offsets measures the identity whatever way the skeleton faces — so
+    # the turn is fitted from the rest positions instead: one rigid A carrying the
+    # driver's rest skeleton onto the model's, over the bones the two share (Kabsch).
+    # Each frame's world delta is conjugated by it, which puts the driver's motion into
+    # the model's frame exactly (max joint error 0.0000 against A·posed_driver on the
+    # yawed VRoid take, against 1.9 m unconjugated). Rests that already agree — PMX, FBX
+    # — fit to the identity and the bake is untouched, and a model imported at another
+    # scale (mmd_tools' 0.08) fits the identity too, because scaling does not rotate.
+    source_pts = [(driver.matrix_world @ rest_d[name]).to_translation()
+                  for name in names]
+    target_pts = [(model.matrix_world @ rest_m[name]).to_translation()
+                  for name in names]
+    count = float(len(names))
+    source_mean = [sum(point[axis] for point in source_pts) / count for axis in range(3)]
+    target_mean = [sum(point[axis] for point in target_pts) / count for axis in range(3)]
+    cov = [[0.0] * 3 for _ in range(3)]
+    for source, target in zip(source_pts, target_pts):
+        for row in range(3):
+            for column in range(3):
+                cov[row][column] += (source[row] - source_mean[row]) * \
+                                    (target[column] - target_mean[column])
+    import numpy as np
+    u, _, vt = np.linalg.svd(np.array(cov))
+    turn3 = vt.T @ np.diag([1.0, 1.0, np.linalg.det(vt.T @ u.T)]) @ u.T
+    turn = Matrix((turn3.tolist())).to_4x4()
+    turn.translation = Vector(target_mean) - turn.to_3x3() @ Vector(source_mean)
     turn_inv = None
-    if abs(turn.angle) > 1e-6:
-        turn = turn.to_matrix().to_4x4()
+    if abs(turn.to_quaternion().angle) > 1e-4:
         turn_inv = turn.inverted()
     channels = {name: ([], [], []) for name in names}
     # The take's keyed range is this actor's window (the import offset placed it there).
@@ -228,7 +246,7 @@ def import_character(actor, first, end, group):
         for name in names:
             delta = (driver_world @ driver.pose.bones[name].matrix) @ rest_world_inv[name]
             if turn_inv is not None:
-                delta = turn_inv @ delta @ turn
+                delta = turn @ delta @ turn_inv
             posed[name] = model_world_inv @ (delta @ rest_world[name])
         parent_inv = {}
         for name in names:

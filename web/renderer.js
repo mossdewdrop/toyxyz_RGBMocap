@@ -1330,6 +1330,50 @@ RGB.StageRenderer = function (canvas, options) {
   // The descriptor's skinned geometry, deformed by the take's joint matrices — the data the
   // export stage reads, missing only the textures. Positions are in the armature's bind space,
   // which is the space the take's joints are in, so the pose applies without a fit.
+  // The retarget may have yawed the rig's rest half a turn (a VRM whose rest faces the
+  // descriptor's +Y). A rest rotation cannot see that yaw — a chain of plain offsets
+  // measures the identity whatever way the skeleton faces — so it is read here as the
+  // vertical turn that best carries the descriptor's bind positions (mapped into take
+  // space by C) onto the take's own rest positions, the cumulative OFFSETs, matched by
+  // bone name. PMX and FBX measure the identity and nothing changes.
+  function characterYawTurn(character) {
+    if (character.yawTurn !== undefined) return character.yawTurn;
+    const rig = character.rig;
+    const parsed = character.parsed;
+    let turn = 0;
+    if (rig && rig.names && rig.names.length && parsed && parsed.joints) {
+      const joints = new Map();
+      for (let index = 0; index < parsed.joints.length; index += 1)
+        joints.set(parsed.joints[index].name, index);
+      const restY = new Array(parsed.joints.length);
+      for (let index = 0; index < parsed.joints.length; index += 1) {
+        const definition = parsed.joints[index];
+        const parent = definition.parent < 0 ? [0, 0, 0] : restY[definition.parent];
+        restY[index] = [parent[0] + definition.offset[0],
+                        parent[1] + definition.offset[1],
+                        parent[2] + definition.offset[2]];
+      }
+      let along = 0;
+      let across = 0;
+      const rest = rig.restPositions;
+      for (let bone = 0; bone < rig.names.length; bone += 1) {
+        const index = joints.get(rig.names[bone]);
+        if (index === undefined) continue;
+        const x = rest[bone * 3];
+        const z = -rest[bone * 3 + 1];   // C: descriptor (x, y, z) -> take (x, z, -y)
+        const target = restY[index];
+        along += x * target[0] + z * target[2];
+        across += z * target[0] - x * target[2];
+      }
+      if (along !== 0 || across !== 0) {
+        const measured = Math.atan2(across, along);
+        if (Number.isFinite(measured) && Math.abs(measured) >= 0.5) turn = measured;
+      }
+    }
+    character.yawTurn = turn;
+    return turn;
+  }
+
   function buildCharacterSurface(character, frame, shift) {
     const rig = character.rig;
     if (!rig || !rig.meshes.length) return null;
@@ -1339,25 +1383,34 @@ RGB.StageRenderer = function (canvas, options) {
     // A skin matrix here is the take's world delta applied about the bone's bind position.
     // The take stores its channels as deltas from the rest pose (`retarget_rig` writes
     // `pose · rest⁻¹`), so a bone's posed rotation is the bind rotation turned by that delta:
-    //     q = pose + R · C · (p − rest)
+    //     q = pose + R · C · Z(turn) · (p − rest)
     // where C maps the descriptor's Z-up into the BVH's Y-up — (x, y, z) → (x, z, −y) — and
-    // `rest` is the bone's own bind position. Verified against the take itself: applying this
-    // to a bone's child put the child exactly where the take puts it, for all 98 chains.
+    // `rest` is the bone's own bind position. `retarget_rig` yaws a rest that faced the
+    // wrong way (a VRM's +Y) so the take's OFFSET chain itself is turned about the vertical;
+    // the descriptor's rig.bin keeps the original frame, so the turn `characterYawTurn`
+    // measured has to ride into the skin too — `Z(turn)` is that rotation about the
+    // descriptor's vertical. Verified against the take itself: applying this to a bone's
+    // child put the child exactly where the take puts it, for all 98 chains; with no yaw
+    // the term is the identity and the columns below reduce to R · C.
     const rest = rig.restPositions;
     const bones = rest.length / 3;
     const skin = new Float32Array(bones * 12);
+    const yaw = characterYawTurn(character);
+    const yawC = Math.cos(yaw);
+    const yawS = Math.sin(yaw);
     for (let bone = 0; bone < bones; bone += 1) {
       const w = world[Math.min(bone, world.length - 1)] || world[0];
       const at = bone * 12;
-      // R · C, column by column: C's first column is x, its second is −z, its third is y.
-      skin[at] = w[0];
-      skin[at + 1] = -w[2];
+      // R · C · Z(turn), row by row: C sends descriptor x to take x, −z to take y, y to
+      // take z; the turn rotates the descriptor's horizontal plane before that.
+      skin[at] = yawC * w[0] - yawS * w[2];
+      skin[at + 1] = -yawS * w[0] - yawC * w[2];
       skin[at + 2] = w[1];
-      skin[at + 4] = w[4];
-      skin[at + 5] = -w[6];
+      skin[at + 4] = yawC * w[4] - yawS * w[6];
+      skin[at + 5] = -yawS * w[4] - yawC * w[6];
       skin[at + 6] = w[5];
-      skin[at + 8] = w[8];
-      skin[at + 9] = -w[10];
+      skin[at + 8] = yawC * w[8] - yawS * w[10];
+      skin[at + 9] = -yawS * w[8] - yawC * w[10];
       skin[at + 10] = w[9];
       // The translation carries pose − M · rest, so the bone's own bind point lands on it.
       const rx = rest[bone * 3];

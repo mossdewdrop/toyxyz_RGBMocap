@@ -309,7 +309,10 @@
       if (!positions || !indices || !weights || !pairs || !weights.length) continue;
       meshes.push({positions, indices, weights, pairs});
     }
-    return meshes.length ? {inverseBind, restPositions, meshes} : null;
+    // Bone names in descriptor order: the yaw check matches them against the take's
+    // joint names to pair the two rest skeletons up.
+    const names = (((document_.armatures || [])[0] || {}).bones || []).map((bone) => bone.name);
+    return meshes.length ? {inverseBind, restPositions, meshes, names} : null;
   }
 
   // The character's baked surface, held whole exactly like the body's: one download, then a
@@ -380,12 +383,20 @@
     try {
       // The animation the viewport plays is built here, on first selection and again whenever
       // what it was made from has changed — never in the assembly panel, which only edits the map.
-      if (takeMissing(await characterTakeReceipt(id)) && !(await buildCharacterTake(id))) {
+      const receipt = await characterTakeReceipt(id);
+      if (takeMissing(receipt) && !(await buildCharacterTake(id))) {
         state.renderer.setCharacter(null);
         if (hideLabel) hideLabel.hidden = true;
         return;
       }
-      const takeText = await fetchCharacterFile(id, "take.bvh", (reply) => reply.text());
+      // The take was just rebuilt, or the browser remembers the previous one: the stat the
+      // receipt keeps becomes the cache key, so a rebuilt take and its bake can never be
+      // drawn over a cached copy of the old files.
+      let version = "";
+      const stat = receipt && receipt.take_stat;
+      if (Array.isArray(stat) && Number.isFinite(Number(stat[1])))
+        version = `?v=${encodeURIComponent(String(stat[1]))}`;
+      const takeText = await fetchCharacterFile(id, `take.bvh${version}`, (reply) => reply.text());
       if (!takeText) {
         state.renderer.setCharacter(null);
         if (hideLabel) hideLabel.hidden = true;
@@ -394,10 +405,10 @@
       }
       const parsed = window.BvhView.parseBvh(takeText);
       const [document_, buffer, map] = await Promise.all([
-        fetchCharacterFile(id, "rig.json", (reply) => reply.json()),
-        fetchCharacterFile(id, "rig.bin", (reply) => reply.arrayBuffer()),
+        fetchCharacterFile(id, `rig.json${version}`, (reply) => reply.json()),
+        fetchCharacterFile(id, `rig.bin${version}`, (reply) => reply.arrayBuffer()),
         // The served name is `map`; `map.json` is the file on disk.
-        fetchCharacterFile(id, "map", (reply) => reply.json()),
+        fetchCharacterFile(id, `map${version}`, (reply) => reply.json()),
       ]);
       const rig = document_ && buffer ? readCharacterRig(document_, buffer) : null;
       // The bones the map actually filled: the ones the overlay keeps when the operator asks
@@ -415,13 +426,13 @@
       characterMesh.metadata = null;
       characterMesh.faces = null;
       characterMesh.data = null;
-      const metadata = await fetchCharacterFile(id, "char_mesh.json",
+      const metadata = await fetchCharacterFile(id, `char_mesh.json${version}`,
                                                 (reply) => reply.json());
       const faces = metadata
-        ? await fetchCharacterFile(id, "char_faces.u32", (reply) => reply.arrayBuffer())
+        ? await fetchCharacterFile(id, `char_faces.u32${version}`, (reply) => reply.arrayBuffer())
         : null;
       const vertices = metadata
-        ? await fetchCharacterFile(id, "char_vertices.f32", (reply) => reply.arrayBuffer())
+        ? await fetchCharacterFile(id, `char_vertices.f32${version}`, (reply) => reply.arrayBuffer())
         : null;
       if (metadata && faces && vertices) {
         characterMesh.metadata = metadata;
@@ -432,10 +443,10 @@
       // The surface's texture coordinates and per-triangle material, when the bake recorded
       // them: with both, the viewport draws the model's own skin instead of a tint.
       const uvBytes = characterMesh.metadata && characterMesh.metadata.uv
-        ? await fetchCharacterFile(id, characterMesh.metadata.uv,
+        ? await fetchCharacterFile(id, `${characterMesh.metadata.uv}${version}`,
                                    (reply) => reply.arrayBuffer()) : null;
       const materialBytes = characterMesh.metadata && characterMesh.metadata.material
-        ? await fetchCharacterFile(id, characterMesh.metadata.material,
+        ? await fetchCharacterFile(id, `${characterMesh.metadata.material}${version}`,
                                    (reply) => reply.arrayBuffer()) : null;
       character.uv = uvBytes ? new Float32Array(uvBytes) : null;
       character.material = materialBytes ? new Uint32Array(materialBytes) : null;
@@ -450,7 +461,7 @@
           if (!file) return null;
           try {
             const blob = await fetchCharacterFile(
-              id, `textures/${encodeURIComponent(file)}`, (reply) => reply.blob());
+              id, `textures/${encodeURIComponent(file)}${version}`, (reply) => reply.blob());
             return blob ? await createImageBitmap(blob) : null;
           } catch (problem) {
             return null;
