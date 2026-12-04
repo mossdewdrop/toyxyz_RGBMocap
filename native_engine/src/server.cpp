@@ -46,6 +46,7 @@ inline int closesocket(SOCKET socket) { return ::close(socket); }
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -62,6 +63,7 @@ inline int closesocket(SOCKET socket) { return ::close(socket); }
 #include "placement.h"
 #include "platform.h"
 #include "project.h"
+#include "face_arkit.h"
 #include "rig_map.h"
 #include "scene_floor.h"
 #include "services.h"
@@ -857,6 +859,87 @@ fs::path uploaded_model(const fs::path& folder, const std::string& name, std::er
         if (entry.path().filename().generic_string() == name) return entry.path();
     }
     return {};
+}
+
+// A character assembled from a model on the server: its import record names the file the
+// import actually ran on (`model`, a zip's own PMX) or, failing that, the upload it came from
+// (`source`, which for a zip is not a model at all). The export route, the VMD route and the
+// blend job all resolve a character this way, because an assembled character need not be an
+// upload — a folder on the server is a valid origin, and `.incoming` never sees it.
+fs::path character_model(const fs::path& folder, const std::string& id, std::string& error) {
+    const fs::path home = folder / "characters" / id;
+    std::error_code code;
+    if (id.empty() || id.find('/') != std::string::npos ||
+        id.find('\\') != std::string::npos || id.find("..") != std::string::npos ||
+        id == "." || !fs::is_directory(home, code)) {
+        error = "no such character: " + id;
+        return {};
+    }
+    bool found = false;
+    Value origin;
+    std::string ignored;
+    if (!project::read_json((home / "import.json").generic_string(), found, origin, ignored) ||
+        !found || !origin.is_object()) {
+        error = "that character recorded no import: " + id;
+        return {};
+    }
+    // rig.json and map.json are what the downstream stages read; a folder without them was
+    // never finished assembling.
+    for (const char* name : {"rig.json", "map.json"})
+        if (!fs::is_regular_file(home / name, code)) {
+            error = std::string("that character is not assembled (no ") + name + "): " + id;
+            return {};
+        }
+    std::string recorded;
+    if (const Value* from = origin.find("model"))
+        if (from->is_string()) recorded = from->text();
+    if (recorded.empty() && origin.find("source") != nullptr &&
+        origin.find("source")->is_string())
+        recorded = origin.find("source")->text();
+    if (recorded.empty()) {
+        error = "that character recorded no source model: " + id;
+        return {};
+    }
+    if (!fs::is_regular_file(fs::path(recorded), code)) {
+        error = "the character's model file is missing: " + recorded +
+                "; re-import the character";
+        return {};
+    }
+    return fs::path(recorded);
+}
+
+// How many of an assembled character's shape keys this stage can drive: the rig's recorded
+// shape-key names against the ARKit vocabulary and the MMD aliases, compared side-aware —
+// a VRM ships ARKit's own names, a PMX Japanese morph names, and both count when they map
+// onto a channel. Zero is a face the stage has nothing to say to.
+int character_face_count(const fs::path& folder, const std::string& id) {
+    bool found = false;
+    Value rig;
+    std::string ignored;
+    if (!project::read_json((folder / "characters" / id / "rig.json").generic_string(), found,
+                            rig, ignored) ||
+        !found || !rig.is_object())
+        return 0;
+    const Value* meshes = rig.find("meshes");
+    if (meshes == nullptr) return 0;
+    std::set<std::string> spoken;
+    for (const std::string& name : face_arkit::canonical()) spoken.insert(face_arkit::key(name));
+    for (const face_arkit::MmdMorph& morph : face_arkit::mmd_morphs())
+        spoken.insert(face_arkit::key(morph.morph));
+    std::set<std::string> seen;
+    int count = 0;
+    for (const Value& mesh : meshes->items()) {
+        if (!mesh.is_object()) continue;
+        const Value* keys = mesh.find("shape_keys");
+        if (keys == nullptr) continue;
+        for (const Value& key : keys->items()) {
+            if (!key.is_string()) continue;
+            const std::string flat = face_arkit::key(key.text());
+            if (spoken.count(flat) == 0) continue;
+            if (seen.insert(flat).second) ++count;
+        }
+    }
+    return count;
 }
 
 // What a stage read and the settings it ran with. Equal fingerprints mean the
@@ -2039,6 +2122,10 @@ struct ExportSettings {
     std::string pmx;
     std::string pmx_name;
     std::string character;
+    // A blendshape head staged beside the body for a blend project: `face_head` is the file
+    // (under `.incoming`) and `face_head_name` the name the dialog showed.
+    std::string face_head;
+    std::string face_head_name;
     // What was last exported: the file format the dialog was set to and the download
     // name the user typed. `name` empty means "never exported", so the UI falls back to
     // the take's own name instead of remembering a stale one.
@@ -2086,6 +2173,10 @@ bool read_export_settings(const fs::path& project, ExportSettings& out, std::str
             if (value->is_string()) out.pmx_name = value->text();
         if (const Value* value = record->find("character"))
             if (value->is_string()) out.character = value->text();
+        if (const Value* value = record->find("face_head"))
+            if (value->is_string()) out.face_head = value->text();
+        if (const Value* value = record->find("face_head_name"))
+            if (value->is_string()) out.face_head_name = value->text();
         if (const Value* value = record->find("format"))
             if (value->is_string()) out.format = value->text();
         if (const Value* value = record->find("name"))
@@ -2739,8 +2830,23 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 if (read_flow_options(project, face_options, option_error))
                     face_wanted = face_options.face;
             }
-            if (ok && (start == "face" || (face_wanted && (start == "people" ||
-                                                           start == "flowhmr")))) {
+            // A blend job with a face deliverable runs it too: a head model, or a character
+            // whose morphs the ARKit/MMD vocabulary can drive, needs the parameter track the
+            // scene builder keys expressions from. With neither there is nothing in the
+            // project that could show an expression, and the stage would only cost minutes.
+            bool blend_face = false;
+            if (ok && start == "blend" && face_wanted) {
+                ExportSettings blend_settings;
+                std::string blend_error;
+                if (read_export_settings(project, blend_settings, blend_error))
+                    blend_face =
+                        !blend_settings.face_head.empty() ||
+                        (blend_settings.mmd && !blend_settings.character.empty() &&
+                         character_face_count(project, blend_settings.character) > 0);
+            }
+            if (ok && (start == "face" ||
+                       (face_wanted && (start == "people" || start == "flowhmr")) ||
+                       (blend_face && start == "blend"))) {
                 ok = run_stage("face", tools + platform::exe("face_track"),
                                {"--project", project_text, "--root", root_text,
                                 "--person", std::to_string(slot),
@@ -3046,10 +3152,40 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 if (settings.tpose) arguments.push_back("--prepend-tpose");
                 // An imported character replaces the recorded body: its own mesh and rig come
                 // from the PMX, and the take is solved from the same BVH in the staging folder.
+                // A model the dialog asked for but the server cannot read is a failed export,
+                // not a plain one: silently delivering the recorded surface would look like
+                // success while drawing a different person.
                 std::error_code model_code;
-                const bool character_body =
-                    settings.mmd && !settings.character.empty() && !settings.pmx.empty() &&
-                    fs::is_regular_file(settings.pmx, model_code);
+                bool character_body = false;
+                if (settings.mmd && !settings.character.empty()) {
+                    if (!settings.pmx.empty() && fs::is_regular_file(settings.pmx, model_code)) {
+                        character_body = true;
+                    } else {
+                        error = "the character's model file is missing" +
+                                (settings.pmx.empty() ? "" : ": " + settings.pmx) +
+                                "; re-import the character";
+                        ok = false;
+                    }
+                }
+                if (ok && (!settings.face_head.empty() ||
+                           (character_body &&
+                            character_face_count(project, settings.character) > 0))) {
+                    // The scene builder keys expressions from the face stage's parameter track;
+                    // with neither head nor a face-able character there is nothing to key, but
+                    // with either the track has to be there.
+                    if (!fs::is_regular_file(project / "face_params.npz", model_code)) {
+                        error = "no face parameters; run the face stage first";
+                        ok = false;
+                    } else if (!settings.face_head.empty()) {
+                        if (!fs::is_regular_file(settings.face_head, model_code)) {
+                            error = "that head is not on the server: " + settings.face_head;
+                            ok = false;
+                        } else {
+                            arguments.insert(arguments.end(),
+                                             {"--face-head", settings.face_head});
+                        }
+                    }
+                }
                 if (settings.mesh && !character_body) arguments.push_back("--mesh");
                 if (character_body) {
                     arguments.insert(arguments.end(),
@@ -3114,6 +3250,10 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                             entry.set("name",
                                       Value("Person " + std::to_string(target.slot)));
                         entry.set("prediction", Value(target.prediction));
+                        // The face track is the active person's: one parameter take keys one
+                        // face, and pasting it on every actor would make the whole cast blink
+                        // in unison.
+                        entry.set("face", Value(target.primary));
                         actors.push(std::move(entry));
                     }
                     Value document = Value::object();
@@ -3916,6 +4056,10 @@ Response route(const fs::path& root, const std::string& method,
                 item.set("character", Value(id));
                 const auto flavor = kinds.find(name);
                 item.set("kind", Value(flavor != kinds.end() ? flavor->second : "pmx"));
+                // How many expressions the dialog can promise: the shape keys this rig shows
+                // against the ARKit/MMD vocabulary. Zero means the model carries no face the
+                // mapping can drive, and the dialog says so instead of promising one.
+                item.set("faces", Value(int64_t{character_face_count(folder, id)}));
                 list.push(std::move(item));
             }
             Value answer = Value::object();
@@ -4652,10 +4796,13 @@ Response route(const fs::path& root, const std::string& method,
             const Value* name = request.find("name");
             const Value* mmd = request.find("mmd");
             const Value* model = request.find("model");
+            const Value* character = request.find("character");
+            const Value* face_head = request.find("face_head");
             if (profile == nullptr && tpose == nullptr && origin == nullptr &&
                 symmetric == nullptr && fbx == nullptr && mesh == nullptr &&
                 scene == nullptr && camera == nullptr && camera_source == nullptr &&
                 camera_move == nullptr && mmd == nullptr && model == nullptr &&
+                character == nullptr && face_head == nullptr &&
                 format == nullptr && name == nullptr)
                 return error_response(400, "send profile, tpose, origin, symmetric and/or fbx");
             if (profile != nullptr && (!profile->is_string() ||
@@ -4693,6 +4840,10 @@ Response route(const fs::path& root, const std::string& method,
                 return error_response(400, "mmd must be true or false");
             if (model != nullptr && !model->is_string())
                 return error_response(400, "model must be a file name");
+            if (character != nullptr && !character->is_string())
+                return error_response(400, "character must be a character id");
+            if (face_head != nullptr && !face_head->is_string())
+                return error_response(400, "face_head must be a file name");
             if (name != nullptr) {
                 // The name becomes a download filename, so it may not carry a directory.
                 if (!name->is_string() || name->text().empty() || name->text().size() > 128 ||
@@ -4720,7 +4871,36 @@ Response route(const fs::path& root, const std::string& method,
             if (format != nullptr) record.set("format", *format);
             if (name != nullptr) record.set("name", *name);
             if (mmd != nullptr) record.set("mmd", *mmd);
-            if (model != nullptr && !model->text().empty()) {
+            if (character != nullptr && !character->text().empty()) {
+                // A character named by the caller is resolved the way the VMD route resolves
+                // one: through its import record, which is what an assembled character has
+                // when it came from a server-side path and never entered `.incoming`.
+                std::string model_error;
+                const fs::path resolved =
+                    character_model(folder, character->text(), model_error);
+                if (resolved.empty()) return error_response(400, model_error);
+                record.set("pmx", Value(resolved.generic_string()));
+                record.set("pmx_name", Value(resolved.filename().generic_string()));
+                record.set("character", *character);
+            }
+            if (face_head != nullptr) {
+                // A blendshape head the project will carry beside the body. Naming it empty
+                // clears the choice; naming one that is not an upload is refused, because a
+                // silent "no head" would look like a working export.
+                const std::string wanted = face_head->text();
+                if (wanted.empty()) {
+                    record.set("face_head", Value(""));
+                    record.set("face_head_name", Value(""));
+                } else {
+                    const fs::path head_path = uploaded_model(folder, wanted, code);
+                    if (head_path.empty())
+                        return error_response(400, "that head is not uploaded yet: " + wanted);
+                    record.set("face_head", Value(head_path.generic_string()));
+                    record.set("face_head_name", Value(wanted));
+                }
+            }
+            if (model != nullptr && !model->text().empty() &&
+                !(character != nullptr && !character->text().empty())) {
                 // The page names the model; the server resolves it to the uploaded PMX and the
                 // assembled character whose rig and slot map its take is solved on. Neither
                 // path goes back to the page.
@@ -4777,6 +4957,8 @@ Response route(const fs::path& root, const std::string& method,
         document.set("camera_move", Value(settings.camera_move));
         document.set("mmd", Value(settings.mmd));
         if (!settings.pmx_name.empty()) document.set("pmx_name", Value(settings.pmx_name));
+        if (!settings.face_head_name.empty())
+            document.set("face_head_name", Value(settings.face_head_name));
         {
             std::error_code track_code;
             document.set("camera_available",
@@ -6127,26 +6309,13 @@ Response route(const fs::path& root, const std::string& method,
         }
         // A character named by the caller is written for the model it was assembled from, which
         // is what the take was solved on; naming a different one would key one rig's motion onto
-        // another's bones.
+        // another's bones. The resolution is the shared one — through the import record, which
+        // is what an assembled character has when it came from a server-side path.
         if (pmx_text.empty() && !character_id.empty()) {
-            bool found = false;
-            Value origin;
-            std::string ignored;
-            if (project::read_json((folder / "characters" / character_id / "import.json")
-                                       .generic_string(),
-                                   found, origin, ignored) &&
-                found && origin.is_object()) {
-                // `model` is what the import actually ran on (a zipped folder's PMX); `source`
-                // is the upload, which for a zip is not a PMX at all.
-                if (const Value* from = origin.find("model"))
-                    if (from->is_string()) pmx_text = from->text();
-                if (pmx_text.empty()) {
-                    if (const Value* from = origin.find("source"))
-                        if (from->is_string()) pmx_text = from->text();
-                }
-            }
-            if (pmx_text.empty())
-                return error_response(400, "that character recorded no source model; name a pmx");
+            std::string model_error;
+            const fs::path resolved = character_model(folder, character_id, model_error);
+            if (resolved.empty()) return error_response(400, model_error);
+            pmx_text = resolved.generic_string();
             if (fs::path(pmx_text).extension() != ".pmx")
                 return error_response(400, "that character was not imported from a PMX");
         }

@@ -81,6 +81,20 @@ const std::vector<std::string>& pose_channels() {
     return names;
 }
 
+const std::vector<MmdMorph>& mmd_morphs() {
+    // まばたき is the blink, the vowels are the mouth shapes MMD animates, ジト目 narrows the
+    // eyes, 笑い raises the cheeks, びっくり lifts the brows. A side pair takes the larger of
+    // the two, which the consumers apply.
+    static const std::vector<MmdMorph> table = {
+        {"まばたき", "eyeBlink_L", "eyeBlink_R"}, {"あ", "jawOpen", nullptr},
+        {"い", "mouthStretch_L", "mouthStretch_R"}, {"う", "mouthPucker", nullptr},
+        {"左嘴角上", "mouthSmile_L", nullptr},      {"右嘴角上", "mouthSmile_R", nullptr},
+        {"ジト目", "eyeSquint_L", "eyeSquint_R"},   {"笑い", "cheekSquint_L", "cheekSquint_R"},
+        {"びっくり", "browOuterUp_L", "browOuterUp_R"},
+    };
+    return table;
+}
+
 std::vector<float> compute(const std::vector<float>& values, int64_t frames) {
     const size_t channels = face::names().size();
     const std::vector<Weight>& table = weights();

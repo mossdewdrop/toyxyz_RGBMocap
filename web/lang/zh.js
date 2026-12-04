@@ -202,6 +202,9 @@ window.RGB.I18n.register("zh", {
   "dialog.export.faceBlendHead": "面部头模",
   "dialog.export.faceBlendNoHead": "请先选择头模文件",
   "dialog.export.faceBlendDone": "已按 {head} 写出面部项目",
+  "dialog.export.faceHeadUploaded": "头模已上传：{name}",
+  "dialog.export.faceExpressions": "{n} 表情",
+  "dialog.export.faceHeadWholeBody": "这个面部头模是全身模型——请到角色装配里作为角色导入。",
 
   "dialog.export.profile": "BVH 配置",
   "dialog.export.profileGeneric": "通用",

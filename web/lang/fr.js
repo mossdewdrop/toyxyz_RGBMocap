@@ -202,6 +202,9 @@ window.RGB.I18n.register("fr", {
   "dialog.export.faceBlendHead": "Tête faciale",
   "dialog.export.faceBlendNoHead": "Choisissez d'abord un fichier de tête",
   "dialog.export.faceBlendDone": "Projet facial écrit pour {head}",
+  "dialog.export.faceHeadUploaded": "Tête envoyée : {name}",
+  "dialog.export.faceExpressions": "{n} expressions",
+  "dialog.export.faceHeadWholeBody": "Cette tête faciale est un modèle de corps entier — importez-la plutôt comme personnage dans l'assemblage de personnages.",
 
   "dialog.export.profile": "Profil BVH",
   "dialog.export.profileGeneric": "Générique",

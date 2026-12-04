@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from runtime_names import exe
+from runtime_names import exe, pick_port
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "native_engine" / "build_gpu" / "Release" / "mocap_server.exe"
@@ -43,12 +43,15 @@ def fixture(root: Path) -> Path:
     shutil.copytree(ROOT / "web", root / "web")
     tools = root / "native_engine" / "gpu_run"
     tools.mkdir(parents=True)
-    for name in ("export_flow", "export_mesh"):
+    for name in ("place_motion", "export_flow", "export_mesh"):
         shutil.copy2(PROBE, tools / exe(name))
     project = root / "projects" / "demo"
     project.mkdir(parents=True)
+    # Correction off: with it on, the blend chain would need a real floor estimate
+    # before it reaches the character check this test looks at.
     (project / "project.json").write_text(json.dumps(
         {"frames": 12, "fps": 30.0, "width": 640, "height": 360,
+         "correction": {"enabled": False},
          "pipeline": {"model": "flowhmr"}}), encoding="utf-8")
     bare = root / "projects" / "bare"
     bare.mkdir(parents=True)
@@ -76,6 +79,8 @@ def manifest(project: Path) -> dict:
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="export_root_"))
     project = fixture(root)
+    global PORT
+    PORT = pick_port(PORT)
     server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(root)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ok = []
@@ -216,6 +221,71 @@ def main() -> int:
         ok.append(status == 404)
         print(f"  missing project: {status} -> {'OK' if status == 404 else 'FAIL'}")
 
+        # A character assembled from a server-side path (its import record carries
+        # `source`, and `.incoming` never saw it) is picked by id, not by upload
+        # name: the model-only request is the refusal the character id replaces.
+        characters = project / "characters" / "alya"
+        characters.mkdir(parents=True)
+        model_file = project / "models" / "alya.pmx"
+        model_file.parent.mkdir(parents=True)
+        model_file.write_bytes(b"pmx")
+        (characters / "import.json").write_text(json.dumps(
+            {"source": str(model_file.resolve()), "kind": "pmx"}), encoding="utf-8")
+        (characters / "rig.json").write_text(json.dumps(
+            {"kind": "pmx", "meshes": [{"name": "Face", "shape_keys": []}]}), encoding="utf-8")
+        (characters / "map.json").write_text(json.dumps(
+            {"body": {"Head": "Head"}}), encoding="utf-8")
+
+        status, _ = call("POST", "/api/projects/demo/export", {"model": "alya.pmx"})
+        model_only = status == 400
+        print(f"  model-only misses a server-side character: {status} -> "
+              f"{'OK' if model_only else 'FAIL'}")
+
+        status, document = call("POST", "/api/projects/demo/export", {"character": "alya"})
+        stored = manifest(project).get("export", {})
+        character_ok = (status == 200
+                        and Path(stored.get("pmx", "")).name == "alya.pmx"
+                        and stored.get("character") == "alya"
+                        and stored.get("pmx_name") == "alya.pmx")
+        ok.append(character_ok)
+        print(f"  character by id: status={status} pmx={Path(stored.get('pmx', '')).name} -> "
+              f"{'OK' if character_ok else 'FAIL'}")
+
+        model_file.unlink()
+        refused = []
+        for payload in ({"character": "alya"}, {"character": "no-such"},
+                        {"character": "../alya"}):
+            status, _ = call("POST", "/api/projects/demo/export", payload)
+            refused.append(status == 400)
+        ok.append(all(refused))
+        print(f"  broken characters refused: {refused} -> "
+              f"{'OK' if all(refused) else 'FAIL'}")
+
+        # A blendshape head the dialog picked rides on the same record: an unknown
+        # name is refused, an empty one clears the choice.
+        incoming = project / "characters" / ".incoming"
+        incoming.mkdir(parents=True)
+        (incoming / "kazusa_head.glb").write_bytes(b"glb")
+        status, document = call("POST", "/api/projects/demo/export",
+                                {"face_head": "kazusa_head.glb"})
+        head_ok = (status == 200 and document.get("face_head_name") == "kazusa_head.glb"
+                   and manifest(project).get("export", {}).get("face_head", "")
+                   .endswith("kazusa_head.glb"))
+        ok.append(head_ok)
+        print(f"  face head stored: status={status} "
+              f"name={document.get('face_head_name')} -> {'OK' if head_ok else 'FAIL'}")
+
+        status, _ = call("POST", "/api/projects/demo/export", {"face_head": "nope.glb"})
+        unknown_head = status == 400
+        ok.append(unknown_head)
+        print(f"  unknown head refused: {status} -> {'OK' if unknown_head else 'FAIL'}")
+
+        status, document = call("POST", "/api/projects/demo/export", {"face_head": ""})
+        cleared = (status == 200 and not document.get("face_head_name")
+                   and manifest(project).get("export", {}).get("face_head") == "")
+        ok.append(cleared)
+        print(f"  empty head clears: status={status} -> {'OK' if cleared else 'FAIL'}")
+
         # Re-exporting must not need the motion chain again.
         status, _ = call("POST", "/api/jobs", {"project": "bare", "from": "export"})
         ok.append(status == 409)
@@ -246,6 +316,31 @@ def main() -> int:
         ok.append(status == 202 and skipped and started)
         print(f"  export-only job: status={status} stages={sorted(stages)} -> "
               f"{'OK' if status == 202 and skipped and started else 'FAIL'}")
+
+        # A blend job whose character lost its model file fails loudly instead of
+        # quietly delivering the recorded surface. The character's rig carries no
+        # ARKit/MMD shape keys, so no face stage is wanted and the job reaches the
+        # bundle step directly.
+        (project / "models" / "alya.pmx").write_bytes(b"pmx")
+        stored_mmd = call("POST", "/api/projects/demo/export",
+                          {"character": "alya", "mmd": True})[0] == 200
+        (project / "models" / "alya.pmx").unlink()
+        detail = {}
+        status, job = call("POST", "/api/jobs", {"project": "demo", "from": "blend"})
+        log = ""
+        if status == 202:
+            # The stubbed stages ahead of the blend step sleep five seconds each.
+            for _ in range(160):
+                time.sleep(0.25)
+                _, detail = call("GET", f"/api/jobs/{job['id']}")
+                log = detail.get("log") or ""
+                if detail.get("state") not in ("queued", "running"):
+                    break
+        loud = (stored_mmd and status == 202 and detail.get("state") == "failed"
+                and "model file is missing" in log)
+        ok.append(loud)
+        print(f"  blend job without the model: state={detail.get('state')} -> "
+              f"{'OK' if loud else 'FAIL'}")
     finally:
         server.terminate()
         server.wait(timeout=10)

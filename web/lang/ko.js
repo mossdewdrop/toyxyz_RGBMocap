@@ -202,6 +202,9 @@ window.RGB.I18n.register("ko", {
   "dialog.export.faceBlendHead": "표정 헤드",
   "dialog.export.faceBlendNoHead": "먼저 헤드 파일을 선택하세요",
   "dialog.export.faceBlendDone": "{head} 표정 프로젝트를 작성했습니다",
+  "dialog.export.faceHeadUploaded": "헤드 업로드됨: {name}",
+  "dialog.export.faceExpressions": "표정 {n}",
+  "dialog.export.faceHeadWholeBody": "이 표정 헤드는 전신 모델입니다. 캐릭터 조립에서 캐릭터로 가져오세요.",
 
   "dialog.export.profile": "BVH 프로필",
   "dialog.export.profileGeneric": "일반",

@@ -202,6 +202,9 @@ window.RGB.I18n.register("ja", {
   "dialog.export.faceBlendHead": "表情ヘッド",
   "dialog.export.faceBlendNoHead": "先にヘッドを選んでください",
   "dialog.export.faceBlendDone": "{head} の表情プロジェクトを書き出しました",
+  "dialog.export.faceHeadUploaded": "ヘッドをアップロードしました：{name}",
+  "dialog.export.faceExpressions": "表情 {n}",
+  "dialog.export.faceHeadWholeBody": "この表情ヘッドは全身モデルです。キャラクター組み立てでキャラクターとして読み込んでください。",
 
   "dialog.export.profile": "BVH プロファイル",
   "dialog.export.profileGeneric": "汎用",

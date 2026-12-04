@@ -40,6 +40,18 @@ std::string key(const std::string& name);
 // Head pose channels the mapping cannot express, by name.
 const std::vector<std::string>& pose_channels();
 
+// The MMD morph aliases: the Japanese morph names a PMX ships, and the ARKit weights that
+// drive each. A pair takes the larger of the two, so a one-sided blink still shows.
+// vmd_export writes its VMD morph keys from this, and face_arkit_export --mmd-morphs fills
+// a PMX rig's own vocabulary from it, so both sinks share one table.
+struct MmdMorph {
+    const char* morph;   // the PMX morph name
+    const char* first;   // an ARKit weight name
+    const char* second;  // the pair's other side, or nullptr
+};
+
+const std::vector<MmdMorph>& mmd_morphs();
+
 // `values` is frames * 24, channels in `face::names()` order. Returns frames * weights().size(),
 // clamped to 0..1, in `weights()` order.
 std::vector<float> compute(const std::vector<float>& values, int64_t frames);

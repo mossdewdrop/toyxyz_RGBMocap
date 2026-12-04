@@ -1292,7 +1292,14 @@
     const seconds = ((Date.now() - state.jobStartedAt) / 1000).toFixed(1);
     if (state_ === "finished") shell.setStatus("footer.jobDone", "ok", {seconds});
     else if (state_ === "cancelled") shell.setStatus("footer.jobFailed", "bad", {message: "cancelled"});
-    else shell.setStatus("footer.jobFailed", "bad", {message: shell.state.lastTail || state_});
+    else {
+      const tail = shell.state.lastTail || "";
+      // The Blender stage fails with the script's own English line; the whole-body head
+      // refusal is worth naming in the user's language.
+      const message = tail.indexOf("whole-body model") >= 0
+        ? t("dialog.export.faceHeadWholeBody") : tail;
+      shell.setStatus("footer.jobFailed", "bad", {message: message || state_});
+    }
     await refreshProject();
     // A job that rewrote the motion leaves the on-screen character's take answering the old
     // one: its pose would drift from the body until the next play. Rebuild it now.
@@ -1578,6 +1585,39 @@
         blendButton.addEventListener("click", () => exportFaceBlend(headPick));
         blendRow.append(headPick, blendButton);
         row("dialog.export.faceBlendHead", blendRow);
+        // The head for the main export uploads the moment it is picked, so the export button
+        // only waits for the promise; a refusal (a name the server rejects) shows here while
+        // the dialog is still open. The name the server stored feeds `face_head` in body.read.
+        let headUploadName = "";
+        headPick.addEventListener("change", () => {
+          const picked = headPick.files && headPick.files[0];
+          if (!picked) {
+            headUploadName = "";
+            delete body.headUpload;
+            return;
+          }
+          const target = `${api.projectPath(project.id)}/characters?name=${encodeURIComponent(picked.name)}`;
+          body.headUpload = (async () => {
+            try {
+              const reply = await fetch(target, {method: "POST", body: picked});
+              if (!reply.ok) {
+                const text = (await reply.text()).trim();
+                let message = text;
+                try {
+                  message = JSON.parse(text).error || text;
+                } catch (problem) { /* a plain-text refusal is already the message */ }
+                throw new Error(message || `upload failed (${reply.status})`);
+              }
+              const answer = await reply.json();
+              headUploadName = (answer && answer.name) || picked.name;
+              vmdStatus.textContent = t("dialog.export.faceHeadUploaded", {name: headUploadName});
+            } catch (problem) {
+              headUploadName = "";
+              vmdStatus.textContent = api.localize(problem);
+              throw problem;
+            }
+          })();
+        });
         const vmdStatus = document.createElement("span");
         vmdStatus.className = "panel-note";
         vmdStatus.id = "export-vmd-status";
@@ -1604,6 +1644,8 @@
             option.value = model.name;
             option.textContent = model.character ? `${model.name} · ${model.character}`
                                                  : model.name;
+            if (model.faces > 0)
+              option.textContent += ` · ${t("dialog.export.faceExpressions", {n: model.faces})}`;
             if (model.kind) modelKinds[model.name] = model.kind;
             if (model.character) modelCharacters[model.name] = model.character;
             pmx.appendChild(option);
@@ -1651,6 +1693,9 @@
           cameraSource.disabled = poseOnly;
           cameraMove.disabled = poseOnly;
           useMmd.disabled = choice !== "blend";
+          // The face head only rides along on a Blender project; the separate face-project
+          // button next to it stays usable in every format.
+          headPick.disabled = choice !== "blend";
           // The model only matters to the two character-carrying formats: the VMD itself (PMX
           // models only), and a Blender project that swaps the recorded body for the character.
           if (choice === "vmd") {
@@ -1689,7 +1734,8 @@
                             camera_move: Number(cameraMove.value),
                             mmd: useMmd.checked, model: pmx.value, name: name.value,
                             root_motion: rootMotion.value,
-                            character: modelCharacters[pmx.value] || ""});
+                            character: modelCharacters[pmx.value] || "",
+                            face_head: headUploadName});
         api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
           profile.value = settings.profile || "generic";
           tpose.checked = Boolean(settings.tpose);
@@ -1717,8 +1763,17 @@
       },
       buttons: [
         {labelKey: "dialog.cancel"},
-        {labelKey: "dialog.export.run", primary: true, onClick: (dialog) => {
+        {labelKey: "dialog.export.run", primary: true, onClick: async (dialog) => {
           const body = dialog.body;
+          // A face head picked moments ago may still be in flight; a failed upload keeps the
+          // dialog open — its status line already says what went wrong.
+          if (body && body.headUpload) {
+            try {
+              await body.headUpload;
+            } catch (problem) {
+              return;
+            }
+          }
           const values = body && typeof body.read === "function" ? body.read() : null;
           dialog.close();
           runExport(project.id, values).catch((problem) => {
@@ -1746,7 +1801,9 @@
                      camera_source: settings.camera_source === "scene" ? "scene" : "source",
                      camera_move: Number.isFinite(Number(settings.camera_move))
                        ? Number(settings.camera_move) : 100,
-                     mmd: Boolean(settings.mmd), model: settings.model || "", format};
+                     mmd: Boolean(settings.mmd), model: settings.model || "",
+                     character: settings.character || "",
+                     face_head: settings.face_head || "", format};
     if (settings.name) payload.name = settings.name;
     await api.post(`${api.projectPath(id)}/export`, payload);
     if (format === "vmd") {

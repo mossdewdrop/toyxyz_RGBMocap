@@ -202,6 +202,9 @@ window.RGB.I18n.register("de", {
   "dialog.export.faceBlendHead": "Gesichtskopf",
   "dialog.export.faceBlendNoHead": "Zuerst eine Kopfdatei wählen",
   "dialog.export.faceBlendDone": "Gesichtsprojekt für {head} geschrieben",
+  "dialog.export.faceHeadUploaded": "Kopf hochgeladen: {name}",
+  "dialog.export.faceExpressions": "{n} Ausdrücke",
+  "dialog.export.faceHeadWholeBody": "Dieser Gesichtskopf ist ein Ganzkörper-Modell – importiere ihn stattdessen in der Charakter-Assemblierung als Charakter.",
 
   "dialog.export.profile": "BVH-Profil",
   "dialog.export.profileGeneric": "Allgemein",

@@ -31,11 +31,14 @@
 
 #include "../src/artifacts.h"
 #include "../src/blender.h"
+#include "../src/face_arkit.h"
 #include "../src/json.h"
 #include "../src/platform.h"
 #include "../src/progress.h"
 #include "../src/project.h"
 #include "../src/smpl.h"
+
+#include <set>
 
 namespace fs = std::filesystem;
 using jsonlite::Value;
@@ -172,6 +175,9 @@ struct Actor {
     std::string character_file;
     std::string character_kind;
     std::string character_take;
+    // The face track is the active person's: the cast marks who it belongs to, and a
+    // one-take bundle is always that person.
+    bool face = true;
 };
 
 bool parse_color(const std::string& text, std::array<double, 3>& out) {
@@ -220,6 +226,8 @@ bool read_cast(const std::string& path, std::vector<Actor>& actors, std::string&
             return false;
         }
         actor.prediction = prediction->text();
+        if (const Value* primary = entry.find("face"))
+            if (primary->is_bool()) actor.face = primary->boolean();
         actors.push_back(std::move(actor));
     }
     return true;
@@ -449,6 +457,12 @@ int main(int argc, char** argv) {
     const std::string character_model = option(argc, argv, "--character");
     const std::string character_dir = option(argc, argv, "--character-dir");
     const std::string character_name = option(argc, argv, "--character-name");
+    // A blendshape head staged beside the body, so the project shows expressions: a `.glb`/`.vrm`
+    // speaking the ARKit set, or an `.fbx` doing the same in another skin.
+    const std::string face_head = option(argc, argv, "--face-head");
+    // The character slot map's head bone, read when the character is staged; a head without
+    // a character falls back to the body rig's own head inside the scene builder.
+    std::string head_bone;
     // The body and the camera must stand in one world. The take's own placed camera travels
     // beside the delivered BVH, which follows the export's origin setting, so the body is moved
     // with it; a shared scene camera is the cast's own world and the actors stay unshifted in it.
@@ -642,6 +656,39 @@ int main(int argc, char** argv) {
             if (!copy_file_bytes(character_model, staging / bundled_model, error))
                 return fail(error);
             std::string kind = (ext == ".pmx" || ext == ".pmd") ? "pmx" : ext.substr(1);
+            // A PMX names its textures relative to itself and mmd_tools searches the model's
+            // folder for them, so the folder's textures travel beside the staged model.
+            const fs::path textures = one / "textures";
+            if (fs::is_directory(textures, code)) {
+                std::error_code texture_code;
+                for (const auto& item :
+                     fs::recursive_directory_iterator(textures, texture_code)) {
+                    if (texture_code) break;
+                    if (!item.is_regular_file(texture_code)) continue;
+                    const fs::path relative =
+                        fs::relative(item.path(), textures, texture_code);
+                    if (relative.empty()) continue;
+                    fs::create_directories((staging / "textures" / relative).parent_path(),
+                                           texture_code);
+                    fs::copy_file(item.path(), staging / "textures" / relative,
+                                  fs::copy_options::overwrite_existing, texture_code);
+                }
+                if (texture_code) return fail("cannot copy the character's textures");
+            }
+            // The bone a staged head mounts on: the slot map's head, which the scene builder
+            // parents the head model to so it travels with the body.
+            if (!face_head.empty() && head_bone.empty()) {
+                bool mapped = false;
+                Value slots;
+                std::string map_error;
+                if (project::read_json((one / "map.json").generic_string(), mapped, slots,
+                                       map_error) &&
+                    mapped && slots.is_object()) {
+                    if (const Value* body = slots.find("body"))
+                        if (const Value* head = body->find("Head"))
+                            if (head->is_string()) head_bone = head->text();
+                }
+            }
             // `--rig` is the character folder: the descriptor is read from rig.json and
             // rig.bin inside it.
             std::vector<std::string> retarget{"--source",
@@ -781,6 +828,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    // -- the blendshape head, when one was staged ------------------------------
+    if (!face_head.empty()) {
+        std::string ext = fs::path(face_head).extension().generic_string();
+        for (char& letter : ext)
+            letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+        // A PMX is a body, not a head: it has no blendshapes to key and carries a rig the
+        // character assembly is for. Refusing here fails the export before Blender runs.
+        if (ext == ".pmx" || ext == ".pmd")
+            return fail("a PMX is assembled as a character, not staged as a face head: " +
+                        face_head);
+        if (ext != ".glb" && ext != ".gltf" && ext != ".vrm" && ext != ".fbx")
+            return fail("that head is not a glb, gltf, vrm or fbx file: " + face_head);
+        std::string head_error;
+        if (!copy_file_bytes(face_head, staging / ("face_head" + ext), head_error))
+            return fail(head_error);
+    }
+
     // -- facial expression track, when the face stage ran ---------------------
     std::string face_arkit_file;
     {
@@ -791,13 +855,74 @@ int main(int argc, char** argv) {
         const fs::path arkit_tool = fs::path(engine_text) / platform::exe("face_arkit_export");
         if (fs::is_regular_file(face_params, face_code) &&
             fs::is_regular_file(arkit_tool, face_code)) {
+            // The track is written in the body's own language. An MMD character speaks
+            // Japanese morph names — the rig record gathered them at import, and the MMD
+            // aliases let each take its ARKit sources — with the canonical set added so a
+            // staged head's ARKit names find columns too. A VRM/GLB character names its
+            // own blendshapes; the head narrows to what it can show. Anything else keeps
+            // the canonical 52.
+            std::vector<std::string> face_args{"--face", face_params.generic_string(),
+                                               "--out", staged_arkit.generic_string()};
+            std::string vocabulary_kind;
+            for (const Actor& actor : actors)
+                if (!actor.character_kind.empty()) {
+                    vocabulary_kind = actor.character_kind;
+                    break;
+                }
+            if (vocabulary_kind == "pmx" && !character_dir.empty()) {
+                bool stored = false;
+                Value rig;
+                std::string rig_error;
+                std::set<std::string> names;
+                for (const std::string& name : face_arkit::canonical())
+                    names.insert(name);
+                if (project::read_json((fs::path(character_dir) / "rig.json").generic_string(),
+                                       stored, rig, rig_error) &&
+                    stored && rig.is_object()) {
+                    if (const Value* meshes = rig.find("meshes"))
+                        for (const Value& mesh : meshes->items()) {
+                            if (!mesh.is_object()) continue;
+                            const Value* keys = mesh.find("shape_keys");
+                            if (keys == nullptr) continue;
+                            for (const Value& key : keys->items())
+                                if (key.is_string()) names.insert(key.text());
+                        }
+                }
+                if (names.size() > face_arkit::canonical().size()) {
+                    Value list = Value::array();
+                    for (const std::string& name : names) list.push(Value(name));
+                    const fs::path names_file = staging / "face_names.json";
+                    std::ofstream out(names_file, std::ios::binary);
+                    out << list.dump();
+                    face_args.push_back("--names");
+                    face_args.push_back(names_file.generic_string());
+                    face_args.push_back("--mmd-morphs");
+                }
+            } else if ((vocabulary_kind == "glb" || vocabulary_kind == "vrm" ||
+                        vocabulary_kind == "gltf")) {
+                for (const Actor& actor : actors) {
+                    if (actor.character_kind != vocabulary_kind) continue;
+                    const fs::path bundled = staging / actor.character_file;
+                    if (!fs::is_regular_file(bundled, face_code)) continue;
+                    face_args.push_back("--glb");
+                    face_args.push_back(bundled.generic_string());
+                    break;
+                }
+            }
             int face_status = 1;
             std::string face_error;
-            std::vector<std::string> face_args{"--input", face_params.generic_string(),
-                                               "--out", staged_arkit.generic_string()};
             if (run_child(arkit_tool.generic_string(), face_args, {}, face_status, face_error) &&
                 face_status == 0 && fs::is_regular_file(staged_arkit, face_code)) {
                 face_arkit_file = "face_arkit.json";
+            } else if (!existing_arkit.empty() &&
+                       fs::is_regular_file(existing_arkit, face_code)) {
+                // A track this run cannot produce falls back to the project's last one: a
+                // re-export without a fresh face solve still carries expressions.
+                std::string copy_error;
+                if (copy_file_bytes(existing_arkit, staged_arkit, copy_error))
+                    face_arkit_file = "face_arkit.json";
+            } else {
+                std::fprintf(stderr, "bundle: the expression track did not stage\n");
             }
         } else if (fs::is_regular_file(existing_arkit, face_code)) {
             std::string copy_err;
@@ -820,6 +945,18 @@ int main(int argc, char** argv) {
         job.set("video_offset", Value(int64_t{take_begin}));
         job.set("camera_track", bake_camera ? Value("camera.npy") : Value());
         if (!face_arkit_file.empty()) job.set("face_arkit", Value(face_arkit_file));
+        if (fs::is_regular_file(staging / "face_head.glb", code) ||
+            fs::is_regular_file(staging / "face_head.vrm", code) ||
+            fs::is_regular_file(staging / "face_head.gltf", code) ||
+            fs::is_regular_file(staging / "face_head.fbx", code)) {
+            std::string ext = fs::path(face_head).extension().generic_string();
+            for (char& letter : ext)
+                letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+            Value head = Value::object();
+            head.set("file", Value("face_head" + ext));
+            head.set("kind", Value(ext.substr(1)));
+            job.set("face_head", std::move(head));
+        }
         job.set("camera_mode",
                 Value(!scene_camera_text.empty()
                           ? "Stored FlowHMR camera; shared scene placement"
@@ -839,6 +976,9 @@ int main(int argc, char** argv) {
             entry.set("fbx", Value(with_mesh ? actor.body : actor.fbx));
             entry.set("first", Value(int64_t{0}));
             entry.set("end", Value(int64_t{frames}));
+            entry.set("face", Value(actor.face));
+            if (!head_bone.empty() && !actor.character_take.empty())
+                entry.set("head_bone", Value(head_bone));
             if (!actor.character_take.empty()) {
                 Value character = Value::object();
                 character.set("file", Value(actor.character_file));

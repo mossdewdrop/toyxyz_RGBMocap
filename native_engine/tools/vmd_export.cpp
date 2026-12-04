@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../src/artifacts.h"
+#include "../src/face_arkit.h"
 #include "../src/face_params.h"
 #include "../src/mixamo.h"
 #include "../src/json.h"
@@ -890,18 +891,29 @@ int main(int argc, char** argv) {
             return 1;
         }
         struct MorphMap {
-            const char* morph;
+            std::string morph;
             int first;      // channel index; a second when the morph is a side pair
             int second;
         };
-        // まばたき is the blink, the vowels are the mouth shapes MMD animates, ジト目 narrows
-        // the eyes, 笑い raises the cheeks, びっくり lifts the brows. A side pair takes the
-        // larger of the two, so a one-sided blink still shows.
-        const MorphMap mapping[] = {
-            {"まばたき", 3, 4},  {"あ", 0, -1},        {"い", 13, -1},
-            {"う", 14, -1},      {"左嘴角上", 11, -1}, {"右嘴角上", 12, -1},
-            {"ジト目", 5, 6},    {"笑い", 17, 18},     {"びっくり", 7, 8},
-        };
+        // The MMD morph names and their ARKit sources are one shared table (face_arkit), the
+        // same one the PMX vocabulary path reads. Each source is resolved to the face channel
+        // its ARKit weight reads; where both sides read one channel the pair is the same value
+        // twice, so the max below still picks it.
+        std::vector<MorphMap> mapping;
+        for (const face_arkit::MmdMorph& entry : face_arkit::mmd_morphs()) {
+            MorphMap map{entry.morph, -1, -1};
+            for (const char* source : {entry.first, entry.second}) {
+                if (source == nullptr) continue;
+                for (const face_arkit::Weight& weight : face_arkit::weights())
+                    if (std::strcmp(weight.name, source) == 0) {
+                        if (map.first < 0) map.first = weight.channel;
+                        else if (weight.channel != map.first) map.second = weight.channel;
+                        break;
+                    }
+            }
+            if (map.first < 0) continue;
+            mapping.push_back(std::move(map));
+        }
         const int64_t count = static_cast<int64_t>(face::names().size());
         const int64_t frames = values->shape.empty() ? 0 : values->shape[0];
         std::vector<std::string> known;
@@ -950,7 +962,7 @@ int main(int argc, char** argv) {
         }
         std::printf("faces: %lld frames, %d morph keys over %d morphs (%d not in this model)",
                     static_cast<long long>(frames), written,
-                    static_cast<int>(sizeof(mapping) / sizeof(mapping[0])) - skipped, skipped);
+                    static_cast<int>(mapping.size()) - skipped, skipped);
         std::printf("\n");
     }
 

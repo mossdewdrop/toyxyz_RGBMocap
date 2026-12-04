@@ -202,6 +202,9 @@ window.RGB.I18n.register("it", {
   "dialog.export.faceBlendHead": "Testa del volto",
   "dialog.export.faceBlendNoHead": "Scegli prima un file di testa",
   "dialog.export.faceBlendDone": "Progetto volto scritto per {head}",
+  "dialog.export.faceHeadUploaded": "Testa caricata: {name}",
+  "dialog.export.faceExpressions": "{n} espressioni",
+  "dialog.export.faceHeadWholeBody": "Questa testa facciale è un modello corpo intero: importala come personaggio nell'assemblaggio dei personaggi.",
 
   "dialog.export.profile": "Profilo BVH",
   "dialog.export.profileGeneric": "Generico",

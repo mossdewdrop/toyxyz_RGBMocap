@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 
 def progress(current, total, message):
@@ -113,6 +113,17 @@ def apply_face_arkit(meshes, arkit_path, frame_offset):
     return total_keyed
 
 
+def purge_gltf_helper():
+    """Blender 5.3's glTF importer leaves a hidden bone-shape "Icosphere" in its own
+    "glTF_not_exported" collection; drop both, so no deliverable carries the ball."""
+    for collection in list(bpy.data.collections):
+        if collection.name != 'glTF_not_exported':
+            continue
+        for item in list(collection.objects):
+            bpy.data.objects.remove(item, do_unlink=True)
+        bpy.data.collections.remove(collection)
+
+
 def import_character(actor, first, end, group):
     """The imported character (PMX/VRM/GLB/FBX): its own mesh and rig, driven by the retargeted take.
 
@@ -142,6 +153,7 @@ def import_character(actor, first, end, group):
                                        log_level='ERROR', rename_bones=False)
     elif suffix in ('.vrm', '.glb', '.gltf'):
         bpy.ops.import_scene.gltf(filepath=str(model_path))
+        purge_gltf_helper()
     elif suffix == '.fbx':
         bpy.ops.import_scene.fbx(filepath=str(model_path),
                                  automatic_bone_orientation=False, use_prepost_rot=True,
@@ -258,11 +270,223 @@ def import_character(actor, first, end, group):
             old_group.objects.unlink(item)
         group.objects.link(item)
     face_keyed = 0
-    if job.get('face_arkit'):
+    if job.get('face_arkit') and actor.get('face', True):
         face_keyed = apply_face_arkit(character, folder / job['face_arkit'], first + start)
     print('@@CHARACTER', info.get('name', ''), 'kind', suffix, 'bones', len(names),
           'keys', keyed, 'face_keys', face_keyed, flush=True)
     return model, face_keyed
+
+
+HEAD_HINTS = ('Head', 'head', '頭', 'J_Bip_C_Head', 'mixamorig:Head', 'Head_M', 'head_')
+WHOLE_BODY_WORDS = ('hips', 'pelvis', 'spine', 'leg', 'thigh', 'shin', 'foot', 'toe',
+                    'shoulder', 'clavicle', 'arm', 'hand', 'chest')
+
+
+def head_bone_of(arm):
+    """The head bone of a rig, by the hints every face rig speaks."""
+    if arm is None or arm.type != 'ARMATURE':
+        return None
+    bones = arm.pose.bones
+    for hint in HEAD_HINTS:
+        for bone in bones:
+            if bone.name == hint:
+                return bone
+    for hint in HEAD_HINTS:
+        for bone in bones:
+            if bone.name.startswith(hint):
+                return bone
+    return None
+
+
+def import_face_head(arm, group, face_offset, head_bone_hint):
+    """The staged blendshape head: imported, keyed, and mounted on the body's head bone.
+
+    The head rides an Empty that is bone-parented to the head, so playback carries it and
+    the user can still drag the Empty to fine-tune; the heuristic placement below is only a
+    first guess (its forward in particular may need a 180-degree turn). The head's own
+    rig — a VRM carries one — is deleted: its bones name the head for the placement and do
+    nothing once the mount is placed, and shape keys live on the mesh, not the rig.
+    """
+    info = job.get('face_head') or {}
+    path = folder / info['file']
+    suffix = path.suffix.lower()
+    if suffix == '.pmx':
+        raise ValueError('a PMX is assembled as a character, not staged as a face head')
+    before = set(scene.objects)
+    if suffix in ('.vrm', '.glb', '.gltf'):
+        bpy.ops.import_scene.gltf(filepath=str(path))
+        purge_gltf_helper()
+    elif suffix == '.fbx':
+        bpy.ops.import_scene.fbx(filepath=str(path),
+                                 automatic_bone_orientation=False, use_prepost_rot=True,
+                                 ignore_leaf_bones=True)
+    else:
+        raise ValueError('Unsupported face head format: ' + suffix)
+    head_objects = list(set(scene.objects) - before)
+    head_arms = [item for item in head_objects if item.type == 'ARMATURE']
+    meshes = [item for item in head_objects if item.type == 'MESH']
+    keyed_meshes = [item for item in meshes if item.data.shape_keys]
+
+    # A whole-body model staged as a head gives the project two bodies; the character
+    # assembly is where such a model goes. A rig with spine, hips or limb bones says body,
+    # and so does a model where most meshes carry no expression shapes at all.
+    body_bones = 0
+    for skeleton in head_arms:
+        for bone in skeleton.data.bones:
+            lowered = bone.name.lower()
+            if any(word in lowered for word in WHOLE_BODY_WORDS):
+                body_bones += 1
+    if body_bones > 0 or (meshes and len(keyed_meshes) <= len(meshes) * 0.6):
+        for item in head_objects:
+            bpy.data.objects.remove(item, do_unlink=True)
+        raise ValueError('this face head is a whole-body model; import it as a character '
+                         'instead')
+
+    body_head = None
+    if head_bone_hint and head_bone_hint in arm.pose.bones:
+        body_head = arm.pose.bones[head_bone_hint]
+    if body_head is None:
+        body_head = head_bone_of(arm)
+
+    # Scale and placement, world space, before the head's own rig is removed.
+    bpy.context.view_layer.update()
+    head_joint = None
+    head_up = None
+    head_forward = None
+    skeleton = head_arms[0] if head_arms else None
+    model_head = head_bone_of(skeleton)
+    if model_head is not None and skeleton is not None:
+        head_joint = skeleton.matrix_world @ model_head.bone.head_local
+        head_up = (skeleton.matrix_world.to_3x3() @
+                   (model_head.bone.tail_local - model_head.bone.head_local)).normalized()
+    shoulder_positions = []
+    for skeleton_bone in (skeleton.pose.bones if skeleton is not None else []):
+        lowered = skeleton_bone.name.lower()
+        if 'shoulder' in lowered or 'clavicle' in lowered:
+            shoulder_positions.append(
+                skeleton.matrix_world @ skeleton_bone.bone.head_local)
+    if len(shoulder_positions) >= 2 and head_up is not None:
+        line = shoulder_positions[0] - shoulder_positions[1]
+        head_forward = line.cross(head_up).normalized()
+    else:
+        # glTF and FBX both land a forward-facing model along Blender's -Y.
+        head_forward = Vector((0.0, -1.0, 0.0))
+
+    body_up = ((arm.matrix_world.to_3x3() @
+                (body_head.bone.tail_local - body_head.bone.head_local)).normalized()
+               if body_head is not None else Vector((0.0, 0.0, 1.0)))
+    body_joint = (arm.matrix_world @ body_head.bone.head_local
+                  if body_head is not None else Vector((0.0, 0.0, 0.0)))
+    body_forward = None
+    body_shoulders = []
+    for bone in arm.pose.bones:
+        lowered = bone.name.lower()
+        if 'shoulder' in lowered or 'clavicle' in lowered:
+            body_shoulders.append(arm.matrix_world @ bone.bone.head_local)
+    if len(body_shoulders) >= 2 and body_up.length > 1e-6:
+        line = body_shoulders[0] - body_shoulders[1]
+        candidate = line.cross(body_up)
+        if candidate.length > 1e-6:
+            body_forward = candidate.normalized()
+    if body_forward is None:
+        body_forward = Vector((0.0, 1.0, 0.0))
+
+    scale = 1.0
+    if model_head is not None and body_head is not None:
+        body_length = (body_head.bone.head_local - body_head.bone.tail_local).length
+        model_length = (model_head.bone.head_local - model_head.bone.tail_local).length
+        if model_length > 1e-9 and body_length > 1e-9:
+            scale = body_length / model_length
+    elif keyed_meshes:
+        # No head bone to measure: the keyed meshes' height stands in for the head size.
+        low = Vector((float('inf'),) * 3)
+        high = Vector((float('-inf'),) * 3)
+        for item in keyed_meshes:
+            for corner in item.bound_box:
+                world = item.matrix_world @ Vector(corner)
+                low = Vector(map(min, low, world))
+                high = Vector(map(max, high, world))
+        height = max(high.z - low.z, 1e-6)
+        scale = ((body_head.bone.head_local - body_head.bone.tail_local).length
+                 if body_head is not None else 0.12) / height
+
+    # The mount: the head's own frame (forward, up) is carried onto the body's, and the
+    # head joint onto the body's. With no joints measured, the centre of the keyed meshes
+    # sits on the head bone's midpoint.
+    def frame_basis(up, forward):
+        back = -forward
+        right = back.cross(up)
+        if right.length < 1e-6:
+            return None
+        right.normalize()
+        return Matrix((right, back, up)).transposed().to_4x4()
+
+    if head_up is None or head_up.length < 1e-6:
+        head_up = Vector((0.0, 0.0, 1.0))
+    head_basis = frame_basis(head_up, head_forward)
+    body_basis = frame_basis(body_up, body_forward)
+    if head_basis is not None and body_basis is not None:
+        rotation = body_basis @ head_basis.inverted()
+    else:
+        rotation = body_forward.to_track_quat('-Y', 'Z').to_matrix().to_4x4()
+    if head_joint is not None:
+        placement = (Matrix.Translation(body_joint) @ rotation @ Matrix.Scale(scale, 4) @
+                     Matrix.Translation(-head_joint))
+    else:
+        centre = Vector((0.0, 0.0, 0.0))
+        for item in keyed_meshes:
+            centre += item.matrix_world.translation
+        centre /= max(len(keyed_meshes), 1)
+        seat = body_joint + body_up * 0.05
+        placement = (Matrix.Translation(seat) @ rotation @ Matrix.Scale(scale, 4) @
+                     Matrix.Translation(-centre))
+
+    # Removing an object invalidates every Python reference to it, so the loops below
+    # go by name: the armatures go away here, and everything left is looked up fresh.
+    head_names = [item.name for item in head_objects]
+    for skeleton in head_arms:
+        bpy.data.objects.remove(skeleton, do_unlink=True)
+    for item in meshes:
+        for modifier in list(item.modifiers):
+            if modifier.type == 'ARMATURE':
+                item.modifiers.remove(modifier)
+    bpy.context.view_layer.update()
+    for name in head_names:
+        item = scene.objects.get(name)
+        if item is not None:
+            item.matrix_world = placement @ item.matrix_world
+    bpy.context.view_layer.update()
+
+    mount = bpy.data.objects.new('Face head', None)
+    mount.empty_display_size = 0.05
+    bodies.objects.link(mount)
+    if body_head is not None:
+        mount.parent = arm
+        mount.parent_type = 'BONE'
+        mount.parent_bone = body_head.name
+        # Bone parenting evaluates the world matrix as
+        # arm.matrix_world @ pose @ rest^-1 @ parent_inverse @ basis, so an identity
+        # parent inverse leaves `basis` to place the mount for good.
+        mount.matrix_parent_inverse = Matrix.Identity(4)
+        special = arm.matrix_world @ arm.pose.bones[body_head.name].matrix @ \
+            arm.data.bones[body_head.name].matrix_local.inverted()
+        mount.matrix_basis = special.inverted() @ mount.matrix_world
+        bpy.context.view_layer.update()
+    for name in head_names:
+        item = scene.objects.get(name)
+        if item is None:
+            continue
+        item.parent = mount
+        item.matrix_parent_inverse = mount.matrix_world.inverted()
+        for old_group in list(item.users_collection):
+            old_group.objects.unlink(item)
+        group.objects.link(item)
+    keyed = 0
+    if job.get('face_arkit'):
+        keyed = apply_face_arkit(keyed_meshes, folder / job['face_arkit'], face_offset)
+    print('@@FACEHEAD', info.get('file', ''), 'meshes', len(meshes), 'face_keys', keyed,
+          flush=True)
+    return keyed, info.get('file', '')
 
 
 def move(obj, group):
@@ -299,14 +523,22 @@ def visibility(obj, first, end):
 
 rigs = collection('Reference skeletons') if shared else scene.collection
 bodies = collection('Animated bodies') if shared else scene.collection
+character_face = 0
+head_face = 0
+head_name = ''
 for index, actor in enumerate(actors):
     progress(index, len(actors), 'Building animated body: ' + actor['name'])
     first = int(actor.get('first', 0))
     end = int(actor.get('end', job['frames']))
     if actor.get('character'):
-        _, face_keyed = import_character(actor, first, end, bodies)
+        model, face_keyed = import_character(actor, first, end, bodies)
         if face_keyed > 0:
-            scene['RGBMoCap face'] = f'ARKit blendshapes keyed ({face_keyed} channels)'
+            character_face += face_keyed
+        if job.get('face_head'):
+            head_keyed, head_file = import_face_head(
+                model, bodies, first + start, actor.get('head_bone'))
+            head_face += head_keyed
+            head_name = head_file or head_name
         continue
     before = set(scene.objects)
     bpy.ops.import_scene.fbx(filepath=str(folder / actor['fbx']),
@@ -326,6 +558,11 @@ for index, actor in enumerate(actors):
     if not shared:
         arm.show_in_front = True
         arm.data.display_type = 'OCTAHEDRAL'
+    if job.get('face_head'):
+        head_keyed, head_file = import_face_head(
+            arm, bodies, first + start, actor.get('head_bone'))
+        head_face += head_keyed
+        head_name = head_file or head_name
     if not actor.get('geometry'):
         continue
     # The body is skinned to the armature it belongs to: the model's own per-vertex
@@ -458,6 +695,15 @@ background.frame_method = 'FIT'
 scene['RGBMoCap video start'] = start
 scene['RGBMoCap camera'] = job.get('camera_mode', 'Stored reference camera')
 scene['RGBMoCap video'] = 'Keep video.mp4 next to this Blender project'
+if character_face or head_face:
+    parts = []
+    if character_face:
+        parts.append(f'character {character_face} channels')
+    if head_face:
+        parts.append(f'face head {head_name} {head_face} channels')
+    scene['RGBMoCap face'] = 'ARKit blendshapes keyed: ' + ', '.join(parts)
+elif job.get('face_arkit'):
+    scene['RGBMoCap face'] = 'ARKit face track present; no shape keys matched'
 if job.get('mesh'):
     scene['RGBMoCap surface'] = 'SMPL-H body skinned to its rig (Armature modifier)'
 for actor in actors:

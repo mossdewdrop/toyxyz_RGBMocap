@@ -153,7 +153,7 @@ add_executable(place_motion tools/place_motion.cpp src/artifacts.cpp src/placeme
 # Portable Blender project: the clip, the animation and the camera, baked into a
 # `.blend` by Blender itself (the builder script installs beside this executable).
 add_executable(blend_bundle tools/blend_bundle.cpp src/artifacts.cpp src/project.cpp
-               src/blender.cpp src/smpl.cpp)
+               src/blender.cpp src/smpl.cpp src/face_arkit.cpp src/face_params.cpp)
 # Identity helpers: colour signatures and the tracker-to-person registry.
 add_executable(identity_probe tools/identity_probe.cpp src/artifacts.cpp src/identity.cpp
                src/image.cpp)
@@ -237,7 +237,7 @@ add_executable(retarget_rig tools/retarget_rig.cpp src/rig_map.cpp src/bvh.cpp
 add_executable(pmx_probe tools/pmx_probe.cpp src/pmx.cpp)
 add_executable(vmd_export tools/vmd_export.cpp src/pmx.cpp src/pmx_axes.cpp src/vmd_writer.cpp
                src/sjis.cpp src/mmd_map.cpp src/mixamo.cpp src/artifacts.cpp
-               src/face_params.cpp)
+               src/face_params.cpp src/face_arkit.cpp)
 # The neutral pose archive: axis-angle poses, root translation and the body shape.
 add_executable(npz_export tools/npz_export.cpp src/smpl.cpp src/artifacts.cpp)
 # The character's skinned mesh: rig.json + rig.bin into a glTF with a skin.
@@ -339,7 +339,8 @@ add_executable(image_probe tools/image_probe.cpp src/artifacts.cpp src/image.cpp
 add_executable(mocap_server src/server.cpp src/scene_floor.cpp src/project.cpp
                src/foot_records.cpp src/foot_contacts.cpp src/gpu.cpp src/vram.cpp
                src/artifacts.cpp src/services.cpp src/transcode.cpp src/placement.cpp
-               src/blender.cpp src/dotenv.cpp src/rig_map.cpp)
+               src/blender.cpp src/dotenv.cpp src/rig_map.cpp src/face_arkit.cpp
+               src/face_params.cpp)
 target_link_libraries(mocap_server PRIVATE video_reader)
 if(WIN32)
     target_link_libraries(mocap_server PRIVATE ws2_32 shell32)

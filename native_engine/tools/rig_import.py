@@ -264,6 +264,18 @@ def import_fbx(path: Path) -> None:
         fail("Blender could not import " + path.name)
 
 
+def import_glb(path: Path) -> None:
+    """glTF/GLB/VRM through Blender's own importer.
+
+    The importer turns the file's Y-up into Blender's Z-up and builds the armature,
+    vertex groups and (a VRM's) shape keys with the file's own names, which
+    collect_armatures and collect_meshes read the way they read an FBX import.
+    """
+    result = bpy.ops.import_scene.gltf(filepath=str(path))
+    if "FINISHED" not in result:
+        fail("Blender could not import " + path.name)
+
+
 # One MMD unit is eight centimetres — the scale the reference importer uses, and what
 # turns a 20-unit PMX into a 1.6 m character.
 MMD_UNIT = 0.08
@@ -386,8 +398,14 @@ def character_kind(path: Path, given: str) -> str:
         return "pmx"
     if header.startswith(b"Kaydara FBX Binary") or header.startswith(b"; FBX"):
         return "fbx"
+    # glTF and anything wearing it (.glb binary, .vrm which is a GLB) go through the one
+    # glTF importer; a .gltf is JSON text and has no magic, so the name decides.
+    if header.startswith(b"glTF"):
+        return "glb"
     if path.suffix.lower() == ".pmx":
         return "pmx"
+    if path.suffix.lower() in (".vrm", ".glb", ".gltf"):
+        return "glb"
     return given
 
 
@@ -481,6 +499,10 @@ def decided_scale(height: float, record: dict) -> tuple[float, str]:
     """
     if 0.05 <= height <= 20.0:
         return 1.0, "measures %.3f m" % height
+    if height <= 0.0:
+        # A rig whose rest bones span no height — a face head's single head bone, say —
+        # says nothing about units; take the file as it arrived.
+        return 1.0, "height cannot be measured (%.4f m)" % height
     factor = 10.0 ** int(round(math.log10(1.7 / height)))
     note = "measured %.4f m" % height
     if record.get("models_at_100", 0):
@@ -555,8 +577,12 @@ def spread_of(values: list[float]) -> float:
 
 def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) -> list[dict]:
     records = []
-    for obj in sorted([item for item in bpy.data.objects if item.type == "MESH"],
-                      key=lambda item: item.name):
+    # Blender 5.3's glTF importer adds a hidden "Icosphere" (bone-shape display) into its
+    # own "glTF_not_exported" collection; it is not part of the model.
+    meshes = [item for item in bpy.data.objects if item.type == "MESH"
+              and all(collection.name != "glTF_not_exported"
+                      for collection in item.users_collection)]
+    for obj in sorted(meshes, key=lambda item: item.name):
         matrix = world_matrix(obj)
         mesh = obj.data
         # Vertices are split by (vertex, uv). Blender keeps texture coordinates per face corner,
@@ -709,6 +735,8 @@ def main() -> int:
         import_pmx(source)
     elif kind == "fbx":
         import_fbx(source)
+    elif kind == "glb":
+        import_glb(source)
     else:
         fail("no importer for character kind " + kind)
     armatures = collect_armatures()
@@ -752,8 +780,9 @@ def main() -> int:
         "units": "m",
         "up": "z",
         "blender": bpy.app.version_string,
-        "import": {"global_scale": 1.0, "use_prepost_rot": True,
-                   "ignore_leaf_bones": True, "automatic_bone_orientation": False},
+        "import": ({"global_scale": 1.0, "use_prepost_rot": True,
+                    "ignore_leaf_bones": True, "automatic_bone_orientation": False}
+                   if kind == "fbx" else {"importer": "blender gltf"}),
         # What the file said about its units and what was done about it: a character
         # that arrives a hundred times too small is a unit label that lied, and the
         # correction belongs in the record rather than in a silent multiplication.

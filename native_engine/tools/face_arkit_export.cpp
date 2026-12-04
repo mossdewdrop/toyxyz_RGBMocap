@@ -1,14 +1,16 @@
 // The face stage's channels as ARKit blendshape weights, for a blendshape head.
 //
 // usage: face_arkit_export --face face_params.npz [--glb head.glb|head.vrm]
-//                          [--names list.json] [--out face_arkit.json]
+//                          [--names list.json] [--mmd-morphs] [--out face_arkit.json]
 //
 // The document names the whole ARKit vocabulary (a `.vrm` works as the head: it is a GLB), and
 // `--names` replaces it with a target rig's own list — any count, either spelling of a side — so a
 // rig that ships 52, 57 or a hundred weights is driven by the keys it actually has. The head is
 // read for its blendshape names (`mesh.extras.targetNames`), so a weight the model cannot show is
 // reported instead of written as if it existed. Head yaw, pitch and roll are a pose, not a
-// weight, and are reported separately.
+// weight, and are reported separately. A PMX rig speaks MMD's Japanese morph names, which no
+// ARKit weight matches: `--mmd-morphs` fills such a name from the aliases in face_arkit — the
+// ARKit weights that drive the morph, a side pair as the larger of the two.
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -127,10 +129,13 @@ int main(int argc, char** argv) {
     const std::string names_path = option(argc, argv, "--names");
     const std::string coverage_path = option(argc, argv, "--coverage");
     const std::string out_path = option(argc, argv, "--out");
+    bool mmd_morphs = false;
+    for (int index = 1; index < argc; ++index)
+        if (std::strcmp(argv[index], "--mmd-morphs") == 0) mmd_morphs = true;
     if (face_path.empty()) {
         std::fprintf(stderr,
                      "usage: face_arkit_export --face <face_params.npz> [--glb <head.glb|head.vrm>] "
-                     "[--names <list.json|list.txt>] [--coverage <coverage.json>] "
+                     "[--names <list.json|list.txt>] [--mmd-morphs] [--coverage <coverage.json>] "
                      "[--out <face_arkit.json>]\n");
         return 2;
     }
@@ -219,12 +224,37 @@ int main(int argc, char** argv) {
                 break;
             }
 
+    // An MMD alias fills a name the ARKit mapping cannot: the sources resolve to the driven
+    // weights to take the larger of, and a name no alias matches stays at zero.
+    std::vector<int> mmd_first(output_names.size(), -1);
+    std::vector<int> mmd_second(output_names.size(), -1);
+    if (mmd_morphs) {
+        for (size_t slot = 0; slot < output_names.size(); ++slot) {
+            if (source[slot] >= 0) continue;
+            const std::string wanted = face_arkit::key(output_names[slot]);
+            for (const face_arkit::MmdMorph& morph : face_arkit::mmd_morphs()) {
+                if (face_arkit::key(morph.morph) != wanted) continue;
+                for (size_t index = 0; index < face_arkit::weights().size(); ++index) {
+                    const char* name = face_arkit::weights()[index].name;
+                    if (std::strcmp(name, morph.first) == 0 && mmd_first[slot] < 0)
+                        mmd_first[slot] = static_cast<int>(index);
+                    if (morph.second != nullptr && std::strcmp(name, morph.second) == 0 &&
+                        mmd_second[slot] < 0)
+                        mmd_second[slot] = static_cast<int>(index);
+                }
+                break;
+            }
+        }
+    }
+
     const std::vector<float> weights = face_arkit::compute(channels, frames);
-    const size_t driven = static_cast<size_t>(
-        std::count_if(source.begin(), source.end(), [](int index) { return index >= 0; }));
-    std::printf("frames=%lld fps=%.3f weights=%zu driven=%zu pose_channels=%zu\n",
-                static_cast<long long>(frames), fps, output_names.size(), driven,
-                face_arkit::pose_channels().size());
+    const size_t driven = static_cast<size_t>(std::count_if(
+        source.begin(), source.end(), [](int index) { return index >= 0; }));
+    const size_t aliased = static_cast<size_t>(std::count_if(
+        mmd_first.begin(), mmd_first.end(), [](int index) { return index >= 0; }));
+    std::printf("frames=%lld fps=%.3f weights=%zu driven=%zu mmd=%zu pose_channels=%zu\n",
+                static_cast<long long>(frames), fps, output_names.size(), driven + aliased,
+                aliased, face_arkit::pose_channels().size());
     if (out_path.empty()) return 0;
 
     Value document = Value::object();
@@ -238,15 +268,23 @@ int main(int argc, char** argv) {
     for (const std::string& name : face_arkit::pose_channels()) pose.push(Value(name));
     document.set("pose", std::move(pose));
     Value rows = Value::array();
+    const size_t table = face_arkit::weights().size();
     for (int64_t frame = 0; frame < frames; ++frame) {
         Value row = Value::array();
         for (size_t slot = 0; slot < output_names.size(); ++slot) {
-            const int index = source[slot];
-            row.push(Value(index < 0 ? 0.0
-                                     : static_cast<double>(
-                                           weights[static_cast<size_t>(frame) *
-                                                       face_arkit::weights().size() +
-                                                   static_cast<size_t>(index)])));
+            double value = 0.0;
+            if (mmd_first[slot] >= 0) {
+                value = weights[static_cast<size_t>(frame) * table +
+                                static_cast<size_t>(mmd_first[slot])];
+                if (mmd_second[slot] >= 0)
+                    value = std::max(value, static_cast<double>(
+                                                weights[static_cast<size_t>(frame) * table +
+                                                        static_cast<size_t>(mmd_second[slot])]));
+            } else if (source[slot] >= 0) {
+                value = weights[static_cast<size_t>(frame) * table +
+                                static_cast<size_t>(source[slot])];
+            }
+            row.push(Value(value));
         }
         rows.push(std::move(row));
     }

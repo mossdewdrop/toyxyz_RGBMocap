@@ -203,6 +203,45 @@ def main() -> int:
     print(f"  a rig's own longer list is written and driven: {len(asked)} names, "
           f"extras zero={silent}, blink={blink_value:.2f} -> {'OK' if told else 'FAIL'}")
 
+    # An MMD character speaks Japanese morph names: --mmd-morphs lets every alias in
+    # the vocabulary take its ARKit sources' weights (a pair takes the stronger side),
+    # so the same document that keys a canonical head keys the PMX rig — and a name
+    # that is neither ARKit nor an alias stays at zero rather than inventing a weight.
+    mmd_names = CANONICAL + ["まばたき", "あ", "い", "う", "ウィンク"]
+    mmd_values = np.zeros((3, len(CHANNELS)), np.float32)
+    mmd_values[0, index["jaw_open"]] = 0.8
+    mmd_values[1, index["blink_left"]] = 1.2
+    mmd_values[2, index["blink_left"]] = 0.3
+    mmd_params = work / "face_params_mmd.npz"
+    np.savez(mmd_params, values=mmd_values, fps=np.float32(30.0))
+    mmd_list = work / "mmd_names.json"
+    mmd_list.write_text(json.dumps(mmd_names, ensure_ascii=False), encoding="utf-8")
+    mmd_out = work / "face_arkit_mmd.json"
+    mmd = subprocess.run([str(EXE), "--face", str(mmd_params), "--names", str(mmd_list),
+                          "--mmd-morphs", "--out", str(mmd_out)],
+                         capture_output=True, text=True)
+    mmd_doc = json.loads(mmd_out.read_text(encoding="utf-8")) if mmd_out.is_file() else {}
+    mmd_asked = mmd_doc.get("names") or []
+    mmd_rows = np.asarray(mmd_doc.get("weights") or [], dtype=float)
+    shaped = (mmd.returncode == 0 and mmd_asked == mmd_names
+              and mmd_rows.shape == (3, len(mmd_names)))
+    aliased = False
+    if shaped:
+        jaw = mmd_rows[:, mmd_asked.index("あ")]
+        blink = mmd_rows[:, mmd_asked.index("まばたき")]
+        wink = mmd_rows[:, mmd_asked.index("ウィンク")]
+        aliased = (np.allclose(jaw, [0.8, 0.0, 0.0], atol=1e-4)
+                   and np.allclose(blink, [0.0, 1.0, 0.3], atol=1e-4)
+                   and float(np.abs(wink).max()) == 0.0)
+        mmd_note = (f"あ={[round(float(v), 2) for v in jaw]} "
+                    f"まばたき={[round(float(v), 2) for v in blink]} "
+                    f"ウィンク max={float(np.abs(wink).max()):.2f}")
+    else:
+        mmd_note = (mmd.stderr or mmd.stdout or "no document").strip()[:120]
+    ok.append(shaped and aliased)
+    print(f"  --mmd-morphs aliases a PMX vocabulary: {mmd_note} -> "
+          f"{'OK' if shaped and aliased else 'FAIL'}")
+
     print("OK" if all(ok) else "FAIL")
     return 0 if all(ok) else 1
 

@@ -284,6 +284,9 @@ window.RGB.I18n.register("en", {
   "dialog.export.faceBlendHead": "Face head",
   "dialog.export.faceBlendNoHead": "Choose a head file first",
   "dialog.export.faceBlendDone": "Wrote the face project for {head}",
+  "dialog.export.faceHeadUploaded": "Head uploaded: {name}",
+  "dialog.export.faceExpressions": "{n} expressions",
+  "dialog.export.faceHeadWholeBody": "This face head is a whole-body model — import it as a character in character assembly instead.",
 
   "dialog.export.profile": "BVH profile",
   "dialog.export.profileGeneric": "Generic",
