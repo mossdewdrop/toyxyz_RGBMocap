@@ -200,9 +200,28 @@ int main(int argc, char** argv) {
     if (!code) {
         for (const auto& entry : fs::directory_iterator(staging, code)) {
             if (code) break;
-            if (!entry.is_regular_file(code)) continue;
-            fs::copy_file(entry.path(), out / entry.path().filename(),
-                          fs::copy_options::overwrite_existing, code);
+            if (entry.is_regular_file(code)) {
+                fs::copy_file(entry.path(), out / entry.path().filename(),
+                              fs::copy_options::overwrite_existing, code);
+                continue;
+            }
+            // A directory the import owns — `textures/` with `--copy-textures` — is published
+            // too: the loop used to take only regular files, so the copies it logged never
+            // reached the character folder and every consumer found no images.
+            if (!entry.is_directory(code)) continue;
+            fs::path root = entry.path();
+            for (const auto& item : fs::recursive_directory_iterator(root, code)) {
+                if (code) break;
+                const fs::path relative = fs::relative(item.path(), staging, code);
+                const fs::path target = out / relative;
+                if (item.is_directory(code)) {
+                    fs::create_directories(target, code);
+                } else if (item.is_regular_file(code)) {
+                    fs::create_directories(target.parent_path(), code);
+                    fs::copy_file(item.path(), target, fs::copy_options::overwrite_existing,
+                                  code);
+                }
+            }
         }
     }
     fs::remove_all(staging, code);

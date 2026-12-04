@@ -213,6 +213,9 @@ def foot_gaps(motion, take, mapping, source_world, take_world, ratio):
 
 
 def main() -> int:
+    if len(sys.argv) == 1:
+        print("  skipped: a measuring tool; pass --motion, --take and --map")
+        return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("--motion", required=True)
     parser.add_argument("--take", required=True)

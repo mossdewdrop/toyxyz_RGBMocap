@@ -429,6 +429,35 @@
         characterMesh.data = new Float32Array(vertices);
         character.mesh = {metadata, faces: characterMesh.faces};
       }
+      // The surface's texture coordinates and per-triangle material, when the bake recorded
+      // them: with both, the viewport draws the model's own skin instead of a tint.
+      const uvBytes = characterMesh.metadata && characterMesh.metadata.uv
+        ? await fetchCharacterFile(id, characterMesh.metadata.uv,
+                                   (reply) => reply.arrayBuffer()) : null;
+      const materialBytes = characterMesh.metadata && characterMesh.metadata.material
+        ? await fetchCharacterFile(id, characterMesh.metadata.material,
+                                   (reply) => reply.arrayBuffer()) : null;
+      character.uv = uvBytes ? new Float32Array(uvBytes) : null;
+      character.material = materialBytes ? new Uint32Array(materialBytes) : null;
+      // One decoded image per material slot, from the files the import copied beside the
+      // character. A material with no readable image stays null and draws white.
+      character.textures = null;
+      if (character.uv && character.material && document_ && document_.meshes &&
+          document_.meshes.length) {
+        const slots = (document_.meshes[0].materials || []);
+        const images = await Promise.all(slots.map(async (slot) => {
+          const file = slot && slot.textures && slot.textures.length ? slot.textures[0].file : "";
+          if (!file) return null;
+          try {
+            const blob = await fetchCharacterFile(
+              id, `textures/${encodeURIComponent(file)}`, (reply) => reply.blob());
+            return blob ? await createImageBitmap(blob) : null;
+          } catch (problem) {
+            return null;
+          }
+        }));
+        if (images.some((image) => image)) character.textures = images;
+      }
       state.renderer.setCharacter(character);
       if (hideLabel) hideLabel.hidden = false;
       if (characterMesh.metadata) ensureCharacterFrame(state.renderer.state.frame);
@@ -1157,6 +1186,54 @@
   }
 
   // --- jobs --------------------------------------------------------------------
+  // A face deliverable: the server writes it from `face_params.npz` and the browser saves what
+  // it wrote. The stage's output is the only input, so there is no staleness to track here.
+  async function exportFace(route, file) {
+    const project = state.project;
+    const id = typeof project === "string" ? project : project && project.id;
+    if (!id) return;
+    try {
+      await api.post(`${api.projectPath(id)}/${route}`, {});
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: api.localize(problem)});
+      return;
+    }
+    downloadFile(id, file, file);
+  }
+
+  // The face Blender project: the head is submitted here, judged by the server against ARKit's
+  // 52 shapes, and — when it passes — given this project's expression track and saved as a
+  // `.blend` the browser downloads. A head that fails is refused with the names it lacks.
+  async function exportFaceBlend(input) {
+    const project = state.project;
+    const id = typeof project === "string" ? project : project && project.id;
+    if (!id) return;
+    const picked = input && input.files && input.files[0];
+    if (!picked) {
+      shell.setStatus("dialog.export.faceBlendNoHead", "bad");
+      return;
+    }
+    try {
+      const target = `${api.projectPath(id)}/characters?name=${encodeURIComponent(picked.name)}`;
+      const reply = await fetch(target, {method: "POST", body: picked});
+      if (!reply.ok) {
+        const text = (await reply.text()).trim();
+        let message = text;
+        try {
+          message = JSON.parse(text).error || text;
+        } catch (problem) { /* a plain-text refusal is already the message */ }
+        throw new Error(message || `upload failed (${reply.status})`);
+      }
+      const answer = await reply.json();
+      const receipt = await api.post(`${api.projectPath(id)}/face/blend`,
+                                     {vrm: (answer && answer.name) || picked.name});
+      downloadFile(id, receipt.file || "face.blend", receipt.file || "face.blend");
+      shell.setStatus("dialog.export.faceBlendDone", "good", {head: picked.name});
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: api.localize(problem)});
+    }
+  }
+
   async function startJob(from, options) {
     // The project the job names comes from the page's own state, so it has to be
     // a real project document: a run-settings answer or a cleared panel would
@@ -1349,6 +1426,8 @@
           ["fbx", "dialog.export.formatFbx"],
           ["blend", "dialog.export.formatBlend"],
           ["vmd", "dialog.export.formatVmd"],
+          ["npz", "dialog.export.formatNpz"],
+          ["vrma", "dialog.export.formatVrma"],
         ]) {
           const option = document.createElement("option");
           option.value = value;
@@ -1448,12 +1527,69 @@
         pmx.className = "wide";
         pmx.id = "export-pmx";
         row("dialog.export.pmx", pmx);
+        // How the root travels, for the MMD motion: the take's whole path, or the height alone
+        // with the horizontal frozen — an engine that drives the root itself gets the path
+        // twice otherwise, and the character slides.
+        const rootMotion = document.createElement("select");
+        rootMotion.className = "wide";
+        rootMotion.id = "export-root-motion";
+        rootMotion.title = t("dialog.export.rootMotionNote");
+        for (const [value, key] of [["reference", "dialog.export.rootTravel"],
+                                    ["in-place", "dialog.export.rootInPlace"]]) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = t(key);
+          rootMotion.appendChild(option);
+        }
+        row("dialog.export.rootMotion", rootMotion);
+        // The face deliverables read the face stage's output rather than the take, so they are
+        // their own row rather than a format the format picker pretends to switch.
+        const faceRow = document.createElement("div");
+        faceRow.className = "dialog-buttons";
+        for (const [route, file, labelKey, noteKey] of [
+          ["face/arkit", "face_arkit.json", "sidebar.faceArkit", "note.faceArkit"],
+          ["face/rig", "face_rig.json", "sidebar.faceRig", "note.faceRig"],
+        ]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "button";
+          button.textContent = t(labelKey);
+          button.title = t(noteKey);
+          button.addEventListener("click", () => exportFace(route, file));
+          faceRow.appendChild(button);
+        }
+        row("dialog.export.faceExport", faceRow);
+        // One submission instead of a folder of JSONs: the head goes in, the project comes out.
+        // The server judges it against ARKit's 52 shapes and refuses a head that cannot show them.
+        const blendRow = document.createElement("div");
+        blendRow.className = "dialog-buttons";
+        const headPick = document.createElement("input");
+        headPick.type = "file";
+        headPick.accept = ".vrm,.glb,.gltf,.fbx";
+        headPick.className = "assembly-file";
+        headPick.id = "export-face-head";
+        headPick.title = t("note.faceBlend");
+        const blendButton = document.createElement("button");
+        blendButton.type = "button";
+        blendButton.className = "button";
+        blendButton.id = "export-face-blend";
+        blendButton.textContent = t("dialog.export.faceBlend");
+        blendButton.title = t("note.faceBlend");
+        blendButton.addEventListener("click", () => exportFaceBlend(headPick));
+        blendRow.append(headPick, blendButton);
+        row("dialog.export.faceBlendHead", blendRow);
         const vmdStatus = document.createElement("span");
         vmdStatus.className = "panel-note";
         vmdStatus.id = "export-vmd-status";
-        // The models offered are the characters assembled here from a PMX/PMD, by name. An
-        // upload nobody assembled is not a deliverable target, so this list does not offer it —
-        // the model is configured in the rig panel, and the export only picks it.
+        // The models offered are the characters assembled here, from any file the importer
+        // takes (PMX/PMD, VRM, GLB/GLTF, FBX), by name. An upload nobody assembled is not a
+        // deliverable target, so this list does not offer it — the model is configured in the
+        // rig panel, and the export only picks it.
+        // Which assembled character each model came from: the VMD is then built from that
+        // character's take, which already carries the retarget's hand alignment, foot pitch and
+        // root-motion choice, instead of the raw body take.
+        const modelCharacters = {};
+        const modelKinds = {};
         const loadModels = async (preferred) => {
           let answer = null;
           try {
@@ -1468,6 +1604,8 @@
             option.value = model.name;
             option.textContent = model.character ? `${model.name} · ${model.character}`
                                                  : model.name;
+            if (model.kind) modelKinds[model.name] = model.kind;
+            if (model.character) modelCharacters[model.name] = model.character;
             pmx.appendChild(option);
           }
           if (!models.length) {
@@ -1485,6 +1623,8 @@
         // export choice; the route hands its name back in the last receipt.
         RGB.Api.get(`${RGB.Api.projectPath(project.id)}/vmd`).then((receipt) => {
           if (receipt && receipt.pmx_name) loadModels(receipt.pmx_name);
+          // The root-motion choice is remembered where it was used, on the VMD's own receipt.
+          if (receipt && receipt.root_motion === "in-place") rootMotion.value = "in-place";
           // A file built from inputs that have since changed still loads in MMD and still
           // animates something else, so the status line says so before it is opened.
           if (receipt && receipt.exists && receipt.stale)
@@ -1506,15 +1646,27 @@
           mesh.disabled = choice !== "blend";
           scene.disabled = choice !== "blend";
           camera.disabled = choice !== "fbx";
-          cameraSource.disabled = choice === "bvh" || choice === "vmd";
-          cameraMove.disabled = choice === "bvh" || choice === "vmd";
+          const poseOnly = choice === "bvh" || choice === "vmd" || choice === "npz" ||
+            choice === "vrma";
+          cameraSource.disabled = poseOnly;
+          cameraMove.disabled = poseOnly;
           useMmd.disabled = choice !== "blend";
-          // The model only matters to the two MMD-carrying formats: the VMD itself, and a
-          // Blender project that swaps the recorded body for the character.
-          pmx.disabled = !(choice === "vmd" || (choice === "blend" && useMmd.checked));
+          // The model only matters to the two character-carrying formats: the VMD itself (PMX
+          // models only), and a Blender project that swaps the recorded body for the character.
+          if (choice === "vmd") {
+            // A VMD is an MMD file, so only a PMX character can be its target.
+            const offerPmx = Array.from(pmx.options).some((option) => Boolean(option.value) &&
+                                                           modelKinds[option.value] === "pmx");
+            pmx.disabled = !offerPmx;
+          } else {
+            pmx.disabled = !(choice === "blend" && useMmd.checked && pmx.options.length > 0);
+          }
+          // Root motion is a property of the MMD motion file, not of the Blender bundle.
+          rootMotion.disabled = choice !== "vmd";
           const extension = choice === "fbx" ? ".fbx"
-            : choice === "blend" ? ".zip" : choice === "vmd" ? ".vmd" : ".bvh";
-          name.value = name.value.replace(/\.(bvh|fbx|zip|vmd)$/i, "") + extension;
+            : choice === "blend" ? ".zip" : choice === "vmd" ? ".vmd"
+            : choice === "npz" ? ".npz" : choice === "vrma" ? ".vrma" : ".bvh";
+          name.value = name.value.replace(/\.(bvh|fbx|zip|vmd|npz|vrma)$/i, "") + extension;
         };
         useMmd.addEventListener("change", syncFormat);
         format.addEventListener("change", syncFormat);
@@ -1535,7 +1687,9 @@
                             scene: scene.checked, camera: camera.checked,
                             camera_source: cameraSource.value,
                             camera_move: Number(cameraMove.value),
-                            mmd: useMmd.checked, model: pmx.value, name: name.value});
+                            mmd: useMmd.checked, model: pmx.value, name: name.value,
+                            root_motion: rootMotion.value,
+                            character: modelCharacters[pmx.value] || ""});
         api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
           profile.value = settings.profile || "generic";
           tpose.checked = Boolean(settings.tpose);
@@ -1579,7 +1733,9 @@
     const settings = values || {format: "bvh", profile: "generic", tpose: false};
     const format = settings.format === "fbx" ? "fbx"
       : settings.format === "blend" ? "blend"
-      : settings.format === "vmd" ? "vmd" : "bvh";
+      : settings.format === "vmd" ? "vmd"
+      : settings.format === "npz" ? "npz"
+      : settings.format === "vrma" ? "vrma" : "bvh";
     // The run remembers itself: format and name go with the other options, so the next
     // `exportDialog` opens on the same choice. `name` is only sent when there is one.
     const payload = {profile: settings.profile, tpose: settings.tpose,
@@ -1595,13 +1751,33 @@
     await api.post(`${api.projectPath(id)}/export`, payload);
     if (format === "vmd") {
       // The VMD writer is a stage of its own: the route writes motion.vmd from the take, the
-      // model and the expression track, and the browser then downloads what it wrote.
-      const answer = await api.post(`${api.projectPath(id)}/vmd`, {model: settings.model});
+      // model, the expression track and the root-motion choice, and the browser then downloads
+      // what it wrote.
+      const request = {model: settings.model,
+                       root_motion: settings.root_motion === "in-place" ? "in-place" : "reference"};
+      // A model that was assembled into a character is written from that character's take; the
+      // route refuses a character whose take does not exist yet rather than falling back quietly.
+      if (settings.character) request.character = settings.character;
+      const answer = await api.post(`${api.projectPath(id)}/vmd`, request);
       downloadFile(id, "motion.vmd", settings.name || "motion.vmd");
       if (answer && answer.resampled)
         shell.setStatus("dialog.export.vmdResampled",
                         "", {from: Math.round(answer.fps_in || 0),
                              to: Math.round(answer.fps_out || 30)});
+      return;
+    }
+    if (format === "npz") {
+      // The archive is the motion itself, written from the prediction the take was decoded
+      // from: no retarget, no character, so it is its own stage rather than a pass over the BVH.
+      await api.post(`${api.projectPath(id)}/npz`, {});
+      downloadFile(id, "motion.npz", settings.name || "motion.npz");
+      return;
+    }
+    if (format === "vrma") {
+      // The humanoid animation, written from the prediction: a VRM avatar retargets it, so no
+      // character rig is involved.
+      await api.post(`${api.projectPath(id)}/vrma`, {});
+      downloadFile(id, "motion.vrma", settings.name || "motion.vrma");
       return;
     }
     if (format === "blend") {
@@ -2639,20 +2815,25 @@
       format.dispatchEvent(new Event("change", {bubbles: true}));
     }
     const back = Boolean(name && name.value.endsWith(".bvh") && profile && !profile.disabled);
-    // The MMD row is a deliverable of its own: the dialog has to offer it, and an empty PMX
-    // path has to say so without asking the server for anything.
+    // The MMD deliverable is a format now, not a second button: choosing it has to rewrite the
+    // extension to .vmd and enable the model picker's own controls — the root-motion choice is
+    // the one this format owns outright. The row's status line belongs to the receipt (stale or
+    // not), and `vmdSelftest` is where that is asserted.
     const pmx = document.getElementById("export-pmx");
-    const vmd = document.getElementById("export-vmd");
+    const rootMotion = document.getElementById("export-root-motion");
     const vmdStatus = document.getElementById("export-vmd-status");
-    const offered = Boolean(pmx && vmd);
-    if (vmd) vmd.click();
+    const offered = Boolean(pmx && rootMotion && vmdStatus);
+    if (format) {
+      format.value = "vmd";
+      format.dispatchEvent(new Event("change", {bubbles: true}));
+    }
     await new Promise((resolve) => setTimeout(resolve, 250));
-    const asked = Boolean(vmdStatus && vmdStatus.textContent.trim().length > 0);
-    const ok = bvh && fbx && blend !== "false" && blenderOff && profileOff && back &&
-      offered && asked;
+    const vmd = Boolean(offered && name && name.value.endsWith(".vmd") &&
+                        rootMotion && !rootMotion.disabled);
+    const ok = bvh && fbx && blend !== "false" && blenderOff && profileOff && back && vmd;
     const label = `export-selftest: ${ok ? "ok" : "fail"} bvh=${bvh} fbx=${fbx} ` +
                   `blend=${blend} blenderOff=${blenderOff} profileOff=${profileOff} ` +
-                  `back=${back} vmd=${offered}/${asked}`;
+                  `back=${back} vmd=${offered}/${vmd}`;
     document.getElementById("status").textContent = label;
     document.title = label;
   }
@@ -2670,27 +2851,23 @@
     }
     const said = status ? status.textContent.trim() : "";
     // The row fills its PMX field from the same receipt: that path remembered the choice and
-    // was dead for the same reason, so it is asserted here too.
+    // was dead for the same reason, so it is asserted here too. The picker only offers the
+    // characters assembled from a PMX, so a project with none has nothing to remember and
+    // nothing to export — the note above is then the whole claim, and the label says which
+    // half was not exercised instead of reading a fixture gap as a page failure.
     const field = document.getElementById("export-pmx");
-    const remembered = Boolean(field && field.value.trim());
-    // And the button: with the field filled, a click is a real export through the dialog. It
-    // rewrites the receipt, so it goes last — the note above was read before it.
-    let wrote = false;
-    const button = document.getElementById("export-vmd");
-    if (button && remembered) {
-      button.click();
-      // `waitFor` belongs to the assembly selftest's own scope, so this polls the line
-      // directly — the status turns into the exported byte count or into an error.
-      for (let attempt = 0; attempt < 80 && !wrote; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        const line = document.getElementById("export-vmd-status");
-        const text = line ? line.textContent.trim() : "";
-        wrote = Boolean(text && text !== expected);
-      }
-    }
-    const ok = Boolean(expected) && said === expected && remembered && wrote;
-    const label = `vmd-selftest: ${ok ? "ok" : "fail"} remembered=${remembered} ` +
-                  `export=${wrote} status=${JSON.stringify(said)}`;
+    const offered = Boolean(field && Array.from(field.options || [])
+      .some((option) => option.value));
+    const remembered = offered && Boolean(field.value.trim());
+    // The click half is deliberately not driven from here: a real MMD export through the dialog
+    // leaves the page scheduling work that a virtual-time headless session never finishes
+    // (measured — Chrome did not return within three times the budget), and
+    // `check_vmd_route_cpp.py` drives the same export end to end over HTTP, character take and
+    // all. What the page owes the user is the note above and the model it remembered.
+    const ok = Boolean(expected) && said === expected && (!offered || remembered);
+    const label = `vmd-selftest: ${ok ? "ok" : "fail"} ` +
+                  `remembered=${offered ? remembered : "n/a"} ` +
+                  `status=${JSON.stringify(said)}`;
     document.getElementById("status").textContent = label;
     document.title = label;
   }
@@ -3117,6 +3294,10 @@
         // The face stage reads the tracking table and nothing else, so it can run on its own
         // without invalidating the motion cache.
         runFace: () => startJob("face"),
+        // The two face deliverables are written from the stage's own artifact, on demand: the
+        // ARKit weight track, and the rig a control point drives.
+        exportFaceArkit: () => exportFace("face/arkit", "face_arkit.json"),
+        exportFaceRig: () => exportFace("face/rig", "face_rig.json"),
         // The hand pass does feed placement and the delivery, so this one runs the rest of the
         // chain — it is the SAM pass it saves, not the correction.
         runHands: () => startJob("hands"),

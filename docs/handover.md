@@ -481,11 +481,21 @@ should re-take before believing a new red line in it.
 ### The face stage drives an ARKit blendshape head
 
 `example_data/facecap.glb` carries the standard 52 blendshape names and no skeleton, and the stage
-reports its own 24 channels. `face_arkit_export` maps them — 28 named weights, every one of which the
-head has — and `check_face_arkit_cpp.py` holds the mapping to what a reader would expect: weights
+reports its own 24 channels. `face_arkit_export` writes the whole 52-name vocabulary — driving 28
+of it, zero elsewhere, narrowed to the head's own names when a head is supplied — and
+`check_face_arkit_cpp.py` holds the mapping to what a reader would expect: the complete set, weights
 clamped to 0..1, a one-sided blink that stays one-sided, a gaze that turns the two eyes opposite
 ways, and head yaw/pitch/roll kept as a *pose* rather than folded into a weight that would pretend
 to be one. A weight the head cannot show is reported instead of written.
+
+Which spelling a side takes is not one thing — Apple's API says `eyeBlinkLeft`, Blender and Unreal
+say `eyeBlink_L` — so heads and target vocabularies are matched under `face_arkit::key`: case,
+underscores and the side suffix collapse, and a head that spells 36 of the 52 differently still
+meets all of them. `--names <list.json|list.txt>` replaces the vocabulary outright with a target
+rig's own list — a rig that ships 52 or a hundred weights is written under exactly those names,
+the driven ones carrying the track and the rest zero. The checks run against a licensed head
+(`models/face/VRoid_V110_Female_v1.1.3.vrm`, VRoid + PerfectSync, free for commercial use and
+redistribution, kept out of the repository like every other model).
 
 ### A VMD key is a rotation in the bone's own frame, and it was written as a world delta
 
@@ -495,7 +505,18 @@ take's world-space delta as the key, which is only correct when a bone's rest fr
 — never the case for a PMX, whose joints point in every direction. The key is carried through the
 rest chain now:
 
-    K = rest^T · D_ancestor^T · rest · D_bone        rest = R_ancestor^T · R_bone
+    K = rest^T · D_ancestor^T · D_bone · rest        rest = R_ancestor^T · R_bone
+
+**Superseded 2026-12-02.** That line carried the take's *absolute* world orientation through the
+rest chain (`rest^T · D_ancestor^T · rest · D_bone`). It is the identity where a bone's rest frame
+is the identity, which is true for the spine and false for everything else, so a bone the take
+leaves still was keyed with a rotation: measured on 聖園ミカ with a take that turns 上半身2 by 30
+degrees and nothing else, 肩.L came out **33.8** degrees twisted and 腕.L **46.7**, where the take
+has them rigid; on the recorded take the worst body bone was **91.0**. The relative form above
+writes the take's rotation *relative to the mapped ancestor* — the same rest-aligned rule the
+retarget uses — and the same probe reads **30.0** on 上半身2 and **0.0** on every bone under it,
+with the recorded take's worst body bone down to **47.4** (首). `check_vmd_rigid_cpp.py` is that
+probe as a gate, and `check_vmd_mmd_cpp.py`'s bound moved from 120 to 90 degrees on the evidence.
 
 with the frames derived from the PMX itself (`src/pmx_axes.cpp`, no Blender at export time). The
 placements that matter, each measured rather than assumed: Y runs along the bone (its fixed axis,
@@ -910,10 +931,11 @@ mentions `stale`" in the source is not the same claim as the dialog showing it.
 
 Open here, each for a stated reason: **MMD itself was never run**, so the VMD's facing direction,
 ±Z handedness and whether the expressions read as intended are unverified; the PMX's grants are
-honoured by *not keying* granted bones rather than by solving them; there is no camera or light
-track (an expression track exists, above); and **no built-in card can ship** — a card carries a
-path and a skeleton picture, not a mesh, and every character fixture in this tree is user data on
-a network drive.
+honoured by *not keying* granted bones rather than by solving them; there is no light track
+(camera and expression tracks exist, and root motion is now a choice — see
+[round2 B5](round2-flowhmr-retarget-face.md#b5-export-targets)); and **no built-in card can
+ship** — a card carries a path and a skeleton picture, not a mesh, and every character fixture in
+this tree is user data on a network drive.
 
 ### 4. The sole geometry is gated structurally now; torso fusion still is not
 
@@ -956,6 +978,15 @@ the checks that promise them.
 
 - **The card is 8 GiB.** SAM (5.3 GiB) and VGGT (5.7 GiB) do not both fit; the pipeline loads
   them one after the other. Watch for provider fallbacks under pressure.
+- **This machine reserves TCP 8823–8922** (Hyper-V dynamic exclusions), and every check that
+  drives the server over HTTP binds a fixed port inside it — `check_workspace_cpp.py` on 8876,
+  `check_vmd_route_cpp.py` on 8900. Here `mocap_server` refuses with `cannot listen on
+  127.0.0.1:<port>` and the check dies with `ConnectionRefusedError`, which reads like a
+  product failure. Run one on a free port without editing it: `python -c "import sys;
+  sys.path.insert(0,'native_engine/tools'); import check_vmd_route_cpp as c; c.PORT=18731;
+  sys.exit(c.main())"`, with `PYTHONPATH` pointing at `_legacy_python` in Windows form (`;`
+  separators — a git-bash `:` list is not read by Windows Python). `netsh int ipv4 show
+  excludedportrange protocol=tcp` says which ranges are reserved today; they move on reboot.
 - **System RAM is a second, quieter constraint.** The machine has 64 GiB, but
   `check_dist_flow_cpp.py` (the packaged chain) refuses to start when Windows' allocation
   headroom is small, and reports it as `packaged chain: failed in 91s -> FAIL` followed by

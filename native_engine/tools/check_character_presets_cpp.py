@@ -29,6 +29,7 @@ usage: check.cmd check_character_presets_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -47,7 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_workspace_cpp import SERVER, fixture  # noqa: E402
 
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 # The smallest real PNG there is (1x1, alpha only): the route checks the signature and
 # the size, and what it must not do is invent a picture of its own.
 PNG = (b"\x89PNG\r\n\x1a\n" b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01" b"\x08\x06\x00\x00\x00" b"\x1f\x15\xc4\x89" b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00" b"\x05\x00\x01\r\n-\xb4" b"\x00\x00\x00\x00IEND\xaeB`\x82")
@@ -128,13 +130,14 @@ def main() -> int:
                 print(f"  the character import failed ({status}): {imported.get('error', '')}")
                 return 1
             character = imported["id"]
+            cid = urllib.parse.quote(character)
             print(f"  imported {character}: {imported['bones']} bones")
 
             # Assemble something the inference would not produce, so that "the card carries
             # the assembly" is a claim neither the map that is inferred on read nor the take
             # can satisfy by accident.
-            _, skeleton = call("GET", f"/api/projects/demo/characters/{character}/skeleton")
-            _, guessed = call("GET", f"/api/projects/demo/characters/{character}/map")
+            _, skeleton = call("GET", f"/api/projects/demo/characters/{cid}/skeleton")
+            _, guessed = call("GET", f"/api/projects/demo/characters/{cid}/map")
             taken = set((guessed.get("body") or {}).values()) | set(
                 (guessed.get("fingers") or {}).values())
             spare = next((bone["name"] for bone in skeleton.get("bones", [])
@@ -142,7 +145,7 @@ def main() -> int:
             if spare is None:
                 print("  every bone is already mapped: cannot assemble a distinguishing slot")
                 return 1
-            status, assembled = call("POST", f"/api/projects/demo/characters/{character}/map",
+            status, assembled = call("POST", f"/api/projects/demo/characters/{cid}/map",
                                      {"body": {"LeftToeBase": spare}})
             if status != 200 or (assembled.get("body") or {}).get("LeftToeBase") != spare:
                 print(f"  could not assemble the slot ({status})")
@@ -173,16 +176,16 @@ def main() -> int:
                 except urllib.error.HTTPError as failure:
                     return failure.code, {}
 
-            kept, uploaded = upload(PNG, f"/api/presets/{character}/thumbnail")
+            kept, uploaded = upload(PNG, f"/api/presets/{cid}/thumbnail")
             with urllib.request.urlopen(
-                    f"http://127.0.0.1:{PORT}/api/presets/{character}/thumbnail",
+                    f"http://127.0.0.1:{PORT}/api/presets/{cid}/thumbnail",
                     timeout=30) as reply:
                 served = reply.read()
                 kind = reply.headers.get("Content-Type", "")
             # The page asks for `thumbnail.png` because an <img> wants an extension; both
             # spellings are the same resource and both have to answer.
             with urllib.request.urlopen(
-                    f"http://127.0.0.1:{PORT}/api/presets/{character}/thumbnail.png",
+                    f"http://127.0.0.1:{PORT}/api/presets/{cid}/thumbnail.png",
                     timeout=30) as reply:
                 spelled = reply.read()
             fine = (kept == 200 and uploaded.get("bytes") == len(PNG) and served == PNG
@@ -191,7 +194,7 @@ def main() -> int:
             print(f"  the card's thumbnail goes in and comes back ({len(served)} bytes, {kind}) "
                   f"-> {'OK' if fine else 'FAIL'}")
 
-            missing, _ = upload(b"not a png at all", f"/api/presets/{character}/thumbnail")
+            missing, _ = upload(b"not a png at all", f"/api/presets/{cid}/thumbnail")
             refused = missing == 400
             ok.append(refused)
             print(f"  a body that is not a PNG is refused ({missing}) -> "
@@ -250,8 +253,8 @@ def main() -> int:
             ok.append(via_card)
             print(f"  added from the card with its map -> {'OK' if via_card else 'FAIL'}")
 
-            _, first = call("GET", f"/api/projects/demo/characters/{character}/map")
-            _, other = call("GET", f"/api/projects/second/characters/{character}/map")
+            _, first = call("GET", f"/api/projects/demo/characters/{cid}/map")
+            _, other = call("GET", f"/api/projects/second/characters/{cid}/map")
             same_map = slots_of(first) == slots_of(other)
             carried = (other.get("body") or {}).get("LeftToeBase") == spare
             ok.append(same_map and carried)
@@ -262,7 +265,7 @@ def main() -> int:
             takes = {}
             for project in ("demo", "second"):
                 status, receipt = call(
-                    "POST", f"/api/projects/{project}/characters/{character}/take",
+                    "POST", f"/api/projects/{project}/characters/{cid}/take",
                     {"align_hands": True})
                 if status != 200:
                     print(f"  the {project} take failed ({status}): {receipt.get('error', '')}")
@@ -281,7 +284,7 @@ def main() -> int:
             status, _ = call("POST", "/api/projects/second/characters", {"preset": character})
             folder = second / "characters" / character
             survived = status == 200 and (folder / "map.json").is_file() and                 (folder / "take.bvh").is_file()
-            status, drifted = call("GET", f"/api/projects/second/characters/{character}/take")
+            status, drifted = call("GET", f"/api/projects/second/characters/{cid}/take")
             told = status == 200 and drifted.get("stale") is True
             ok.append(survived and told)
             print(f"  adding a card over an existing character keeps its map and take, and the "
@@ -320,7 +323,7 @@ def main() -> int:
 
             # A character can be retired the way a project can: moved to characters/.trash, so a
             # delete is recoverable, and the list stops offering it.
-            status, retired = call("DELETE", f"/api/projects/second/characters/{character}")
+            status, retired = call("DELETE", f"/api/projects/second/characters/{cid}")
             trash = Path(retired.get("trash", "")).name if retired else ""
             where = second / "characters" / ".trash"
             kept_aside = (status == 200 and bool(trash) and (where / trash).is_dir())
@@ -330,7 +333,7 @@ def main() -> int:
             print(f"  a character is retired to .trash and leaves the list ({kept_aside}/{gone}) -> "
                   f"{'OK' if kept_aside and gone else 'FAIL'}")
 
-            status, removed = call("DELETE", f"/api/presets/{character}")
+            status, removed = call("DELETE", f"/api/presets/{cid}")
             status2, after = call("GET", "/api/presets")
             gone = status == 200 and after.get("presets") == []
             ok.append(gone)

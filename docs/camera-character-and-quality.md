@@ -366,9 +366,9 @@ The 52-joint Mixamo path becomes the special case `map = builtin_mixamo`, so
 |---|---|---|
 | FBX on the user's rig | new `tools/rig_export` stage (Blender) or C++ node writer for a plain armature; prefer Blender, which already rebuilds the user's hierarchy | Optional skin (`mesh`), reference pose at frame −1, per-person placement preserved |
 | VMD on a user PMX | existing Blender MMD path (`mocap/retarget/vmd_export.py` semantics), 30 fps, CP932 names | IK/FK switch per B2 |
-| **VRMA** | new `glb_writer.{h,cpp}` + `vrma.cpp` | GLB with `VRMC_vrm_animation`: one node per VRM human bone, animation channels per bone, root translation from hips; source frame rate preserved; no mesh, no expressions |
-| **Skinned GLB** | `glb_writer` + mesh/skin/materials from `rig.bin` | glTF 2.0 `skins` (joints, `inverseBindMatrices`), PBR materials, embedded textures; VRM's MToon is not reproduced — state that in the dialog |
-| **NPZ** | `artifacts::save_npz` | `poses (T,52,3)` axis-angle, `trans (T,3)`, `betas (1,16)`, `mocap_framerate 30`, `fps`; root-space, no character offsets |
+| **VRMA** | `src/glb.{h,cpp}` + `src/vrma.{h,cpp}` | GLB with `VRMC_vrm_animation`: one node per VRM 1.0 humanoid bone (52 mapped from the take's 52 joints), a rotation channel per bone, translation from the hips, node offsets from the take's rest, specVersion 1.0. **Built 2026-12-02**: `tools/vrma_export.cpp`, gated by `check_vrma_cpp.py` — bone set (spelled per `io_scene_vrm`'s `HumanBoneName`), the VRM tree, unit quaternions equal to the prediction's own 6D rotations to 3e-8, hips equal to `trans`, and the rest offsets. `POST/GET /api/projects/<id>/vrma` reaches it with a receipt (`inputs.prediction`, stale on a re-decoded take), `motion.vrma` is served, and the dialog offers it as a format |
+| **Skinned GLB** | `src/glb.{h,cpp}` + `tools/character_glb.cpp` from `rig.bin` | glTF 2.0 `skins` (joints, inverseBindMatrices), POSITION/TEXCOORD_0/JOINTS_0/WEIGHTS_0, four influences per vertex, indices as UNSIGNED_INT, one wrapper node carrying Z-up → Y-up. **Built 2026-12-02**: measured on the 杏山カズサ import — 187 bones, 39,144 vertices, 68,058 triangles into a 2.58 MB file; `check_character_glb_cpp.py` holds the wrapper, the rest translations, the inverse binds against the rest chain (1.6e-08) and the weights. Materials and textures are not embedded yet (the importer lists them; the files sit in `characters/<id>/textures`), and the mesh is the rest pose — no animation.. **Wired 2026-12-02**: `POST /api/projects/<id>/characters/<name>/glb` writes `characters/<name>/character.glb` with a receipt (`inputs`: rig.json, rig.bin, the tool), `character.glb` is served from the character file list, and the assembly panel's button generates and downloads it; `check_vmd_character_cpp.py` exercises the route on a real PMX import (187 joints, 2.58 MB, served back).. **Materials 2026-12-02**: the importer now also records one material index per triangle (`mesh_<n>_materials`), so the export splits the mesh into one primitive per material, each with its own glTF material and base-colour texture; the images are embedded in the binary chunk (looked up in `characters/<id>/textures` first, then at the material's recorded source, and skipped when neither is readable). A rig imported before this change has no material index and comes out as one untextured primitive — re-import to get the split. Measured on the 杏山カズサ import: 13 materials, 4 embedded PNGs, 6.5 MB. |
+| **NPZ** | `artifacts::save_npz` | `poses (T,52,3)` axis-angle, `trans (T,3)`, `betas (1,16)`, `mocap_framerate 30`, `fps`; root-space, no character offsets. **Built 2026-12-02**: `tools/npz_export.cpp` writes it from the prediction the take is decoded from, `POST /api/projects/<id>/npz` reaches it with a receipt (`inputs.prediction`, so a re-decoded take marks the file stale), and the dialog offers it as a format |
 
 `glb_writer` is deliberately a *writer only* (JSON chunk + BIN chunk + accessor
 plumbing, ~600 lines) with a reader added under `tools/` for the round-trip check
@@ -716,6 +716,42 @@ translation with `LINEAR` interpolation, and offsets them by the reference pose
 frame when one was exported. An FBX-Null variant of the same data is written on
 request, which Maya, Blender and Unreal all accept.
 
+### D.2b Control points driving bones (the rig form, 2026-12-02)
+
+A third sink sits between the two: the same twenty drives, exported as a rig where **a
+control point drives a bone**. `face_rig_export` writes the binding (`rgbmocap.facerig/1`):
+one bone per drive, its rest in interocular distances, and whether its point *translates* it
+(lids, brows, mouth, cheeks — 16 bones) or *aims* it (jaw, eyes, nose, tongue — 4, aimed with
+Damped Track at a target). `face_rig_import.py` builds them in Blender over the empties
+`face_points_import.py` keys, one constraint per bone, all of it hanging under the head joint.
+
+For a joint to be driven by a point at all, its point has to move: `face_points` now reports a
+rotating bone's point as the **displacement of the rotated forward axis** (`0.2` interocular
+distances times `R·forward − forward`), so a neutral frame still sits exactly on every rest
+point — which the old point sink required — and opening the jaw moves its target instead of
+leaving it parked on the pivot.
+
+Measured through `check_face_rig_cpp.py` (Blender, synthetic take where the jaw opens and the
+left lid closes): **16 translated bones land on their points to 0.0 m, and the 4 aimed bones
+point at theirs to 0.00°**. `check_face_points_cpp.py` still holds the neutral-on-rest and
+one-point-per-drive properties.
+
+Both face deliverables are reachable from the application (2026-12-02): `POST
+/api/projects/<id>/face/arkit` writes `face_arkit.json` (the whole ARKit 52-name vocabulary x
+frames — 28 of them driven, the rest zero, and narrowed to the names the remembered head actually
+has — with the head pose beside them), `POST .../face/rig` writes `face_rig.json` and the
+`face_points.json` a rig binds, and all three files are served from the project.
+`check_face_export_route_cpp.py` drives them over HTTP: no face parameters is a 400, the ARKit
+document parses as 52 x frames, the rig carries 20 bones and both point kinds, and a GET is
+refused.
+
+A rig whose weight list is not ARKit's names is not a special case: `face_arkit_export --names
+<list.json|list.txt>` writes exactly that list (the project remembers it as `export.face_names`),
+and sides are matched under `face_arkit::key`, so `eyeBlinkLeft` and `eyeBlink_L` are one weight.
+`check_face_arkit_cpp.py` runs both: a rig's own longer list (57 names in the check) comes out with
+28 driven and the rest at zero, and the licensed VRoid/PerfectSync head — which spells 36 of the 52
+differently — still meets all of them.
+
 ### D.3 MMD morph (optional sink)
 
 Map 8–12 coarse parameters onto PMX expression names (`まばたき`, `あ`, `笑い`,
@@ -880,15 +916,15 @@ landmarks, so a fit residual threshold should decide `missing` rather than data.
 
 | Gate | Kind | State in this tree |
 |---|---|---|
-| `check_fbx_camera_cpp.py` | structural: node presence, key count, option round-trip | **not written, and the feature is not in this port**: `fbx_writer` writes no camera keys |
-| `check_fbx_camera_blender.py` | numeric: imported camera vs `flow_camera.npz`, `place_at_origin`, `tpose` | **not written**, same reason |
+| `check_fbx_camera_cpp.py` | numeric: reads the written FBX back — camera Model/NodeAttribute, focal from `K`, key grid, the tracked travel `C_f − C_0`, the view direction vs `flow_camera.npz`, `--camera-move 0` still, and a track shorter than the take | **written 2026-12-02**; the camera node, 27.02 mm lens from fx 1441.1 over 1920, travel to 2e-11 m and view to 0.013° all read back |
+| `check_fbx_camera_blender.py` | numeric: imported camera vs `flow_camera.npz`, `place_at_origin`, `tpose` | **not written**: the FBX reader above does the numeric comparison, so Blender would only re-assert the importer; the `tpose` key offset (the camera is keyed on the body's grid, not the prepended T-pose's) is the case it would add |
 | `check_export_settings_cpp.py` | option validation + stage key | present |
 | `check_rig_import.py` | `rig.json` schema, hierarchy integrity, names as imported | **only the C++ half exists here** (`check_rig_import_cpp.py`); the Python one belongs to the reference tree |
 | `check_retarget_generic_cpp.py` | user-rig solve vs the 52-joint special case on the same input | **not written and nothing is missing**: the source side is always the 52-joint take and `check_retarget_rig_cpp.py` already retargets onto a 149-bone character |
 | `check_rigmap_roundtrip.py` | `map.json` + presets: save/load, mirror, reset, proportion refit | **not under that name**: the map is gated by `check_character_api_cpp.py` and `check_character_presets_cpp.py`, and the L/R flip by the assembly selftest (`flip=true`) |
 | `check_glb_cpp.py` | GLB header/chunk layout, accessor bounds, reader round-trip | **not written; this port has no GLB writer** |
 | `check_vrma_cpp.py` | humanoid bone set, channel count, frame rate, root translation | **not written; the port exports VMD, BVH and FBX, not VRMA** |
-| `check_npz_export_cpp.py` | key set, shapes, dtype, fps | **not written; there is no NPZ export route** |
+| `check_npz_export_cpp.py` | key set, shapes, dtype, fps, and every axis-angle pose rebuilding the prediction's 6D matrix | **written 2026-12-02**; worst element 1.0e-07, with `check_npz_route_cpp.py` holding the route (404/400, shapes, receipt, stale, serving) |
 | `check_sole_level_cpp.py` | vs vendored reference, no-op at 0, pivot untouched | **not written; the reference module never existed** — see C1, which also says what is gated instead |
 | `check_torso_fuse_cpp.py` | vs vendored reference, bone lengths, identity case | **not written; the reference module never existed** — see C2 |
 | `check_face_params_cpp.py` | vs vendored reference over a recorded capture; three states; held is bit-identical | present |

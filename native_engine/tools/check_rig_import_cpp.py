@@ -10,6 +10,7 @@ usage: check.cmd check_rig_import_cpp.py [--descriptor <folder>]
 """
 from __future__ import annotations
 
+import os
 import argparse
 import json
 import struct
@@ -21,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 
 

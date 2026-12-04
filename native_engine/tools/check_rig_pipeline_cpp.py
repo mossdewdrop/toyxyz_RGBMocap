@@ -9,6 +9,7 @@ usage: check.cmd check_rig_pipeline_cpp.py
 """
 from __future__ import annotations
 
+import os
 import argparse
 import os
 import re
@@ -23,7 +24,7 @@ RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 IMPORT = RELEASE / "rig_import.exe"
 INFER = RELEASE / "rig_infer.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 
 
 def blender_executable() -> Path | None:

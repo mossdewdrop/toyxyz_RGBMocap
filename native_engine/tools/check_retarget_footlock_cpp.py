@@ -17,6 +17,7 @@ usage: check.cmd check_retarget_footlock_cpp.py
 """
 from __future__ import annotations
 
+import os
 import importlib.util
 import json
 import subprocess
@@ -31,7 +32,7 @@ RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 TOOL = RELEASE / "retarget_rig.exe"
 IMPORT = RELEASE / "rig_import.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 CONTACTS = ROOT / "projects" / "_native_sam_test" / "person_001" / "corrected_initial_contacts.npz"
 SOURCE_FLOOR = -0.013   # the Python-era record's floor for that take

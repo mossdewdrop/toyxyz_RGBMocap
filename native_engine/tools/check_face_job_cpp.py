@@ -17,6 +17,7 @@ usage: check.cmd check_face_job_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import subprocess
@@ -32,12 +33,13 @@ from runtime_names import exe, link_tree
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data"))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_workspace_cpp import SERVER, browser, dump, fixture  # noqa: E402
 
-CLOSE_UP = Path(r"U:\toyxyz_RGBMocap\example_data\halfbody\video.mp4")
+CLOSE_UP = EXAMPLE / "halfbody" / "video.mp4"
 PORT = 8905
 CHANNELS = 24
 

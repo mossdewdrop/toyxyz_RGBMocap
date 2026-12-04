@@ -27,6 +27,16 @@ struct Weight {
 
 const std::vector<Weight>& weights();
 
+// The whole ARKit 1.0 blendshape set in Apple's own order. `weights()` drives 28 of the 52;
+// a consumer expects the complete set, so the export writes every name and leaves a zero where
+// this stage has no channel for it.
+const std::vector<std::string>& canonical();
+
+// The side-aware comparison key: case, underscores and the two spellings of a side — `_L`/`L`
+// (Blender, Unreal) and `Left` (Apple's API) — collapse to one form, so a head or a target
+// vocabulary named either way meets the mapping. Two names with the same key are one weight.
+std::string key(const std::string& name);
+
 // Head pose channels the mapping cannot express, by name.
 const std::vector<std::string>& pose_channels();
 

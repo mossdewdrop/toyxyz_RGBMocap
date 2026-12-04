@@ -167,9 +167,10 @@ struct Actor {
     std::string body;      // the body's own rig, bound by the skinned surface
     std::string geometry;  // skinned surface, relative
     std::string bind;      // bone names beside the animation, relative
-    // An imported MMD character stands in for the recorded body: its PMX (mesh and rig) and
-    // the retargeted take that drives it, both relative to the bundle folder.
-    std::string character_pmx;
+    // An imported character stands in for the recorded body: its model file (PMX/VRM/GLB/FBX)
+    // and the retargeted take that drives it, both relative to the bundle folder.
+    std::string character_file;
+    std::string character_kind;
     std::string character_take;
 };
 
@@ -443,9 +444,9 @@ int main(int argc, char** argv) {
     }
     const bool prepend_tpose = flag(argc, argv, "--prepend-tpose");
     const std::string profile = option(argc, argv, "--profile");
-    // The MMD character the project should carry instead of the recorded surface: the PMX
-    // itself and the assembled character's rig and slot map, which the take is solved from.
-    const std::string character_pmx = option(argc, argv, "--character");
+    // The character the project should carry instead of the recorded surface: the model file
+    // (PMX/VRM/GLB/FBX) and the assembled character's rig and slot map, which the take is solved from.
+    const std::string character_model = option(argc, argv, "--character");
     const std::string character_dir = option(argc, argv, "--character-dir");
     const std::string character_name = option(argc, argv, "--character-name");
     // The body and the camera must stand in one world. The take's own placed camera travels
@@ -454,8 +455,10 @@ int main(int argc, char** argv) {
     const bool origin = flag(argc, argv, "--origin");
     const std::string scene_camera_text = option(argc, argv, "--scene-camera");
     std::error_code camera_code;
-    const bool placed_camera =
-        scene_camera_text.empty() && fs::is_regular_file(project / "motion_camera.npz", camera_code);
+    bool placed_camera =
+        scene_camera_text.empty() &&
+        (fs::is_regular_file(project / "flow_camera.npz", camera_code) ||
+         fs::is_regular_file(project / "motion_camera.npz", camera_code));
     std::string error;
 
     Value manifest;
@@ -477,6 +480,48 @@ int main(int argc, char** argv) {
         if (window->is_array() && window->items().size() == 2)
             take_begin = static_cast<int>(window->items()[0].integer64());
     if (stem.empty()) stem = "RGB MoCap motion";
+
+    // Character Foot lock: this tool solves the character take for the bundle, so the
+    // project's correction setting has to be honoured here the way the take route honours
+    // it — resolved up front, because a missing plan should stop the export before the
+    // minutes-long animation pass, not after it.
+    bool foot_lock = false;
+    fs::path foot_contacts;
+    double foot_source_floor = 0.0;
+    bool foot_has_source_floor = false;
+    bool foot_prefix_frame = false;
+    if (const Value* correction = manifest.find("correction"))
+        if (const Value* value = correction->find("character_foot_lock"))
+            foot_lock = value->boolean();
+    if (foot_lock) {
+        std::error_code contact_code;
+        const fs::path own = project / "corrected_initial.npz";
+        const fs::path legacy = project / "corrected_initial_contacts.npz";
+        if (fs::is_regular_file(own, contact_code))
+            foot_contacts = own;
+        else if (fs::is_regular_file(legacy, contact_code))
+            foot_contacts = legacy;
+        if (foot_contacts.empty()) {
+            std::fprintf(stderr,
+                         "error: character foot lock needs the correction's stances: "
+                         "apply the correction first\n");
+            return 1;
+        }
+        Value report;
+        bool reported = false;
+        if (project::read_json((project / "corrected_initial_correction.json").generic_string(),
+                               reported, report, error) &&
+            reported) {
+            if (const Value* value = report.find("floor"))
+                if (value->is_number()) {
+                    foot_source_floor = value->number();
+                    foot_has_source_floor = true;
+                }
+        }
+        if (const Value* exported = manifest.find("export"))
+            if (const Value* tpose = exported->find("tpose"))
+                foot_prefix_frame = tpose->boolean();
+    }
 
     // Who goes into the project: the cast the server wrote, or the one take this
     // command was given.
@@ -582,16 +627,21 @@ int main(int argc, char** argv) {
             (fs::path(engine_text) / platform::exe("export_flow")).generic_string();
         if (!run_child(exporter, arguments, {}, status, error)) return fail(error);
         if (status != 0) return fail("the animation export failed");
-        if (!character_pmx.empty()) {
+        if (!character_model.empty()) {
             // The character is retargeted from the same BVH the deliverable is cut from, in the
-            // character's own folder, so the project carries the take the page would play. A PMX
-            // and its mesh travel with the bundle; the take is written beside them.
+            // character's own folder, so the project carries the take the page would play.
             const fs::path one(character_dir);
             if (character_dir.empty() || !fs::is_regular_file(one / "rig.json", code) ||
                 !fs::is_regular_file(one / "map.json", code))
                 return fail("the character has no rig or slot map");
-            if (!copy_file_bytes(character_pmx, staging / "character.pmx", error))
+            std::string ext = fs::path(character_model).extension().generic_string();
+            for (char& letter : ext)
+                letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+            if (ext.empty()) ext = ".pmx";
+            const std::string bundled_model = "character" + ext;
+            if (!copy_file_bytes(character_model, staging / bundled_model, error))
                 return fail(error);
+            std::string kind = (ext == ".pmx" || ext == ".pmd") ? "pmx" : ext.substr(1);
             // `--rig` is the character folder: the descriptor is read from rig.json and
             // rig.bin inside it.
             std::vector<std::string> retarget{"--source",
@@ -604,12 +654,26 @@ int main(int argc, char** argv) {
                                               (staging / "character_take.bvh").generic_string(),
                                               "--out-fbx",
                                               (staging / "character_take.fbx").generic_string()};
+            if (foot_lock) {
+                retarget.push_back("--foot-lock");
+                retarget.push_back("--contacts");
+                retarget.push_back(foot_contacts.generic_string());
+                if (foot_has_source_floor) {
+                    retarget.push_back("--source-floor");
+                    retarget.push_back(std::to_string(foot_source_floor));
+                }
+                if (foot_prefix_frame) {
+                    retarget.push_back("--prefix-frames");
+                    retarget.push_back("1");
+                }
+            }
             if (!run_child((fs::path(engine_text) / platform::exe("retarget_rig")).generic_string(),
                            retarget, {}, status, error))
                 return fail(error);
             if (status != 0) return fail("the character retarget failed");
             Actor& named = actors[index];
-            named.character_pmx = "character.pmx";
+            named.character_file = bundled_model;
+            named.character_kind = kind;
             named.character_take = "character_take.fbx";
             named.fbx = named.character_take;
         }
@@ -634,9 +698,18 @@ int main(int argc, char** argv) {
         if (std::abs(k[1]) > 1e-6) return fail("the camera intrinsics carry skew");
     } else {
         artifacts::Archive camera_file;
-        if (!artifacts::load_any((placed_camera ? project / "motion_camera.npz"
-                                                : project / "flow_camera.npz").generic_string(),
-                                 camera_file, error))
+        fs::path camera_source;
+        if (fs::is_regular_file(staging / "motion_camera.npz", camera_code)) {
+            camera_source = staging / "motion_camera.npz";
+            placed_camera = true;
+        } else if (fs::is_regular_file(project / "motion_camera.npz", camera_code)) {
+            camera_source = project / "motion_camera.npz";
+            placed_camera = true;
+        } else {
+            camera_source = project / "flow_camera.npz";
+            placed_camera = false;
+        }
+        if (!artifacts::load_any(camera_source.generic_string(), camera_file, error))
             return fail("no camera track: " + error);
         const artifacts::Array* camera_track = camera_file.find("camera_RT_yup");
         if (camera_track == nullptr || camera_track->dtype != artifacts::Dtype::F32 ||
@@ -658,7 +731,7 @@ int main(int argc, char** argv) {
             // is already metric in the take's world and is carried as it stands.
             if (animate && !placed_camera) {
                 for (int axis = 0; axis < 3; ++axis)
-                    track[static_cast<size_t>(frame) * 16 + 3 + static_cast<size_t>(axis)] *=
+                    track[static_cast<size_t>(frame) * 16 + static_cast<size_t>(axis) * 4 + 3] *=
                         scale;
             } else if (!animate) {
                 for (int cell = 0; cell < 16; ++cell)
@@ -708,6 +781,31 @@ int main(int argc, char** argv) {
         }
     }
 
+    // -- facial expression track, when the face stage ran ---------------------
+    std::string face_arkit_file;
+    {
+        std::error_code face_code;
+        const fs::path face_params = project / "face_params.npz";
+        const fs::path existing_arkit = project / "face_arkit.json";
+        const fs::path staged_arkit = staging / "face_arkit.json";
+        const fs::path arkit_tool = fs::path(engine_text) / platform::exe("face_arkit_export");
+        if (fs::is_regular_file(face_params, face_code) &&
+            fs::is_regular_file(arkit_tool, face_code)) {
+            int face_status = 1;
+            std::string face_error;
+            std::vector<std::string> face_args{"--input", face_params.generic_string(),
+                                               "--out", staged_arkit.generic_string()};
+            if (run_child(arkit_tool.generic_string(), face_args, {}, face_status, face_error) &&
+                face_status == 0 && fs::is_regular_file(staged_arkit, face_code)) {
+                face_arkit_file = "face_arkit.json";
+            }
+        } else if (fs::is_regular_file(existing_arkit, face_code)) {
+            std::string copy_err;
+            if (copy_file_bytes(existing_arkit, staged_arkit, copy_err))
+                face_arkit_file = "face_arkit.json";
+        }
+    }
+
     // -- what the scene builder reads ----------------------------------------
     {
         Value job = Value::object();
@@ -721,6 +819,7 @@ int main(int argc, char** argv) {
         job.set("prepend_tpose", Value(prepend_tpose));
         job.set("video_offset", Value(int64_t{take_begin}));
         job.set("camera_track", bake_camera ? Value("camera.npy") : Value());
+        if (!face_arkit_file.empty()) job.set("face_arkit", Value(face_arkit_file));
         job.set("camera_mode",
                 Value(!scene_camera_text.empty()
                           ? "Stored FlowHMR camera; shared scene placement"
@@ -742,7 +841,10 @@ int main(int argc, char** argv) {
             entry.set("end", Value(int64_t{frames}));
             if (!actor.character_take.empty()) {
                 Value character = Value::object();
-                character.set("pmx", Value(actor.character_pmx));
+                character.set("file", Value(actor.character_file));
+                character.set("kind", Value(actor.character_kind));
+                if (actor.character_kind == "pmx")
+                    character.set("pmx", Value(actor.character_file));
                 character.set("take", Value(actor.character_take));
                 if (!character_name.empty()) character.set("name", Value(character_name));
                 entry.set("character", std::move(character));
@@ -826,7 +928,8 @@ int main(int argc, char** argv) {
     }
     if (!fs::is_regular_file(staging / (stem + ".blend"), code))
         return fail("Blender did not save the project");
-    for (const char* name : {"blend-job.json", "blender.log", "camera.npy"})
+    for (const char* name : {"blend-job.json", "blender.log", "camera.npy",
+                             "motion_camera.npz", "face_arkit.json"})
         fs::remove(staging / name, code);
     for (const Actor& actor : actors) {
         if (actor.character_take.empty()) fs::remove(staging / actor.fbx, code);

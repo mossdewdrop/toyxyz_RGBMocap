@@ -180,6 +180,10 @@ struct Mesh {
     std::vector<int32_t> indices;
     std::vector<float> weights;
     std::vector<int32_t> pairs;
+    // Optional: the importer records a uv layer and one material index per triangle, and the
+    // preview textures what it draws instead of shading it flat.
+    std::vector<float> uvs;
+    std::vector<int32_t> materials;
 };
 
 struct Descriptor {
@@ -249,6 +253,8 @@ bool load_descriptor(const std::string& folder, Descriptor& out, std::string& er
         const std::string indices_name = buffer_name("indices");
         const std::string weights_name = buffer_name("weights");
         const std::string pairs_name = buffer_name("pairs");
+        const std::string uv_name = buffer_name("uv");
+        const std::string materials_name = buffer_name("materials");
         const char* positions = slice_of(positions_name);
         const char* indices = slice_of(indices_name);
         const char* weights = slice_of(weights_name);
@@ -273,6 +279,21 @@ bool load_descriptor(const std::string& folder, Descriptor& out, std::string& er
                             reinterpret_cast<const float*>(weights) + weight_count);
         mesh.pairs.assign(reinterpret_cast<const int32_t*>(pairs),
                           reinterpret_cast<const int32_t*>(pairs) + pair_count);
+        if (!uv_name.empty() && table.count(uv_name) != 0) {
+            if (const char* uv = slice_of(uv_name)) {
+                const size_t uv_count = count_of(uv_name);
+                mesh.uvs.assign(reinterpret_cast<const float*>(uv),
+                                reinterpret_cast<const float*>(uv) + uv_count);
+            }
+        }
+        if (!materials_name.empty() && table.count(materials_name) != 0) {
+            if (const char* material = slice_of(materials_name)) {
+                const size_t material_count = count_of(materials_name);
+                mesh.materials.assign(reinterpret_cast<const int32_t*>(material),
+                                      reinterpret_cast<const int32_t*>(material) +
+                                          material_count);
+            }
+        }
         out.meshes.push_back(std::move(mesh));
     }
     return true;
@@ -431,12 +452,41 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The uv layer and the material each triangle uses, in the same order as the two streams
+    // above. A mesh that does not contribute one leaves zeros, so the offsets stay aligned.
+    std::vector<float> uvs;
+    std::vector<uint32_t> triangle_materials;
+    size_t uv_total = 0;
+    size_t material_total = 0;
+    for (const Mesh& mesh : descriptor.meshes) {
+        const size_t vertices_here = mesh.positions.size() / 3;
+        const size_t triangles_here = mesh.indices.size() / 3;
+        if (mesh.uvs.size() == vertices_here * 2) {
+            uvs.insert(uvs.end(), mesh.uvs.begin(), mesh.uvs.end());
+            uv_total += vertices_here;
+        } else {
+            uvs.insert(uvs.end(), vertices_here * 2, 0.0f);
+        }
+        if (mesh.materials.size() == triangles_here) {
+            for (int32_t material : mesh.materials)
+                triangle_materials.push_back(static_cast<uint32_t>((std::max)(0, material)));
+            material_total += triangles_here;
+        } else {
+            triangle_materials.insert(triangle_materials.end(), triangles_here, 0u);
+        }
+    }
+    const std::string uv_name = "char_uv.f32";
+    const std::string material_name = "char_material.u32";
+
     const std::string vertices_name = "char_vertices.f32";
     const std::string faces_name = "char_faces.u32";
     if (!write_bytes((out / vertices_name).string(), output.data(),
                      output.size() * sizeof(float), error) ||
         !write_bytes((out / faces_name).string(), faces.data(),
-                     faces.size() * sizeof(uint32_t), error)) {
+                     faces.size() * sizeof(uint32_t), error) ||
+        !write_bytes((out / uv_name).string(), uvs.data(), uvs.size() * sizeof(float), error) ||
+        !write_bytes((out / material_name).string(), triangle_materials.data(),
+                     triangle_materials.size() * sizeof(uint32_t), error)) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
         return 1;
     }
@@ -447,9 +497,13 @@ int main(int argc, char** argv) {
     record.set("triangle_count", jsonlite::Value(static_cast<int64_t>(triangle_total)));
     record.set("vertices", jsonlite::Value(vertices_name));
     record.set("triangles", jsonlite::Value(faces_name));
+    // Only when every mesh contributed: a partial stream would misalign the triangle order.
+    if (uv_total == vertex_total) record.set("uv", jsonlite::Value(uv_name));
+    if (material_total == triangle_total)
+        record.set("material", jsonlite::Value(material_name));
     record.set("geometry", jsonlite::Value(
         "character LBS: q = pose + R * C * (p - rest), the take's own rest-relative "
-        "convention; no textures, normals or smoothing"));
+        "convention; no normals or smoothing"));
     if (!project::atomic_json((out / "char_mesh.json").string(), record, error)) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
         return 1;

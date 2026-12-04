@@ -19,6 +19,7 @@ usage: check.cmd check_retarget_soles_cpp.py
 """
 from __future__ import annotations
 
+import os
 import importlib.util
 import subprocess
 import sys
@@ -32,7 +33,7 @@ RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 TOOL = RELEASE / "retarget_rig.exe"
 IMPORT = RELEASE / "rig_import.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 PENETRATION = 0.002   # metres; B4's acceptance
 FOOT_BONES = 6        # the bones lowest in the rest pose are the ankles and toes

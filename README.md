@@ -128,8 +128,9 @@ dist/
   engine/    inference services (detector, reid, sam, flow_dit, vggt, hamer)
              and the pipeline stages (people_stage, flowhmr_project, face_track,
              correct_flow, export_flow, export_mesh, export_character_mesh,
-             rig_import, rig_infer, retarget_rig, vmd_export, face_arkit_export,
-             refine_camera, make_take, probes), plus the Blender-side importer
+             rig_import, rig_infer, retarget_rig, vmd_export, npz_export,
+             vrma_export, character_glb, face_arkit_export, refine_camera,
+             make_take, probes), plus the Blender-side importer
              (rig_import.py, mmd_tools/, opencc/)
   models/    graphs/*.onnx, body_models/smplh/neutral/model.npz,
              yolo/, reid/
@@ -228,11 +229,35 @@ collapsible console at the bottom.
   and can be started alone: `face_track` follows the face through the take and
   reduces its 478-point landmark set to 24 named channels — jaw open, side and
   forward, blink and squint per eye, gaze, head yaw/pitch/roll — into
-  `face_params.npz`. The ARKit export maps those onto a 52-name blendshape head
-  and writes the 28 weights the supplied head can actually show, reporting what it
-  cannot rather than writing a key that animates nothing; a rotation stays a pose
-  and is never folded into a weight. Expression bones and MMD morph keys read the
-  same channels.
+  `face_params.npz`. The ARKit export writes the whole 52-name blendshape
+  vocabulary — driving 28 of them, zero elsewhere, and narrowed to the names the
+  supplied head actually has (reporting what it cannot show rather than writing a
+  key that animates nothing); a rotation stays a pose and is never folded into a
+  weight. Expression bones and MMD morph keys read the same channels.
+- Trying the face deliverables in Blender without a recorded close-up:
+  `python dist/engine/face_sample.py --out face_params.npz` writes a demo take
+  (blinks, jaw, gaze, smile). From it `face_arkit_export --face face_params.npz
+  --glb <head.vrm|head.glb> --out face_arkit.json` — a `.vrm` is a GLB — and
+  `face_points_probe --in ... --out face_points.json`, `face_rig_export --out
+  face_rig.json`. Keep them with the character file under one name
+  (`anna_head.glb`, `anna_face_arkit.json`, `anna_face_points.json`,
+  `anna_face_rig.json`, `anna_face_params.npz`): in Blender, Text Editor → Run
+  Script opens the file browser, and **one pick is enough**. The document names the
+  take — the part before the first `_` — and the run brings in the rest: the
+  character file is imported (VRM/GLB/GLTF/FBX; a PMX needs MMD Tools first), the
+  ARKit weights become shape-key animation on the head (the VRoid/PerfectSync head
+  in `models/face/` carries all 52), and the rig run also builds the driver points
+  and hangs the bones from the model's head bone. Each dialog's sidebar carries the
+  options the command line takes, and a JSON older than its npz is reported as a
+  take that has since been re-run. A refusal is reported in the dialog and Blender
+  stays open; only a background run (`blender -b`) carries an exit code.
+- One click, one file: the export dialog takes a head and returns a Blender project. The
+  head is uploaded, judged against ARKit's 52 shapes, and — when it can show them — the
+  project's own expression track is keyed on its shape keys, the driver points and the bone
+  rig are built on top, and `face.blend` comes back ready to play. A head that cannot show
+  the vocabulary is refused before Blender runs, with the names it lacks; a project with no
+  face parameters is refused before that. `check_face_blend_route_cpp.py` drives the whole
+  route and then opens the file it produced.
 - Export BVH as the plain skeleton or the Character Studio flavour (3ds Max
   Biped), optionally led by a T-pose frame, placed at the origin, or with a
   symmetric rest pose (paired limbs averaged and mirrored, central chain
@@ -250,13 +275,15 @@ collapsible console at the bottom.
   tracked view or the shared scene camera. An independent COLMAP solve of the same
   clip lands on the same path (0.574 m against 0.594 m, 2.7 cm mean residual after
   one similarity alignment), so the travel is measured, not invented.
-- Import a character: File ▸ Rig Assembly… takes an FBX or a PMX/PMD. The import
-  runs inside Blender with the vendored MMD Tools add-on; it reads the file's own
-  unit record (a file can label itself centimetres and hold metre-sized numbers),
-  normalises a character that arrives outside 5 cm..20 m to metres, measures bone
-  lengths from the joints when a joint-only FBX hands every bone the same default,
-  and keeps UTF-8 bone names. IK targets, deform copies and dummies are not
-  treated as limbs.
+- Import a character: File ▸ Rig Assembly… takes an FBX or a PMX/PMD, or a `.zip` of
+  the character's folder — a PMX points at its textures by a path beside the model,
+  so a one-file upload cannot carry them and the archive is unpacked before the
+  import. The import runs inside Blender with the vendored MMD Tools add-on; it
+  reads the file's own unit record (a file can label itself centimetres and hold
+  metre-sized numbers), normalises a character that arrives outside 5 cm..20 m to
+  metres, measures bone lengths from the joints when a joint-only FBX hands every
+  bone the same default, and keeps UTF-8 bone names. IK targets, deform copies and
+  dummies are not treated as limbs.
 - Assemble it: the rig panel lists the slots down the chains rather than as one
   flat column — hips carry the spine and the legs, the spine carries the neck and
   the arms, hands have their own pages — fills in what geometry can prove and
@@ -586,7 +613,7 @@ the names the server spawns, which is what a clean install breaks on first.
 page does and asserts every stage, the BVH, the FBX, the preview surface and the
 export receipt.
 
-A full run is 113 checks — 111 `check_*_cpp.py` plus 2 `check_*_import.py` — and
+A full run is 128 checks — 126 `check_*_cpp.py` plus 2 `check_*_import.py` — and
 they fall into seven kinds:
 
 - **numerical parity** with the reference implementation — video decode, detector,
@@ -596,7 +623,8 @@ they fall into seven kinds:
   token block) and HaMeR (orthonormality, masks, the merge) — because the GPU
   kernels and the two video decoders move the numbers by more than a tolerance;
 - **character** — rig import and mapping, fingers, clavicles, soles, empty
-  contacts, takes, presets and the assembly API, and VMD against a PMX name table;
+  contacts, takes, presets and the assembly API, a zipped character folder unpacked
+  and imported with its textures, and VMD against a PMX name table;
 - **face** — the stage's channels, expression bones, the C1c values against a
   close-up, and the ARKit mapping held to what a reader would expect (weights
   clamp to 0..1, a one-sided blink stays one-sided, a gaze turns the eyes opposite
@@ -615,12 +643,19 @@ English one, and `check_project_admin_cpp.py` covers the project routes the
 workspace uses (detail, thumbnails, rename, takes, copy). The character round adds
 `check_rig_pipeline_cpp.py` (import through Blender, map, retarget, take),
 `check_character_presets_cpp.py`, `check_face_arkit_cpp.py` and
-`check_vmd_export_cpp.py`; the last re-reads the morph keys it wrote.
+`check_vmd_export_cpp.py`; the last re-reads the morph keys it wrote. The pose
+deliverables add `check_npz_export_cpp.py` and `check_npz_route_cpp.py`,
+`check_vrma_cpp.py` and `check_vrma_route_cpp.py`, `check_glb_cpp.py`,
+`check_character_glb_cpp.py`, `check_blend_camera_cpp.py` and
+`check_fbx_camera_cpp.py`.
 
 ## What is not ported
 
-The engine runs FlowHMR end to end, exports BVH, FBX, VMD and a preview video,
-and retargets a take onto an imported PMX or FBX rig. The workspace keeps the
+The engine runs FlowHMR end to end and retargets a take onto an imported PMX or
+FBX rig. It exports BVH, FBX, a Blender project, a preview video, an MMD motion
+(VMD, with the camera and the expression track), a neutral pose archive (NPZ), a
+VRM Animation (VRMA) and a skinned glTF of the character (`POST .../characters/<name>/glb`,
+with its materials and base-colour textures embedded). The workspace keeps the
 original controls for everything the native engine cannot serve in place,
 disabled, with a translated note:
 

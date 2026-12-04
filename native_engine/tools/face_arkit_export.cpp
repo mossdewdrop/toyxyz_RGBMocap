@@ -1,10 +1,15 @@
 // The face stage's channels as ARKit blendshape weights, for a blendshape head.
 //
-// usage: face_arkit_export --face face_params.npz [--glb head.glb] [--out face_arkit.json]
+// usage: face_arkit_export --face face_params.npz [--glb head.glb|head.vrm]
+//                          [--names list.json] [--out face_arkit.json]
 //
-// The head is only read for its blendshape names (`mesh.extras.targetNames`), so a weight the model
-// cannot show is reported instead of written as if it existed. Head yaw, pitch and roll are a pose,
-// not a weight, and are reported separately.
+// The document names the whole ARKit vocabulary (a `.vrm` works as the head: it is a GLB), and
+// `--names` replaces it with a target rig's own list — any count, either spelling of a side — so a
+// rig that ships 52, 57 or a hundred weights is driven by the keys it actually has. The head is
+// read for its blendshape names (`mesh.extras.targetNames`), so a weight the model cannot show is
+// reported instead of written as if it existed. Head yaw, pitch and roll are a pose, not a
+// weight, and are reported separately.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -74,6 +79,35 @@ std::vector<std::string> blendshape_names(const std::string& path) {
     return names;
 }
 
+// A target rig's own weight names: a JSON array of strings, or one name per line.
+std::vector<std::string> vocabulary(const std::string& path) {
+    const std::string text = read_text(path);
+    std::vector<std::string> names;
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && text[first] == '[') {
+        Value document;
+        std::string error;
+        if (!Value::parse(text, document, error)) return names;
+        for (const Value& name : document.items())
+            if (name.is_string() && !name.text().empty()) names.push_back(name.text());
+        return names;
+    }
+    size_t at = 0;
+    while (at < text.size()) {
+        const size_t end = text.find('\n', at);
+        std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? text.size() : end + 1;
+        const size_t from = line.find_first_not_of(" \t\r,");
+        const size_t to = line.find_last_not_of(" \t\r,");
+        if (from == std::string::npos) continue;
+        line = line.substr(from, to - from + 1);
+        if (line.front() == '"' && line.back() == '"' && line.size() > 1)
+            line = line.substr(1, line.size() - 2);
+        if (!line.empty()) names.push_back(line);
+    }
+    return names;
+}
+
 double number_at(const artifacts::Array* array, size_t index) {
     switch (array->dtype) {
         case artifacts::Dtype::F64:
@@ -90,10 +124,13 @@ double number_at(const artifacts::Array* array, size_t index) {
 int main(int argc, char** argv) {
     const std::string face_path = option(argc, argv, "--face");
     const std::string glb_path = option(argc, argv, "--glb");
+    const std::string names_path = option(argc, argv, "--names");
+    const std::string coverage_path = option(argc, argv, "--coverage");
     const std::string out_path = option(argc, argv, "--out");
     if (face_path.empty()) {
         std::fprintf(stderr,
-                     "usage: face_arkit_export --face <face_params.npz> [--glb <head.glb>] "
+                     "usage: face_arkit_export --face <face_params.npz> [--glb <head.glb|head.vrm>] "
+                     "[--names <list.json|list.txt>] [--coverage <coverage.json>] "
                      "[--out <face_arkit.json>]\n");
         return 2;
     }
@@ -119,19 +156,74 @@ int main(int argc, char** argv) {
     if (const artifacts::Array* rate = face.find("fps"))
         if (rate->count() > 0) fps = number_at(rate, 0);
 
+    // The document speaks the whole ARKit set, not just the 28 names this stage drives: a consumer
+    // reads a fixed vocabulary and finds a zero where the mapping has nothing to say. `--names`
+    // replaces that vocabulary with the target rig's own — any list, any spelling of a side — and a
+    // supplied head narrows whatever the vocabulary is to the names it can actually show.
     std::vector<std::string> model_names;
     if (!glb_path.empty()) model_names = blendshape_names(glb_path);
+    std::vector<std::string> output_names =
+        names_path.empty() ? face_arkit::canonical() : vocabulary(names_path);
+    if (output_names.empty()) {
+        std::fprintf(stderr, "face_arkit_export: --names %s holds no names\n",
+                     names_path.c_str());
+        return 1;
+    }
     std::vector<std::string> absent;
-    if (!model_names.empty()) {
+    const std::vector<std::string> asked_names = output_names;
+    const size_t asked = output_names.size();
+    if (!glb_path.empty()) {
+        // A head with no shapes at all narrows the list to nothing, which is the honest answer:
+        // the caller asked for a vocabulary this file cannot show.
+        std::set<std::string> shown;
+        for (const std::string& name : model_names) shown.insert(face_arkit::key(name));
+        std::vector<std::string> kept;
+        for (const std::string& name : output_names)
+            if (shown.count(face_arkit::key(name)) != 0) kept.push_back(name);
+        output_names.swap(kept);
         absent = face_arkit::missing(model_names);
-        std::printf("head: %zu blendshapes, %zu weights in the mapping, %zu it cannot show\n",
-                    model_names.size(), face_arkit::weights().size(), absent.size());
+        std::printf("head: %zu blendshapes, %zu names asked for, %zu the head cannot show; "
+                    "%zu written\n",
+                    model_names.size(), asked, absent.size(), output_names.size());
         for (const std::string& name : absent) std::printf("  not in the head: %s\n", name.c_str());
     }
+    // What a caller needs to decide whether the head is suitable, in one file: the vocabulary it
+    // was asked for, what it can show, and what it cannot. A page offering "export a face blend"
+    // reads this rather than scraping the log.
+    if (!coverage_path.empty()) {
+        Value coverage = Value::object();
+        coverage.set("head", Value(static_cast<int64_t>(model_names.size())));
+        coverage.set("asked", Value(static_cast<int64_t>(asked)));
+        Value written_names = Value::array();
+        for (const std::string& name : output_names) written_names.push(Value(name));
+        coverage.set("written", std::move(written_names));
+        // Every name the caller asked for that the head cannot show — the vocabulary, not only the
+        // 28 the mapping drives: a consumer of the file is told which keys it will not get.
+        std::set<std::string> shown_keys;
+        for (const std::string& name : output_names) shown_keys.insert(face_arkit::key(name));
+        Value missing_names = Value::array();
+        for (const std::string& name : asked_names)
+            if (shown_keys.count(face_arkit::key(name)) == 0) missing_names.push(Value(name));
+        coverage.set("missing", std::move(missing_names));
+        std::ofstream file(coverage_path, std::ios::binary);
+        file << coverage.dump();
+    }
+
+    // Which driven weight fills each output name; -1 is a name this stage leaves at zero.
+    std::vector<int> source(output_names.size(), -1);
+    for (size_t slot = 0; slot < output_names.size(); ++slot)
+        for (size_t index = 0; index < face_arkit::weights().size(); ++index)
+            if (face_arkit::key(output_names[slot]) ==
+                face_arkit::key(face_arkit::weights()[index].name)) {
+                source[slot] = static_cast<int>(index);
+                break;
+            }
 
     const std::vector<float> weights = face_arkit::compute(channels, frames);
-    std::printf("frames=%lld fps=%.3f weights=%zu pose_channels=%zu\n",
-                static_cast<long long>(frames), fps, face_arkit::weights().size(),
+    const size_t driven = static_cast<size_t>(
+        std::count_if(source.begin(), source.end(), [](int index) { return index >= 0; }));
+    std::printf("frames=%lld fps=%.3f weights=%zu driven=%zu pose_channels=%zu\n",
+                static_cast<long long>(frames), fps, output_names.size(), driven,
                 face_arkit::pose_channels().size());
     if (out_path.empty()) return 0;
 
@@ -140,8 +232,7 @@ int main(int argc, char** argv) {
     document.set("fps", Value(fps));
     document.set("frames", Value(frames));
     Value names = Value::array();
-    for (const face_arkit::Weight& weight : face_arkit::weights())
-        names.push(Value(std::string(weight.name)));
+    for (const std::string& name : output_names) names.push(Value(name));
     document.set("names", std::move(names));
     Value pose = Value::array();
     for (const std::string& name : face_arkit::pose_channels()) pose.push(Value(name));
@@ -149,9 +240,14 @@ int main(int argc, char** argv) {
     Value rows = Value::array();
     for (int64_t frame = 0; frame < frames; ++frame) {
         Value row = Value::array();
-        for (size_t index = 0; index < face_arkit::weights().size(); ++index)
-            row.push(Value(static_cast<double>(
-                weights[static_cast<size_t>(frame) * face_arkit::weights().size() + index])));
+        for (size_t slot = 0; slot < output_names.size(); ++slot) {
+            const int index = source[slot];
+            row.push(Value(index < 0 ? 0.0
+                                     : static_cast<double>(
+                                           weights[static_cast<size_t>(frame) *
+                                                       face_arkit::weights().size() +
+                                                   static_cast<size_t>(index)])));
+        }
         rows.push(std::move(row));
     }
     document.set("weights", std::move(rows));

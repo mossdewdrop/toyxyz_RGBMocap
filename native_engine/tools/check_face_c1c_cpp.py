@@ -56,6 +56,7 @@ usage: check.cmd check_face_c1c_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import subprocess
@@ -66,9 +67,10 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data"))
 EXE = ROOT / "native_engine" / "build_gpu" / "Release" / "face_track.exe"
 MODELS = ROOT / "models" / "graphs" / "face"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\halfbody\video.mp4")
+FIXTURE = EXAMPLE / "halfbody" / "video.mp4"
 EXPECTED = (2048, 1080)   # the supplied close-up; anything else is a different fixture
 
 # The body box a real project's tracker would carry for this framing (upper body, head

@@ -580,6 +580,14 @@ three now take the reconstructed view (`<project>/flow_camera.npz`: `camera_RT_y
   track at every sampled frame, the pelvis within 3 cm of the origin, the actor in frame.
   A shared-scene bundle keeps the unshifted world, which is the one the cast stands in.
 
+**The bundle's camera is gated now (2026-12-02).** The two fixes above — the body and the
+camera standing in two worlds, and the transposed world-to-camera matrix — were confirmed by
+looking in Blender and nothing in the suite could catch a regression. `check_blend_camera_cpp.py`
+builds a bundle from a recorded take, opens the saved `.blend`, and reads the scene camera back
+at three frames: position **1.7e-08 m** from `motion_camera.npz`, view **0.000°**, lens
+**27.0211 mm** from the intrinsics, and the take's own root **0.000 m** off the origin the
+camera is placed against. It skips, saying so, without Blender or the fixture.
+
 ### B2g. VMD resamples any frame rate (2026-12-01)
 
 The writer used to accept only whole multiples of 30 and refused a 25 fps take — which is the
@@ -726,6 +734,15 @@ back to the inference) and **strictly** on write (a bad value is a 400, never a
 silently dropped slot). `check_character_api_cpp.py` imports the fixture, starts
 `mocap_server`, and asserts the list, the inferred 20/22 slots, the save, the
 "map" flag coming back, and all four refusals. It passes.
+
+A character is published as a folder — a PMX names its textures by a path beside the
+model — and the page's picker sends one file, so the upload takes a `.zip` and
+`rig_import.py` unpacks it next to the upload and imports the model inside
+(`check_character_zip_cpp.py`, built from scratch: the model inside is imported, the
+texture is found beside it, a zip with no model is refused). The application records
+the model the import actually ran on (`import.json` → `model`, `model_name`, `kind`),
+which is what keeps a zipped character an MMD model for the export dialog and for the
+VMD route (`check_character_zip_route_cpp.py`, over HTTP).
 
 Still open: the panel itself — three.js bone picking over the descriptor's
 positions, the guided order, auto-mirror, the one-click L/R flip, and showing the
@@ -1770,13 +1787,104 @@ consistent with the stated convention — a bone's local quaternion is taken to 
 `world = parent ∘ local`, and VMD rotations are parent-relative. The ±Z handedness change
 and the character's facing direction are unverified. The grants are honoured only in the negative sense that no granted
 bone is keyed; a model that granted a bone the take *does* animate would be refused, not
-solved. The exporter always writes root travel (there is no on/off option yet), writes no
-morph, camera or light track, and puts no per-bone translation anywhere but センター. The
+solved. The exporter now writes the camera and expression tracks when the project has them
+(2026-12-01), and puts no per-bone translation anywhere but センター. The
 PMX's Chinese-modified hair bones (后发…, using 发 U+53D1) are not CP932-representable; they
-are never keyed, and the VMD writer would refuse them rather than substitute. Finally, this
+are never keyed — skipped and counted, not substituted (2026-12-02: one such name used to fail
+the whole file). Finally, this
 fixture has no 腰キャンセル cancellation bone, so upstream's `rotation_carrier` solve — the
 one that moves a hidden grant-cancelled waist turn onto a visible root — is neither
 implemented nor exercised; a model with one would need it before its VMD could be trusted.
+
+**Root motion is a choice, and two frame-count bugs came out of making it one
+(2026-12-02).** `vmd_export --root-motion reference|in-place` now writes either the take's
+whole path on センター or the vertical alone, with the horizontal frozen for an engine that
+drives the root itself; the route takes `root_motion` and the receipt records both the choice
+and the take's own travel in PMX units, so the dialog can say what an in-place file left
+behind. `check_vmd_export_cpp.py` asserts the difference is only センター's x and z, and
+refuses a third word. The export dialog carries the choice as a two-way control on the MMD
+row (disabled unless the format is MMD motion), sends it with the route, and restores it from
+the VMD receipt, so reopening the dialog shows the file that is on disk; the four strings are
+translated into all eight locales and `check_vmd_route_cpp.py` asserts both the written
+file and the refusal.
+
+**A bone the take leaves still was being keyed with a rotation (2026-12-02).** The transfer
+carried the take's *absolute* world orientation through the rest chain
+(`K = rest^T · D_anc^T · rest · D_bone`), which is the identity only where a bone's rest frame
+is the identity — true for the spine, false for everything else. The measurement: a synthetic
+take on the PMX's own bone names that turns 上半身2 by 30° and leaves every other bone at its
+rest, exported and applied through `mmd_tools`, made the static children move — **肩.L 33.8°,
+腕.L 46.7°** — and the recorded take's worst body bone read **91.0°**. The relative, rest-aligned
+form (`K = rest^T · D_anc^T · D_bone · rest`) writes the take's rotation *relative to the mapped
+ancestor*, which is the rule the retarget already uses: the same probe reads **30.0** on 上半身2
+and **0.0** on every bone under it, and the recorded take's worst body bone falls to **47.4°**
+(首) while the pose stays upright, grounded and untangled. `check_vmd_rigid_cpp.py` is that probe
+as a gate (skips without Blender or the PMX, says so), and `check_vmd_mmd_cpp.py`'s bound moved
+from 120 to 90 degrees on those numbers. Every existing `motion.vmd` is therefore out of date: the
+receipt now records the writer itself under `inputs.tool`, the way the character take records its
+solver, so GET answers `stale` until the file is written again.
+
+**The VMD can be written from the character's own take (2026-12-02).** Until now the route
+always mapped `motion.bvh`, the 52-joint body take, so the retarget's post-passes — hand
+alignment, the foot-pitch correction, the sole pass and the `root_motion` choice — never reached
+the MMD deliverable. `POST /api/projects/<id>/vmd` now takes `character`, builds from
+`characters/<id>/take.bvh` (an identity mapping, since that take is written on the PMX's own
+hierarchy) and defaults the model to the PMX the character was imported from (`import.json`); a
+character with no take, or one whose source is not a PMX, is refused rather than silently falling
+back. The receipt records the take beside the motion, and `inputs.take` makes a rebuilt take mark
+the file stale the way `inputs.motion` does for the body.
+
+That take carries 全ての親, the granted eyes and the IK bones at rest, which the writer used to
+*refuse*. It now skips them — and refuses only a take that actually turns one, which is the case
+where a key would double MMD's own maths. A structural bone is also kept out of the frame its
+descendants are keyed against, since MMD leaves it at rest. Measured through the route with a
+synthetic take on the PMX's bone names: 7 body bones keyed, 全ての親, 右目 and 右つま先ＩＫ
+skipped, and a take that turns the granted eye is refused. The dialog sends the character
+whenever the picked model was assembled from one, so the button produces that file; which take
+the file came from is in the receipt, not guessed from the extension.
+
+**Measured on a real PMX character, end to end (2026-12-02).** `check_vmd_character_cpp.py`
+runs the product path over HTTP — upload the PMX, import it through Blender, retarget the
+recorded take onto it, write the VMD from that take — and then reads the file back through
+`mmd_tools` and compares, bone by bone, the take's local joint angle with the local delta the
+model makes. The invariant is convention-free (a conjugation preserves the angle, and both the
+take's frame and MMD's own are what the two sides measure in): **194 bone angles at two keys,
+worst 0.00°**. The import takes 4.6–5.2 s.
+
+Two defects only the real path could show:
+
+- **`mmd_tools` renamed the standard bones on import** (左足 → 足.L, 腕.L …), so the retarget
+  take was written on a hierarchy of renamed joints and the VMD writer's identity mapping found
+  the few bones the add-on leaves alone — the export failed with *"cannot measure a leg on both
+  the PMX and the take"*. `rig_import.py` now imports a PMX with `rename_bones=False`: the bone
+  names are the model's own, which is what the rest of the MMD path needs.
+- **A take on the whole hierarchy carries bones whose names have no CP932 form** — this model's
+  Chinese-modified hair bones (后发…, U+53D1) — and one unnameable bone used to fail the entire
+  file. They are skipped and counted now ("bones: N not keyed, their names have no CP932
+  form"), because a VMD cannot name them at all.
+
+Two defects fell out of writing that gate, both silent until a file was re-read:
+
+- **A 30 fps take lost its last frame.** `Frame Time: 0.0333333` reads back as 30.0000003 fps,
+  so the ratio to the 30 Hz VMD clock is a hair above 1 and `floor((frames-1)/ratio)+1` drops
+  the last key: 12 frames came out as 11. A ratio within a millionth of a whole number is now
+  that number, for the body clock and the face clock alike.
+- **A face track longer than the body take was cut at the body's length.** Morph frames are
+  independent of bone frames in VMD, and a close-up face take is routinely longer than the
+  body take; the writer looped over the body's key count, so a 203-frame face track sharing a
+  31-frame body wrote 16 frames of morphs. The expression track now keeps its own 30 Hz
+  clock: measured through the route, `face_track` → VMD writes **1,827 morph keys over 203
+  frames**, against 144 before.
+
+`check_vmd_export_cpp.py` was itself dead in the tree as found: a function-local
+`import numpy as np` in `main()` shadowed the module import, so every earlier `np.` was an
+`UnboundLocalError` and the file crashed before its first assertion. With that removed it ran
+again and was found asserting the pre-resampling contract (a 60 fps fixture "should have been
+refused"), so its frame and camera expectations are now computed from the 30 Hz projection the
+exporter actually writes. The VMD row's browser selftest also reads `remembered=n/a` when no
+character was assembled from a PMX: the model picker has nothing to offer then, and the stale
+note is the whole claim rather than a page failure.
+
 
 ### B6. Presets
 
@@ -2383,9 +2491,13 @@ New:
 | `check_retarget_soles_cpp.py` | **written 2026-11-29.** The lowest six bones at rest (ankles and toes) never sink more than 2 mm below their bind, *and* some frame puts a foot back on the floor so a floating take cannot pass vacuously. It found the float rather than a threshold — see the note under this table |
 | `check_character_take_cpp.py` | **written 2026-11-29.** The character take route: 404 before a take, a receipt naming the mode that wrote it, the hand option scoped to 28 of 149 bones — all inside the forearms — the option closing knuckle and fingertip by ratio, and a panel selftest that bakes a take, turns the box and adds a preset |
 | `check_character_presets_cpp.py` | **written 2026-11-29.** B6's cards: the file, the kind and the assembled map with `source_exists`; a card-added character retargets to the *same bytes* as one assembled by hand; a moved file is reported and refused; traversal is 403; a card's picture goes in and comes back byte for byte and a non-PNG is refused |
+| `check_character_zip_cpp.py` | **written 2026-12-03.** A character travels as a folder and an upload is one file: a zip built from scratch (a two-bone skinned triangle whose material names a PNG) unpacks beside the upload with its folders, the model inside is what imports (`source_file`), the texture is found *beside the model* rather than the zip, and a zip with no model is refused with a reason |
+| `check_character_zip_route_cpp.py` | **written 2026-12-03.** The same through the application: a zipped MMD character uploads as one file, assembles with the PMX's 187 bones, publishes its textures, records `model_name`/`kind` — and the export dialog's model list names the PMX, which it did not when the list read the upload's extension. Skips, saying so, where the MMD fixture or `mmd_tools` is absent |
 | `check_face_c1c_cpp.py` | **written 2026-11-29**, red on its first run and green after five fixes in `face_track`: 203/203 found and tracked, a blink closed on 15% of frames in runs of at most 6 that follows an independent eye detector (0.91 against 0.55), 100% of frames within 60 deg of frontal, jaw span 0.86 |
 | `check_face_job_cpp.py` | **written 2026-11-29.** The face stage as a job of its own, which the route offered and the page did not: the button, its callback and its label in every locale; `POST /api/jobs {from: "face"}` finishes *without* re-entering the motion chain (the delivered BVH is byte-identical), writes 24 channels, and a project with no tracking table is refused 409 with the stage to run. It found the job running placement after the face stage and failing there. The button is clicked in a headless browser (`?selftest=face`), which records the request it posts — mis-wiring the sidebar callback fails it where reading the source would not |
-| `check_face_arkit_cpp.py` | **written 2026-11-30.** The face stage's 24 channels as ARKit's 52 blendshape weights: all 28 mapped names exist in the head, weights clamp to 0..1, a one-sided blink stays one-sided, a gaze turns the eyes opposite ways, and the head pose stays a pose |
+| `check_face_arkit_cpp.py` | **written 2026-11-30, extended 2026-12-03.** The face stage's 24 channels as ARKit's 52 blendshape weights: the document carries all 52 names (28 driven, the rest zero), every driven name is in the head — under either spelling of a side (`eyeBlink_L` / `eyeBlinkLeft`), which is why `face_arkit::key` exists — weights clamp to 0..1, a one-sided blink stays one-sided, a gaze turns the eyes opposite ways, the head pose stays a pose, and a rig's own longer list (`--names`) is written whole with its extras at zero. Runs against the licensed VRoid/PerfectSync head when it is downloaded |
+| `check_face_blend_route_cpp.py` | **written 2026-12-03.** The one-click deliverable: a head is uploaded, judged against ARKit's 52 shapes (`--coverage` lists every name the model cannot show — a cube with two shape keys names all 52), and, when it passes, the take's expressions are keyed on it and `face.blend` is written; the check opens that file and counts the keyed curves, the 20 bones and the empties. A head nobody uploaded, and a project without face parameters, are refused first |
+| `check_face_arkit_import_cpp.py` | **written 2026-12-03.** The other half of that export: `face_arkit_import.py` inside Blender, on the licensed head (125 shape keys). The document's spelling is bound to the head's own (`bindings`), every driven weight's shape key equals the document at two sampled frames (2.1e-11), a weight the take never lifts is not keyed, and the scene is left on frame 1. The take comes from `check_face_points_cpp.frame_values`, so no recorded close-up is needed |
 | `check_vmd_mmd_cpp.py` | **written 2026-11-30.** The written VMD applied to the model through `mmd_tools` (Blender a witness, not a dependency): finite matrices, head above hips, hips at rest height, no body bone twisted past 120 degrees — the bound measured against the reference frames (75 degrees on this take) rather than guessed. It is what proves the rest-frame convention the writer now uses |
 | `check_bvh_viewer_cpp.py` | **written 2026-11-30.** `web/bvh.js` — what the viewport plays — against the reference parser `check_mixamo_export_cpp.py` holds the C++ writer to, on a take it builds in the exporter's shapes (position channels before rotations, a grandchild declaring another order): agreement to 2.2e-16 m, and 90.6 m after doctoring the reader to ignore the declared order, so the gate is known to bite. The Python tree's `check_bvh_viewer.py` was one of the nineteen files `check.cmd` never runs |
 

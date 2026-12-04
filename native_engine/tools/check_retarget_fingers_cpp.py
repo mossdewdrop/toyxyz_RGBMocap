@@ -20,6 +20,7 @@ Usage: check.cmd check_retarget_fingers_cpp.py
 """
 from __future__ import annotations
 
+import os
 import importlib.util
 import json
 import re
@@ -36,7 +37,7 @@ TOOL = RELEASE / "retarget_rig.exe"
 IMPORT = RELEASE / "rig_import.exe"
 INFER = RELEASE / "rig_infer.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 # Degrees between consecutive segments, so no frame convention and no scale enters. Measured

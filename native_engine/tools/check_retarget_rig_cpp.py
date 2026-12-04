@@ -10,6 +10,7 @@ usage: check.cmd check_retarget_rig_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import subprocess
@@ -26,7 +27,7 @@ IMPORT = RELEASE / "rig_import.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 PROBE = ROOT / "native_engine" / "tools" / "fbx_probe_positions.py"
 INFER = RELEASE / "rig_infer.exe"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 
 

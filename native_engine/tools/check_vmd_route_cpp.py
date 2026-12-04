@@ -266,6 +266,96 @@ def main() -> int:
             print(f"  face can be switched off ({parsed['morphs']} morph keys) -> "
                   f"{'OK' if quiet else 'FAIL'}")
 
+            # Root motion is the row's other choice: `in-place` keeps the height and freezes the
+            # horizontal for an engine that drives the root itself. The receipt says which one
+            # wrote the file, and the file says it in センター's x and z.
+            status, inplace = call("POST", "/api/projects/demo/vmd",
+                                   {"model": PMX.name, "root_motion": "in-place",
+                                    "face": False})
+            center = None
+            if status == 200:
+                written_vmd = vmd.read_vmd(project / "motion.vmd")
+                for raw, records in written_vmd["bones"].items():
+                    if raw.split(b"\0", 1)[0].decode("cp932", "replace") == "センター":
+                        center = records
+            frozen = (status == 200 and inplace.get("root_motion") == "in-place"
+                      and center is not None
+                      and all(abs(record["position"][0]) < 1e-6
+                              and abs(record["position"][2]) < 1e-6 for record in center))
+            ok.append(frozen)
+            print(f"  in-place freezes the horizontal in the written file -> "
+                  f"{'OK' if frozen else 'FAIL'}")
+
+            status, _ = call("POST", "/api/projects/demo/vmd",
+                             {"model": PMX.name, "root_motion": "walk"})
+            refused_motion = status == 400
+            ok.append(refused_motion)
+            print(f"  a third root-motion word is refused ({status}) -> "
+                  f"{'OK' if refused_motion else 'FAIL'}")
+
+            # A character's own take: the retarget has already applied the hand alignment, the
+            # foot pitch and the root-motion choice, so the VMD built from it carries what the
+            # viewport plays. The take here is synthesized on the PMX's own bone names — the
+            # shape a PMX character take has — because assembling one needs Blender.
+            model = vmd.read_pmx(PMX)
+            granted = [bone["name"] for bone in model["bones"] if bone["grant"] is not None]
+            ik = [bone["name"] for bone in model["bones"] if bone["ik"]]
+            if granted and ik:
+                one = project / "characters" / "kazu"
+                one.mkdir(parents=True, exist_ok=True)
+                (one / "take.bvh").write_text(
+                    vmd.hierarchy_take(12, sorted(granted)[0], sorted(ik)[0]),
+                    encoding="utf-8")
+                (one / "import.json").write_text(json.dumps({"source": str(PMX)}),
+                                                 encoding="utf-8")
+
+                status, refused_take = call("POST", "/api/projects/demo/vmd",
+                                            {"character": "nobody"})
+                missing = status == 400
+                ok.append(missing)
+                print(f"  a character with no take is refused ({status}) -> "
+                      f"{'OK' if missing else 'FAIL'}")
+
+                status, _ = call("POST", "/api/projects/demo/vmd",
+                                 {"character": "../demo"})
+                escaped = status == 403
+                ok.append(escaped)
+                print(f"  a character id with a separator is refused ({status}) -> "
+                      f"{'OK' if escaped else 'FAIL'}")
+
+                status, built = call("POST", "/api/projects/demo/vmd",
+                                     {"character": "kazu", "face": False})
+                shaped = vmd.read_vmd(project / "motion.vmd") if status == 200 else None
+                keyed = ({raw.split(b"\0", 1)[0].decode("cp932", "replace")
+                          for raw in shaped["bones"]} if shaped else set())
+                from_take = (status == 200 and built.get("character") == "kazu"
+                             and str(built.get("take", "")).endswith("take.bvh")
+                             and Path(built.get("pmx", "")).resolve() == PMX.resolve()
+                             and "センター" in keyed
+                             and not (keyed & {"全ての親", sorted(granted)[0], sorted(ik)[0]}))
+                ok.append(from_take)
+                print(f"  a character take exports with its own model "
+                      f"({sorted(keyed)[:3]}...) -> {'OK' if from_take else 'FAIL'}")
+
+                status, fresh = call("GET", "/api/projects/demo/vmd")
+                tracked = (status == 200 and fresh.get("stale") is False
+                           and "take" in (fresh.get("inputs") or {}))
+                ok.append(tracked)
+                print(f"  the receipt tracks the take {sorted(fresh.get('inputs') or {})} -> "
+                      f"{'OK' if tracked else 'FAIL'}")
+
+                kept = (one / "take.bvh").read_bytes()
+                (one / "take.bvh").write_bytes(kept + b"\n")
+                status, moved = call("GET", "/api/projects/demo/vmd")
+                caught = (status == 200 and moved.get("stale") is True
+                          and "take" in (moved.get("stale_inputs") or []))
+                ok.append(caught)
+                print(f"  a rebuilt take makes the file stale "
+                      f"({moved.get('stale_inputs')}) -> {'OK' if caught else 'FAIL'}")
+                (one / "take.bvh").write_bytes(kept)
+                # Back to the body take, so the cases below start where they expect to.
+                call("POST", "/api/projects/demo/vmd", {"model": PMX.name, "face": False})
+
             # The receipt names what the file was built from and compares it on GET: a VMD
             # whose inputs moved still loads in MMD and still animates the old take.
             status, fresh = call("GET", "/api/projects/demo/vmd")
@@ -292,7 +382,7 @@ def main() -> int:
             status, _ = call("POST", "/api/projects/demo/vmd", {"pmx": str(PMX)})
             status, after = call("GET", "/api/projects/demo/vmd")
             cleared = (status == 200 and after.get("stale") is False
-                       and set(after.get("inputs") or {}) == {"motion", "pmx", "face"})
+                       and set(after.get("inputs") or {}) == {"motion", "pmx", "face", "tool"})
             ok.append(cleared)
             print(f"  exporting again records the face track and clears it -> "
                   f"{'OK' if cleared else 'FAIL'}")
@@ -318,12 +408,21 @@ def main() -> int:
                 dom = dump(panel, f"http://127.0.0.1:{PORT}/?project=demo&selftest=vmd",
                            budget=60000)
                 said = "vmd-selftest: ok" in dom
+                if "remembered=n/a" in dom:
+                    print("  no character was assembled from a PMX here, so the row had no "
+                          "model to remember or export: only the stale note was exercised")
                 if "js-errors" in dom:
                     print("  the page threw: see #js-errors -> FAIL")
                     said = False
+                if not said:
+                    for line in dom.splitlines():
+                        if "vmd-selftest:" in line:
+                            print("    " + line.strip()[:240])
+                            break
                 ok.append(said)
-                print(f"  the dialog says the file is out of date, remembers the PMX and "
-                      f"exports from the row -> {'OK' if said else 'FAIL'}")
+                print(f"  the dialog says the file is out of date and remembers the PMX "
+                      f"(the export itself is driven over HTTP, above) -> "
+                      f"{'OK' if said else 'FAIL'}")
 
             # The dialog shows the answer it was given, in every locale the page ships.
             dialog = (ROOT / "web" / "workspace.js").read_text(encoding="utf-8")

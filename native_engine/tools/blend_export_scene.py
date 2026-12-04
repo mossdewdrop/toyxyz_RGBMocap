@@ -67,25 +67,94 @@ def load_mmd_addon():
     addon_utils.enable('mmd_tools', default_set=False, persistent=False)
 
 
-def import_character(actor, first, end, group):
-    """The imported MMD character: its own mesh and rig, driven by the retargeted take.
+def _arkit_key(name):
+    flat = ''.join(letter for letter in name.lower() if letter not in '_- .')
+    for word in ('left', 'right'):
+        if flat.endswith(word) and len(flat) > len(word):
+            return flat[:-len(word)] + '|' + word
+    if len(flat) > 1 and flat[-1] in 'lr':
+        return flat[:-1] + '|' + ('left' if flat[-1] == 'l' else 'right')
+    return flat + '|'
 
-    The take is the exported skeleton (same bone names, same rest pose, both from this PMX),
-    so a Copy Transforms constraint per bone drives the character exactly, and nothing has to
-    be baked: the character stays editable and the take stays the deliverable.
+
+def apply_face_arkit(meshes, arkit_path, frame_offset):
+    """Key ARKit 52 blendshape weights onto every mesh that carries matching shape keys."""
+    if not arkit_path.is_file():
+        return 0
+    document = json.loads(arkit_path.read_text(encoding='utf-8'))
+    names = document.get('names') or []
+    weights = document.get('weights') or []
+    if not names or not weights:
+        return 0
+    total_keyed = 0
+    for mesh_obj in meshes:
+        if mesh_obj.type != 'MESH' or mesh_obj.data.shape_keys is None:
+            continue
+        blocks = mesh_obj.data.shape_keys.key_blocks
+        lookup = {_arkit_key(block.name): block for block in blocks}
+        matched = []
+        for col, name in enumerate(names):
+            block = blocks.get(name) or lookup.get(_arkit_key(name))
+            if block is not None:
+                matched.append((col, block))
+        if not matched:
+            continue
+        if frame_offset > 0:
+            for _, block in matched:
+                block.value = 0.0
+                block.keyframe_insert(data_path='value', frame=0)
+        for frame_idx, row in enumerate(weights):
+            target_frame = frame_idx + frame_offset
+            for col, block in matched:
+                if col < len(row):
+                    block.value = float(row[col])
+                    block.keyframe_insert(data_path='value', frame=target_frame)
+        total_keyed += len(matched)
+    return total_keyed
+
+
+def import_character(actor, first, end, group):
+    """The imported character (PMX/VRM/GLB/FBX): its own mesh and rig, driven by the retargeted take.
+
+    The take's bones carry the same names, but the FBX importer and mmd_tools rebuild the
+    skeleton under different rest conventions (most parent rests come out as 180-degree
+    rotations), so a Copy Transforms constraint would hand the model bones world rotations
+    built on the wrong rest and the mesh would twist apart as soon as the pose left T.
+    Instead the per-frame world delta is baked onto the model's own bones: for every
+    frame, delta = posed_driver @ rest_driver^-1 in world space, the model bone receives
+    delta @ rest_model, decomposed into that bone's own matrix_basis. That is
+    convention-free and leaves a plainly keyed armature — editable, no driver, no
+    constraints (the character's own MMD leg IK and the take's solvers go with them:
+    the bake is the final pose).
     """
-    load_mmd_addon()
+    info = actor['character']
+    model_rel = info.get('file') or info.get('pmx')
+    model_path = folder / model_rel
+    suffix = model_path.suffix.lower()
     before = set(scene.objects)
-    bpy.ops.mmd_tools.import_model(filepath=str(folder / actor['character']['pmx']),
-                                   types={'MESH', 'ARMATURE'}, scale=0.08, clean_model=True,
-                                   log_level='ERROR')
+    if suffix in ('.pmx', '.pmd'):
+        load_mmd_addon()
+        # rename_bones=False keeps the PMX's native names (右ひざ style): the take was
+        # written from rig_import, which also keeps native names — with mmd_tools' default
+        # renaming (.L/.R style) the per-bone name match below would drop to a fraction.
+        bpy.ops.mmd_tools.import_model(filepath=str(model_path),
+                                       types={'MESH', 'ARMATURE'}, scale=0.08, clean_model=True,
+                                       log_level='ERROR', rename_bones=False)
+    elif suffix in ('.vrm', '.glb', '.gltf'):
+        bpy.ops.import_scene.gltf(filepath=str(model_path))
+    elif suffix == '.fbx':
+        bpy.ops.import_scene.fbx(filepath=str(model_path),
+                                 automatic_bone_orientation=False, use_prepost_rot=True,
+                                 ignore_leaf_bones=True)
+    else:
+        raise ValueError('Unsupported character format: ' + suffix)
     character = set(scene.objects) - before
     arms = [item for item in character if item.type == 'ARMATURE']
     if len(arms) != 1:
-        raise ValueError('The MMD character did not import as one armature')
+        raise ValueError('The character did not import as one armature')
     model = arms[0]
     driver_before = set(scene.objects)
-    bpy.ops.import_scene.fbx(filepath=str(folder / actor['character']['take']),
+    bpy.ops.import_scene.fbx(filepath=str(folder / info['take']),
                              anim_offset=first,
                              automatic_bone_orientation=False, use_prepost_rot=True,
                              ignore_leaf_bones=True)
@@ -94,33 +163,106 @@ def import_character(actor, first, end, group):
     if len(drivers) != 1:
         raise ValueError('The character take did not import as one armature')
     driver = drivers[0]
-    # The model brings its own IK: MMD legs carry a foot IK that moves the knee, and it would
-    # fight the take's own solution. The take is the animation, so those solvers are switched off.
     for bone in model.pose.bones:
-        for existing in bone.constraints:
-            if existing.type == 'IK':
-                existing.mute = True
-    linked = 0
-    for bone in model.pose.bones:
-        source = driver.pose.bones.get(bone.name)
-        if source is None:
-            continue
-        constraint = bone.constraints.new('COPY_TRANSFORMS')
-        constraint.target = driver
-        constraint.subtarget = bone.name
-        linked += 1
+        for existing in list(bone.constraints):
+            bone.constraints.remove(existing)
+        bone.rotation_mode = 'QUATERNION'
+    rest_m = {name: b.bone.matrix_local for name, b in model.pose.bones.items()}
+    rest_d = {name: driver.pose.bones[name].bone.matrix_local
+              for name in rest_m if name in driver.pose.bones.keys()}
+    names = [name for name in rest_m if name in rest_d]
+    parent_of = {name: b.parent.name if b.parent else None
+                 for name, b in model.pose.bones.items()}
+    rest_world = {name: model.matrix_world @ rest_m[name] for name in names}
+    rest_world_inv = {name: (driver.matrix_world @ rest_d[name]).inverted()
+                      for name in names}
+    rest_m_inv = {name: rest_m[name].inverted() for name in names}
+    # pose(b) = pose(parent) @ rest_relative @ basis with rest_relative = L(parent)^-1 @ L(b),
+    # so basis = rest_relative^-1 @ pose(parent)^-1 @ pose(b); rest_relative^-1 == `offset`.
+    rest_offset = {name: rest_m[name].inverted() @ rest_m[parent_of[name]]
+                   for name in names if parent_of[name] in rest_d}
+    driver_world = driver.matrix_world
+    model_world_inv = model.matrix_world.inverted()
+    channels = {name: ([], [], []) for name in names}
+    # The take's keyed range is this actor's window (the import offset placed it there).
+    driver_curves = []
+    if driver.animation_data and driver.animation_data.action:
+        driver_curves = action_curves(driver.animation_data.action)
+    points = [point.co[0] for curve in driver_curves for point in curve.keyframe_points]
+    first_frame = int(min(points)) if points else first + start
+    last_frame = int(max(points)) if points else end + start
+    for frame in range(first_frame, last_frame + 1):
+        if (frame - first_frame) % 200 == 0:
+            progress(frame - first_frame, last_frame - first_frame + 1,
+                     'Baking character motion')
+        scene.frame_set(frame)
+        bpy.context.view_layer.update()
+        posed = {}
+        for name in names:
+            delta = (driver_world @ driver.pose.bones[name].matrix) @ rest_world_inv[name]
+            posed[name] = model_world_inv @ (delta @ rest_world[name])
+        parent_inv = {}
+        for name in names:
+            parent = parent_of[name]
+            if parent not in posed:
+                basis = rest_m_inv[name] @ posed[name]
+            else:
+                if parent not in parent_inv:
+                    parent_inv[parent] = posed[parent].inverted()
+                basis = rest_offset[name] @ parent_inv[parent] @ posed[name]
+            bone = model.pose.bones[name]
+            bone.matrix_basis = basis
+            loc, quat, scale = channels[name]
+            loc.append(tuple(bone.location))
+            rotation = bone.rotation_quaternion.copy()
+            # Keep the quaternion on one hemisphere so the curves do not flip.
+            if quat and rotation.dot(quat[-1]) < 0:
+                rotation.negate()
+                bone.rotation_quaternion = rotation
+            quat.append(tuple(bone.rotation_quaternion))
+            scale.append(tuple(bone.scale))
+    action = bpy.data.actions.new((info.get('name') or 'Character') + ' motion')
+    slot = action.slots.new(id_type='OBJECT', name=model.name)
+    layer = action.layers.new(name='Motion')
+    strip = layer.strips.new(type='KEYFRAME')
+    bag = strip.channelbags.new(slot)
+    model.animation_data_create()
+    model.animation_data.action = action
+    model.animation_data.action_slot = slot
+    keyed = 0
+    for name in names:
+        loc, quat, scale = channels[name]
+        frames = len(loc)
+        for path_name, values, count in (('location', loc, 3),
+                                         ('rotation_quaternion', quat, 4),
+                                         ('scale', scale, 3)):
+            for index in range(count):
+                curve = bag.fcurves.new(data_path=f'pose.bones["{name}"].{path_name}',
+                                        index=index)
+                curve.keyframe_points.add(frames)
+                flat = [0.0] * (frames * 2)
+                for i, value in enumerate(values):
+                    flat[i * 2] = float(first_frame + i)
+                    flat[i * 2 + 1] = float(value[index])
+                curve.keyframe_points.foreach_set('co', flat)
+                linear = (curve.keyframe_points[0].bl_rna.properties['interpolation']
+                          .enum_items['LINEAR'].value)
+                curve.keyframe_points.foreach_set('interpolation', [linear] * frames)
+                curve.update()
+                keyed += frames
     for item in driver_objects:
-        # The take stays in the project as the editable reference the character follows.
-        for old_group in list(item.users_collection):
-            old_group.objects.unlink(item)
-        group.objects.link(item)
-        item.show_in_front = False
+        bpy.data.objects.remove(item, do_unlink=True)
+    bpy.data.orphans_purge()
     for item in character:
         for old_group in list(item.users_collection):
             old_group.objects.unlink(item)
         group.objects.link(item)
-    print('@@CHARACTER', actor['character'].get('name', ''), 'bones', linked, flush=True)
-    return model
+    face_keyed = 0
+    if job.get('face_arkit'):
+        face_keyed = apply_face_arkit(character, folder / job['face_arkit'], first + start)
+    print('@@CHARACTER', info.get('name', ''), 'kind', suffix, 'bones', len(names),
+          'keys', keyed, 'face_keys', face_keyed, flush=True)
+    return model, face_keyed
 
 
 def move(obj, group):
@@ -162,7 +304,9 @@ for index, actor in enumerate(actors):
     first = int(actor.get('first', 0))
     end = int(actor.get('end', job['frames']))
     if actor.get('character'):
-        import_character(actor, first, end, bodies)
+        _, face_keyed = import_character(actor, first, end, bodies)
+        if face_keyed > 0:
+            scene['RGBMoCap face'] = f'ARKit blendshapes keyed ({face_keyed} channels)'
         continue
     before = set(scene.objects)
     bpy.ops.import_scene.fbx(filepath=str(folder / actor['fbx']),

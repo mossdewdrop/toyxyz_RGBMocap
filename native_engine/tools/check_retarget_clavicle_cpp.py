@@ -26,6 +26,7 @@ usage: check.cmd check_retarget_clavicle_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import math
 import re
@@ -41,7 +42,7 @@ RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 TOOL = RELEASE / "retarget_rig.exe"
 IMPORT = RELEASE / "rig_import.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

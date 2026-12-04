@@ -9,14 +9,15 @@
 //
 // What makes the file *load correctly* rather than merely parse:
 //   * only bones the PMX actually has are keyed;
-//   * a bone that carries a PMX additional-transform grant (付与) is refused,
-//     because MMD would add its grant parent's motion on top of the key;
-//   * the root-cancellation bone 全ての親 is never keyed;
+//   * structural bones are never keyed: a bone carrying a PMX additional-transform grant
+//     (付与), the root-cancellation bone 全ての親, an IK bone and an unrotatable one. A take
+//     on the PMX's own hierarchy carries them at rest, so they are *skipped*; a take that
+//     actually turns one is refused, because MMD would add that motion on top of its own;
 //   * every PMX IK bone is written *disabled* at frame 0, so the baked FK legs
 //     are not re-solved against unanimated IK targets;
-//   * rotations are built from each keyed bone's desired world orientation, so a
-//     take joint with no PMX bone of its own (Spine2) still reaches its
-//     descendants' keys instead of being dropped.
+//   * each key carries the bone's rotation *relative to the nearest keyed ancestor*,
+//     expressed in the bone's own rest frame, so a take joint with no PMX bone of its own
+//     (Spine2) still reaches its descendants and a bone the take leaves still stays still.
 //
 // The coordinate change is a single documented one — take (right-handed, Y up) to
 // MMD (left-handed, Y up): x, y kept, z negated for positions and a quaternion
@@ -42,6 +43,7 @@
 #include "../src/json.h"
 #include "../src/mmd_map.h"
 #include "../src/pmx_axes.h"
+#include "../src/sjis.h"
 
 using jsonlite::Value;
 #include "../src/pmx.h"
@@ -315,6 +317,16 @@ int main(int argc, char** argv) {
     // `--camera` writes the reconstructed view as MMD camera keys beside the bone track, so the
     // file carries the camera the motion was filmed with instead of leaving MMD a static one.
     const std::string camera_path = option(argc, argv, "--camera");
+    // How the root travels, for the two audiences a VMD has: `reference` (the default) writes
+    // the take's whole path on センター, which is what a hand-off to MMD wants; `in-place`
+    // keeps the height and freezes the horizontal, which is what an engine that drives the
+    // root itself wants — without it a walking character slides.
+    const std::string root_motion = option(argc, argv, "--root-motion");
+    const bool root_in_place = root_motion == "in-place";
+    if (!root_motion.empty() && root_motion != "in-place" && root_motion != "reference") {
+        std::fprintf(stderr, "vmd_export: --root-motion takes reference or in-place\n");
+        return 1;
+    }
     if (pmx_path.empty() || take_path.empty() || out_path.empty()) {
         std::fprintf(stderr,
                      "usage: vmd_export --pmx <model.pmx> --take <take.bvh> --out <out.vmd> "
@@ -412,7 +424,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "vmd_export: the take declares no frame rate\n");
         return 1;
     }
-    const double ratio = fps / 30.0;
+    // A take written with seven decimals ("Frame Time: 0.0333333") reads back as 30.0000003
+    // fps, and a ratio a hair above 1 puts the last frame past the 30 Hz clock — a 12-frame
+    // take came out as 11 keys. A ratio within a millionth of a whole number is that number.
+    double ratio = fps / 30.0;
+    const double whole = std::round(ratio);
+    if (whole > 0.0 && std::fabs(ratio - whole) < 1e-6) ratio = whole;
     const int output_frames = static_cast<int>(std::floor((take.frames - 1) / ratio)) + 1;
     if (std::fabs(ratio - 1.0) > 1e-6)
         std::printf("resampled %.4f -> 30 Hz: %d frames from %d\n", fps, output_frames,
@@ -445,39 +462,32 @@ int main(int argc, char** argv) {
         if (resolved_by == "table") ++direct_table; else ++identity;
     }
 
-    // --- refusals: the things that make a VMD animate wrongly -----------------
+    // --- bones that must not be keyed -----------------------------------------
+    // 全ての親, a granted (付与) bone, an unrotatable one and an IK bone are structural: a key
+    // on them doubles MMD's own maths or fights its IK. A take already written on the PMX's own
+    // hierarchy carries all of them at rest, so their presence is not an error — they are
+    // skipped, and only a take that actually *turns* one is refused (measured after the frames
+    // below), which is the case where a key would change what MMD adds on top.
+    std::vector<std::string> structural(model.bones.size());
     for (size_t bone_index = 0; bone_index < model.bones.size(); ++bone_index) {
         if (take_of[bone_index] < 0) continue;
         const pmx::Bone& bone = model.bones[bone_index];
         if (bone.name == "全ての親") {
-            std::fprintf(stderr,
-                         "vmd_export: refusing to key 全ての親 (the root-cancellation bone); "
-                         "MMD expects it to stay at identity.\n");
-            return 1;
-        }
-        if (bone.has_grant) {
-            std::fprintf(stderr,
-                         "vmd_export: refusing to key '%s': the PMX gives it an additional-"
-                         "transform grant (付与) from '%s' at rate %.3f, and MMD would add that "
-                         "motion on top of the key.\n",
-                         bone.name.c_str(),
-                         bone.grant_parent >= 0
-                             ? model.bones[static_cast<size_t>(bone.grant_parent)].name.c_str()
-                             : "<none>",
-                         bone.grant_rate);
-            return 1;
-        }
-        if (!bone.rotatable()) {
-            std::fprintf(stderr, "vmd_export: refusing to key '%s': the PMX marks it unrotatable.\n",
-                         bone.name.c_str());
-            return 1;
-        }
-        if (bone.is_ik) {
-            std::fprintf(stderr,
-                         "vmd_export: refusing to key the IK bone '%s'; IK is written disabled "
-                         "so the baked FK legs are kept.\n",
-                         bone.name.c_str());
-            return 1;
+            structural[bone_index] =
+                "the root-cancellation bone 全ての親, which MMD expects to stay at identity";
+        } else if (bone.has_grant) {
+            std::ostringstream why;
+            why << "an additional-transform grant (付与) from '"
+                << (bone.grant_parent >= 0
+                        ? model.bones[static_cast<size_t>(bone.grant_parent)].name.c_str()
+                        : "<none>")
+                << "' at rate " << bone.grant_rate;
+            structural[bone_index] = why.str();
+        } else if (!bone.rotatable()) {
+            structural[bone_index] = "a bone the PMX marks unrotatable";
+        } else if (bone.is_ik) {
+            structural[bone_index] =
+                "an IK bone, written disabled so the baked FK legs are kept";
         }
     }
 
@@ -540,6 +550,17 @@ int main(int argc, char** argv) {
     }
 
     std::vector<Mat3> source_world(take.joints.size(), kIdentity);
+    double peak_travel = 0.0;
+    // Which take joints carry a structural bone, and how far each turned from its rest pose.
+    // A turn of one of those is the case this writer refuses; everything else about them is
+    // skipped when the keys are written.
+    std::vector<int> watched(take.joints.size(), -1);
+    for (size_t bone_index = 0; bone_index < model.bones.size(); ++bone_index) {
+        const int at = take_of[bone_index];
+        if (at < 0 || structural[bone_index].empty()) continue;
+        watched[static_cast<size_t>(at)] = static_cast<int>(bone_index);
+    }
+    std::vector<double> turned(model.bones.size(), 0.0);
     for (int key_frame = 0; key_frame < output_frames; ++key_frame) {
         // The take's frame this key sits on, and how far between that frame and the next it
         // falls: an exact 30 Hz take lands on whole frames and reads one row.
@@ -562,6 +583,11 @@ int main(int argc, char** argv) {
             const int at = joint.value_at + (joint.has_translation ? 3 : 0);
             const double angles[3] = {blend(at), blend(at + 1), blend(at + 2)};
             const Mat3 local = matrix_from_order(joint.order, angles);
+            if (watched[index] >= 0) {
+                double& worst = turned[static_cast<size_t>(watched[index])];
+                for (int cell = 0; cell < 9; ++cell)
+                    worst = (std::max)(worst, std::fabs(local[cell] - kIdentity[cell]));
+            }
             if (joint.parent < 0) {
                 source_world[index] = local;
             } else {
@@ -578,17 +604,26 @@ int main(int argc, char** argv) {
             root_position = {blend(root.value_at), blend(root.value_at + 1),
                              blend(root.value_at + 2)};
         }
-        // Take -> MMD: z negated, root travel scaled into PMX units.
-        const std::array<double, 3> root_offset{
+        // Take -> MMD: z negated, root travel scaled into PMX units. `in-place` keeps the
+        // vertical — a crouch is still a crouch — and freezes the horizontal, so an engine
+        // that drives the root does not get the path twice.
+        const std::array<double, 3> travel{
             (root_position[0] - root_anchor[0]) * scale,
             (root_position[1] - root_anchor[1]) * scale,
             -(root_position[2] - root_anchor[2]) * scale};
+        const std::array<double, 3> root_offset{
+            root_in_place ? 0.0 : travel[0], travel[1], root_in_place ? 0.0 : travel[2]};
+        peak_travel = (std::max)(peak_travel,
+                                 std::sqrt(travel[0] * travel[0] + travel[2] * travel[2]));
 
         // Desired world of every keyed PMX bone, in MMD axes.
         std::vector<Mat3> desired(model.bones.size(), kIdentity);
         std::vector<bool> mapped(model.bones.size(), false);
         for (size_t bone_index = 0; bone_index < model.bones.size(); ++bone_index) {
             if (take_of[bone_index] < 0) continue;
+            // A structural bone is not keyed, so it must not serve as the frame its descendants
+            // are written against either — they attach to the nearest bone that is.
+            if (!structural[bone_index].empty()) continue;
             desired[bone_index] = mirror_z(source_world[static_cast<size_t>(take_of[bone_index])]);
             mapped[bone_index] = true;
         }
@@ -614,12 +649,16 @@ int main(int argc, char** argv) {
                 mixamo::transpose(parent_world.data(), parent_inverse.data());
                 mixamo::multiply(parent_inverse.data(), desired[bone_index].data(), local.data());
             } else {
-                // MMD applies a key in the bone's own rest frame, not the world frame, so the
-                // take's world delta is carried through the rest chain between the nearest
-                // mapped ancestor and this bone:
-                //     K = rest^T * D_ancestor^T * rest * D_bone
-                // With D = identity this is the identity, which is why a rest take already
-                // produced a rest pose while a real take collapsed the model.
+                // MMD applies a key in the bone's own rest frame, not the world frame, and the
+                // take says how far the bone turned *relative to its mapped ancestor* — that
+                // relative rotation is what the model must reproduce:
+                //     K = rest^T * D_ancestor^T * D_bone * rest
+                // The earlier form (rest^T D_anc^T rest D_bone) transferred the take's absolute
+                // world orientation instead. It is identical only where the rest frames are the
+                // identity, which is true for the spine and false for everything else: measured
+                // on 聖園ミカ with a take that only turns 上半身2 by 30 degrees, the static
+                // children came out twisted — 肩.L by 33.8 and 腕.L by 46.7 degrees — where the
+                // take has them rigid. With the relative form the same probe reads 0.0 on both.
                 const auto rotation_of = [&rest_frames](const std::string& name) {
                     const auto found = rest_frames.find(name);
                     return found == rest_frames.end()
@@ -639,11 +678,12 @@ int main(int argc, char** argv) {
                 mixamo::transpose(rest.data(), rest_inverse.data());
                 Mat3 parent_transpose{};
                 mixamo::transpose(parent_world.data(), parent_transpose.data());
+                Mat3 relative{};
+                mixamo::multiply(parent_transpose.data(), desired[bone_index].data(),
+                                 relative.data());
                 Mat3 left{};
-                mixamo::multiply(rest_inverse.data(), parent_transpose.data(), left.data());
-                Mat3 carried{};
-                mixamo::multiply(left.data(), rest.data(), carried.data());
-                mixamo::multiply(carried.data(), desired[bone_index].data(), local.data());
+                mixamo::multiply(rest_inverse.data(), relative.data(), left.data());
+                mixamo::multiply(left.data(), rest.data(), local.data());
             }
 
             double quaternion[4] = {1.0, 0.0, 0.0, 0.0};  // w, x, y, z
@@ -680,6 +720,17 @@ int main(int argc, char** argv) {
                 entry.rotation[axis] = xyzw[static_cast<size_t>(axis)];
             bone_frames.push_back(std::move(entry));
         }
+    }
+
+    // A structural bone the take leaves at rest is skipped (above); one the take turns cannot be
+    // skipped silently — that motion would vanish — and cannot be keyed either, so it is refused.
+    for (size_t bone_index = 0; bone_index < model.bones.size(); ++bone_index) {
+        if (structural[bone_index].empty() || turned[bone_index] <= 1e-6) continue;
+        std::fprintf(stderr,
+                     "vmd_export: refusing to key '%s': the take turns it and it is %s, so MMD "
+                     "would add that motion on top of the key or fight it.\n",
+                     model.bones[bone_index].name.c_str(), structural[bone_index].c_str());
+        return 1;
     }
 
     // --- IK: keep MMD from re-solving the baked legs --------------------------
@@ -824,6 +875,10 @@ int main(int argc, char** argv) {
                                                   : rate->f32()[0];
             if (face_fps > 0.0) {
                 face_ratio = face_fps / 30.0;
+                // Same rounding as the body clock: a rate written with a few decimals lands a
+                // hair either side of the whole number, and the last frame falls off.
+                const double whole = std::round(face_ratio);
+                if (whole > 0.0 && std::fabs(face_ratio - whole) < 1e-6) face_ratio = whole;
                 if (std::fabs(face_ratio - 1.0) > 1e-6)
                     std::printf("faces: resampled %.4f -> 30 Hz between frames\n", face_fps);
             }
@@ -856,13 +911,20 @@ int main(int argc, char** argv) {
         };
         int written = 0;
         int skipped = 0;
+        // The expression track keeps its own clock: VMD morph frames are independent of the bone
+        // frames, and a face take can be longer than the body take (a close-up is). Capping the
+        // morph keys at the body's frame count silently cut the tail of such a track.
+        const int face_out =
+            frames > 0 ? static_cast<int>(std::floor(
+                             static_cast<double>(frames - 1) / face_ratio)) + 1
+                       : 0;
         for (const MorphMap& entry : mapping) {
             const std::string name(entry.morph);
             if (!present(name)) {
                 ++skipped;
                 continue;
             }
-            for (int key_frame = 0; key_frame < output_frames; ++key_frame) {
+            for (int key_frame = 0; key_frame < face_out; ++key_frame) {
                 const double position = static_cast<double>(key_frame) * face_ratio;
                 if (position > static_cast<double>(frames - 1) + 1e-9) break;
                 int first = static_cast<int>(std::floor(position));
@@ -892,6 +954,25 @@ int main(int argc, char** argv) {
         std::printf("\n");
     }
 
+    // A VMD names its bones in CP932, and a model may carry names that codec cannot encode —
+    // this PMX's Chinese-modified hair bones (后发…, U+53D1) do, and a take on the model's own
+    // hierarchy carries every one of them. A name with no CP932 form cannot be keyed at all, so
+    // those bones are dropped and counted instead of failing the whole file.
+    {
+        std::vector<vmd::BoneFrame> kept;
+        kept.reserve(file.bone_frames.size());
+        int unnameable = 0;
+        for (auto& frame : file.bone_frames) {
+            std::string bytes;
+            std::string why;
+            if (cp932::encode(frame.name, bytes, why)) kept.push_back(std::move(frame));
+            else ++unnameable;
+        }
+        if (unnameable)
+            std::printf("bones: %d not keyed, their names have no CP932 form\n", unnameable);
+        file.bone_frames = std::move(kept);
+    }
+
     if (!vmd::write(out_path, file, error)) {
         std::fprintf(stderr, "vmd_export: %s\n", error.c_str());
         return 1;
@@ -910,8 +991,8 @@ int main(int argc, char** argv) {
             without.push_back(take.joints[index].name);
     }
     int keyed = 0;
-    for (const int index : take_of)
-        if (index >= 0) ++keyed;
+    for (size_t bone_index = 0; bone_index < model.bones.size(); ++bone_index)
+        if (take_of[bone_index] >= 0 && structural[bone_index].empty()) ++keyed;
     std::printf("mapped=%d/%d direct=%d identity=%d folded=%d bones=%d frames=%d fps=30 scale=%.6f ik=%d\n",
                 with_home, take_joints, direct_table, identity,
                 static_cast<int>(without.size()), keyed, output_frames, scale,
@@ -924,9 +1005,16 @@ int main(int argc, char** argv) {
         report.set("ratio", Value(ratio));
         report.set("frames_in", Value(static_cast<int64_t>(take.frames)));
         report.set("frames_out", Value(static_cast<int64_t>(output_frames)));
+        // The travel the take has, whether or not this file carries it: the dialog shows the
+        // number, and `in-place` is a choice about the file, not about the motion.
+        report.set("root_motion", Value(root_in_place ? "in-place" : "reference"));
+        report.set("travel", Value(peak_travel));
         std::ofstream report_file(report_path, std::ios::binary);
         report_file << report.dump();
     }
+    if (peak_travel > 1e-9)
+        std::printf("root travel: %.4f PMX units%s\n", peak_travel,
+                    root_in_place ? " in the take, frozen in this file (in-place)" : "");
     if (!without.empty()) {
         std::printf("no_home=");
         for (size_t index = 0; index < without.size(); ++index)

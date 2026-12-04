@@ -24,6 +24,19 @@ export RGB_MOCAP_DATA="$HERE"
 mkdir -p "$HERE/.tmp"
 export TMPDIR="$HERE/.tmp" TEMP="$HERE/.tmp" TMP="$HERE/.tmp"
 
+# The asset fixtures (Anna, the MMD models, the facecap head, the close-up clip)
+# live beside the tree rather than inside it; the checks take the location from
+# here instead of a Windows absolute path.
+export RGB_MOCAP_EXAMPLE_DATA="$HERE/../example_data"
+export MOCAP_MMD_FIXTURE="$HERE/../example_data/mmd"
+# The checks that drive Blender skip without one; the deployment's .env names it.
+if [ -z "${RGB_MOCAP_BLENDER:-}" ] && [ -f "$HERE/dist/.env" ]; then
+    BLENDER=$(sed -n 's/^RGB_MOCAP_BLENDER=//p' "$HERE/dist/.env" | head -1)
+    if [ -n "$BLENDER" ] && [ -x "$BLENDER" ]; then
+        export RGB_MOCAP_BLENDER="$BLENDER"
+    fi
+fi
+
 export RGB_MOCAP_CUDA_PROBE="$ENGINE/cuda_probe"
 export RGB_MOCAP_NATIVE_DETECTOR_EXE="$ENGINE/detector_service"
 export RGB_MOCAP_NATIVE_DETECTOR_MODEL="$MODELS/graphs/yolov8x.onnx"

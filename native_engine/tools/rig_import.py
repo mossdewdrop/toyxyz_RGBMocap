@@ -5,13 +5,16 @@ FBX, it starts Blender with this script and reads the two files it writes.
 
     blender --background --factory-startup --disable-autoexec \
             --python-exit-code 1 --python engine/rig_import.py -- \
-            --source <character.fbx|character.pmx> --out <folder> [--kind fbx|pmx]
+            --source <character.fbx|character.pmx|folder.zip> --out <folder> [--kind fbx|pmx]
 
 Output, all deterministic (no timestamps, stable ordering):
 
     <out>/rig.json   hierarchy, materials, buffer table, chain hints
     <out>/rig.bin    the float/int buffers the JSON refers to
     <out>/textures/  copies, only with --copy-textures
+
+A `.zip` is a character folder — the model and the textures beside it — unpacked next to the
+upload before the import, since a texture reference inside a PMX is relative to the model.
 
 ``rig.json`` is the contract the C++ side reads; ``rig.bin`` holds anything that
 would make the JSON large (rest matrices, positions, skin weights).
@@ -282,7 +285,14 @@ def vendored_addons() -> Path | None:
 
 
 def import_pmx(path: Path) -> None:
-    """PMX through MMD Tools: Blender has no reader for it of its own."""
+    """PMX through MMD Tools: Blender has no reader for it of its own.
+
+    The bones keep the PMX's own names. MMD Tools renames the standard ones to Blender's
+    `足.L`/`腕.R` by default, and that is what breaks the MMD motion downstream: the retarget
+    take is written on the rig's hierarchy, and `vmd_export` matches a take to the model by bone
+    name — a renamed take matches only the bones MMD Tools left alone, which is how a real
+    character take failed with "cannot measure a leg on both the PMX and the take".
+    """
     folder = vendored_addons()
     if folder is None:
         fail("mmd_tools is not installed beside rig_import.py; PMX needs it")
@@ -291,9 +301,73 @@ def import_pmx(path: Path) -> None:
     import addon_utils
     addon_utils.enable("mmd_tools", default_set=False, persistent=False)
     result = bpy.ops.mmd_tools.import_model(filepath=str(path), types={"MESH", "ARMATURE"},
-                                            scale=MMD_UNIT, log_level="ERROR")
+                                            scale=MMD_UNIT, rename_bones=False,
+                                            log_level="ERROR")
     if "FINISHED" not in result:
         fail("MMD Tools could not import " + path.name)
+
+
+MODEL_SUFFIXES = (".pmx", ".pmd", ".fbx", ".glb", ".gltf", ".blend", ".vrm")
+
+
+def member_path(info) -> "Path | None":
+    """The name a zip member was meant to have.
+
+    A zip written by Windows Explorer stores Shift-JIS names without the UTF-8 flag, so the
+    standard library hands them back decoded as cp437; re-encoding recovers the author's name —
+    the same name the texture references inside a PMX are written in.
+    """
+    name = info.filename
+    if not info.flag_bits & 0x800:
+        try:
+            name = name.encode("cp437").decode("cp932")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    parts = [part for part in name.replace("\\", "/").split("/")
+             if part not in ("", ".", "..") and not part.endswith(":")]
+    return Path(*parts) if parts else None
+
+
+def unpack_archive(archive: Path) -> Path:
+    """A character travels as a folder: a model plus the textures beside it.
+
+    One file upload cannot carry that, so a zip is unpacked next to the upload and the model
+    inside is what gets imported — relative texture references then resolve as they did on the
+    author's disk, which is the only way the textures are found at all.
+    """
+    import shutil
+    import zipfile
+
+    room = archive.parent / (archive.stem + ".unpacked")
+    if room.is_dir():
+        shutil.rmtree(room)
+    room.mkdir(parents=True)
+    total = 0
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            if info.is_dir():
+                continue
+            relative = member_path(info)
+            if relative is None:
+                continue
+            total += info.file_size
+            if total > (2 << 30):
+                fail("the archive expands past 2 GiB")
+            destination = room / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(bundle.read(info))
+    # Shallowest first, then by the order of MODEL_SUFFIXES, so a bundle that also ships a
+    # preview .blend imports the model it was published for.
+    found = sorted((path for path in room.rglob("*") if path.is_file()),
+                   key=lambda path: (len(path.relative_to(room).parts),
+                                     MODEL_SUFFIXES.index(path.suffix.lower())
+                                     if path.suffix.lower() in MODEL_SUFFIXES else len(MODEL_SUFFIXES),
+                                     str(path)))
+    model = next((path for path in found if path.suffix.lower() in MODEL_SUFFIXES), None)
+    if model is None:
+        fail("the archive holds no model (" + " ".join(MODEL_SUFFIXES) + "): " + str(archive))
+    log("unpacked %s -> %s" % (archive.name, model.relative_to(room)))
+    return model
 
 
 def character_kind(path: Path, given: str) -> str:
@@ -485,26 +559,51 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
                       key=lambda item: item.name):
         matrix = world_matrix(obj)
         mesh = obj.data
+        # Vertices are split by (vertex, uv). Blender keeps texture coordinates per face corner,
+        # and every indexed consumer — glTF's TEXCOORD_0, the preview's baked stream — indexes
+        # them per vertex; a seam carries two coordinates for one vertex and has to become two
+        # vertices, or the reader silently takes whichever corner came first.
+        uv_layer = mesh.uv_layers.active
         positions: list[float] = []
-        for vertex in mesh.vertices:
-            world = matrix @ vertex.co
-            positions.extend((world.x * scale, world.y * scale, world.z * scale))
+        uv: list[float] = []
+        split_index: dict[tuple[int, float, float], int] = {}
+        vertex_of_split: list[int] = []
         triangles: list[int] = []
+        # Which material slot each triangle belongs to: the mesh's polygons carry the index,
+        # and the fan below turns one polygon into one or more triangles. Without this a glTF
+        # can only guess, and every consumer of the mesh shows one material for all of it.
+        triangle_materials: list[int] = []
         for polygon in mesh.polygons:
             loop = list(polygon.vertices)
             if len(loop) < 3:
                 continue
-            for corner in range(1, len(loop) - 1):
-                triangles.extend((loop[0], loop[corner], loop[corner + 1]))
-        uv: list[float] = []
-        if mesh.uv_layers.active is not None:
-            for loop_uv in mesh.uv_layers.active.data:
-                uv.extend((loop_uv.uv[0], loop_uv.uv[1]))
+            coordinates = []
+            if uv_layer is not None:
+                for offset in range(polygon.loop_total):
+                    data = uv_layer.data[polygon.loop_start + offset]
+                    coordinates.append((round(data.uv[0], 6), round(data.uv[1], 6)))
+            corners = []
+            for corner, vertex_index in enumerate(loop):
+                pair = coordinates[corner] if coordinates else (0.0, 0.0)
+                key = (vertex_index, pair[0], pair[1])
+                index = split_index.get(key)
+                if index is None:
+                    world = matrix @ mesh.vertices[vertex_index].co
+                    index = len(vertex_of_split)
+                    split_index[key] = index
+                    vertex_of_split.append(vertex_index)
+                    positions.extend((world.x * scale, world.y * scale, world.z * scale))
+                    uv.extend(pair)
+                corners.append(index)
+            for corner in range(1, len(corners) - 1):
+                triangles.extend((corners[0], corners[corner], corners[corner + 1]))
+                triangle_materials.append(int(polygon.material_index))
 
         # Skin: only groups that name a bone of the character armature, sorted so the
-        # file does not depend on the group order Blender happened to assign.
+        # file does not depend on the group order Blender happened to assign. A split vertex
+        # carries its original vertex's weights.
         bone_index = {name: number for number, name in enumerate(bone_names)}
-        weights: list[tuple[int, int, float]] = []
+        original_weights: dict[int, list[tuple[int, float]]] = {}
         for vertex in mesh.vertices:
             for group in vertex.groups:
                 if group.group >= len(obj.vertex_groups):
@@ -514,12 +613,19 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
                     continue
                 if group.weight <= 0.0:
                     continue
-                weights.append((vertex.index, bone_index[name], float(group.weight)))
+                original_weights.setdefault(vertex.index, []).append(
+                    (bone_index[name], float(group.weight)))
+        weights: list[tuple[int, int, float]] = []
+        for split, original in enumerate(vertex_of_split):
+            for bone, weight in sorted(original_weights.get(original, []),
+                                       key=lambda item: (-item[1], item[0])):
+                weights.append((split, bone, weight))
         weights.sort(key=lambda item: (item[0], -item[2], item[1]))
 
         stem = "mesh_" + str(len(records))
         buffers.add(stem + "_positions", positions, [len(positions) // 3, 3], "f32")
         buffers.add(stem + "_indices", triangles, [len(triangles) // 3, 3], "i32")
+        buffers.add(stem + "_materials", triangle_materials, [len(triangle_materials)], "i32")
         buffers.add(stem + "_uv", uv, [len(uv) // 2, 2], "f32")
         buffers.add(stem + "_weights", [item[2] for item in weights], [len(weights)], "f32")
         buffers.add(stem + "_pairs", [value for item in weights for value in item[:2]],
@@ -545,7 +651,7 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
 
         records.append({
             "name": obj.name,
-            "vertices": len(mesh.vertices),
+            "vertices": len(vertex_of_split),
             "triangles": len(triangles) // 3,
             "uv_layers": [layer.name for layer in mesh.uv_layers],
             "vertex_groups": [group.name for group in obj.vertex_groups],
@@ -555,7 +661,7 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
             if mesh.shape_keys is not None else [],
             "buffers": {"positions": stem + "_positions", "indices": stem + "_indices",
                         "uv": stem + "_uv", "weights": stem + "_weights",
-                        "pairs": stem + "_pairs"},
+                        "pairs": stem + "_pairs", "materials": stem + "_materials"},
             "weights": len(weights),
         })
     return records
@@ -594,6 +700,8 @@ def main() -> int:
     out = Path(options.out)
     if not source.is_file():
         fail("no such file: " + str(source))
+    if source.suffix.lower() == ".zip":
+        source = unpack_archive(source)
     kind = character_kind(source, options.kind)
 
     bpy.ops.wm.read_factory_settings(use_empty=True)

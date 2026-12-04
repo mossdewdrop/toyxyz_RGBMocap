@@ -828,7 +828,15 @@ int main(int argc, char** argv) {
         }
         camera.present = true;
         camera.animated = flag(argc, argv, "--animate-camera");
-        camera.count = (std::min)(frames, available);
+        // The track can be a frame or two shorter than the take, and the last view covers the
+        // tail. `count` must still be the take's own frame count: `fbx_writer` writes the camera
+        // curves only when the two match, so a short track used to drop the whole camera
+        // animation with no word on stderr.
+        camera.count = frames;
+        if (available < frames)
+            std::fprintf(stderr,
+                         "note: the camera track has %d frames and the take %d; the last view "
+                         "covers the tail\n", available, frames);
         camera.frames.assign(static_cast<size_t>(frames) * 16, 0.0);
         std::vector<float> placed_poses(static_cast<size_t>(frames) * 16, 0.0f);
         // How far the camera travels between frames is real — an independent COLMAP solve of the

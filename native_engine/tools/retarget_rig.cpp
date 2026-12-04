@@ -1313,7 +1313,25 @@ int main(int argc, char** argv) {
         joint.rotation_channels = "Zrotation Xrotation Yrotation";
         const bool leaf = rig.children[static_cast<size_t>(bone)].empty();
         joint.has_end_site = leaf;
-        joint.end_site_offset[1] = std::max(0.01, entry.length);
+        // The end site is the display tail: continue the parent->bone direction so a chain's
+        // last segment points where the chain points; the up nub stays the fallback for a
+        // degenerate joint that sits on its parent.
+        const double span = std::max(0.01, entry.length);
+        joint.end_site_offset[1] = span;
+        if (leaf && entry.parent >= 0) {
+            std::array<double, 3> direction{};
+            for (int axis = 0; axis < 3; ++axis)
+                direction[static_cast<size_t>(axis)] =
+                    rest[static_cast<size_t>(bone)][axis] -
+                    rest[static_cast<size_t>(entry.parent)][axis];
+            const double gap = std::sqrt(direction[0] * direction[0] +
+                                         direction[1] * direction[1] +
+                                         direction[2] * direction[2]);
+            if (gap > 1e-9)
+                for (int axis = 0; axis < 3; ++axis)
+                    joint.end_site_offset[static_cast<size_t>(axis)] =
+                        direction[static_cast<size_t>(axis)] / gap * span;
+        }
     }
 
     // The FBX carries the same take on the character's own hierarchy: positions from

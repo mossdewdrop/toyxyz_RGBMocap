@@ -843,6 +843,22 @@ fs::path project_folder(const fs::path& root, const std::string& ref) {
     return path;
 }
 
+// An uploaded character file, by name: the upload itself, or the model of that name inside a
+// zipped character folder the importer unpacked beside it. A zip is how one upload carries a PMX
+// and the textures beside it, so the model inside has to stay addressable by its own name.
+fs::path uploaded_model(const fs::path& folder, const std::string& name, std::error_code& code) {
+    const fs::path direct = folder / "characters" / ".incoming" / name;
+    if (fs::is_regular_file(direct, code)) return direct;
+    std::error_code walk;
+    for (const auto& entry :
+         fs::recursive_directory_iterator(folder / "characters" / ".incoming", walk)) {
+        if (walk) break;
+        if (!entry.is_regular_file(walk)) continue;
+        if (entry.path().filename().generic_string() == name) return entry.path();
+    }
+    return {};
+}
+
 // What a stage read and the settings it ran with. Equal fingerprints mean the
 // recorded result still describes this project, the reference's content check.
 std::string stage_fingerprint(const fs::path& project, const std::string& stage) {
@@ -3652,7 +3668,7 @@ Response route(const fs::path& root, const std::string& method,
                 void* process = nullptr;
                 const std::vector<std::string> arguments{
                     "--source", source.generic_string(), "--out", (characters / id).generic_string(),
-                    "--engine", (root / "engine").generic_string()};
+                    "--engine", (root / "engine").generic_string(), "--copy-textures"};
                 if (!spawn_logged((root / "engine" / platform::exe("rig_import")).generic_string(),
                                   arguments, log, false, process, error))
                     return error_response(500, error);
@@ -3690,6 +3706,22 @@ Response route(const fs::path& root, const std::string& method,
                 {
                     Value origin = Value::object();
                     origin.set("source", Value(source.generic_string()));
+                    // The model the import actually ran on. It differs from `source` when the
+                    // upload was a zipped character folder, and everything that later asks for
+                    // "the model this character came from" means this one.
+                    Value descriptor;
+                    bool read = false;
+                    if (project::read_json((characters / id / "rig.json").generic_string(), read,
+                                           descriptor, error) &&
+                        read) {
+                        if (const Value* kind = descriptor.find("kind"))
+                            origin.set("kind", *kind);
+                        if (const Value* model_file = descriptor.find("source_file")) {
+                            origin.set("model_name", *model_file);
+                            origin.set("model", Value(uploaded_model(folder, model_file->text(),
+                                                                     code).generic_string()));
+                        }
+                    }
                     project::Stat stat;
                     Value stat_value = Value::array();
                     if (project::file_stat(source.generic_string(), stat)) {
@@ -3702,10 +3734,12 @@ Response route(const fs::path& root, const std::string& method,
                             (characters / id / "import.json").generic_string(), origin, error))
                         return error_response(500, error);
                 }
+                // A fresh rig invalidates any map left from a previous import: the bones can
+                // carry different names now, and a stale map would silently drive nothing.
+                rig_map::Map map = rig_map::infer(imported);
                 if (has_preset_map) {
                     // The card's map is applied strictly: a card whose map names a bone this
                     // rig does not have would otherwise assemble half a character silently.
-                    rig_map::Map map = rig_map::infer(imported);
                     std::string why;
                     if (const Value* group = preset_map.find("body"))
                         apply_group(imported, *group, map.body, rig_map::kBodyNames, true, why);
@@ -3715,11 +3749,11 @@ Response route(const fs::path& root, const std::string& method,
                                         why);
                     if (!why.empty())
                         return error_response(400, "the preset does not fit this rig: " + why);
-                    if (!project::atomic_json(
-                            (characters / id / "map.json").generic_string(),
-                            rig_map::document(map, (characters / id).generic_string()), error))
-                        return error_response(500, error);
                 }
+                if (!project::atomic_json(
+                        (characters / id / "map.json").generic_string(),
+                        rig_map::document(map, (characters / id).generic_string()), error))
+                    return error_response(500, error);
                 Value answer = Value::object();
                 answer.set("id", Value(id));
                 answer.set("bones", Value(static_cast<int64_t>(imported.bones.size())));
@@ -3831,13 +3865,15 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(answer));
         }
 
-        // The models the export dialog can offer: a character that was assembled here from a
-        // PMX/PMD, by the model's name. An upload nobody assembled is not a deliverable target —
-        // the dialog says so rather than listing files the export would fail on.
+        // The models the export dialog can offer: every character assembled here, whatever the
+        // file it came from (PMX/PMD, VRM, GLB/GLTF or FBX), by the model's name. An upload
+        // nobody assembled is not a deliverable target — the dialog says so rather than listing
+        // files the export would fail on.
         if (tail == "/models" && method == "GET") {
             std::error_code walk;
             Value list = Value::array();
             std::vector<std::pair<std::string, std::string>> found;
+            std::map<std::string, std::string> kinds;
             for (const auto& entry : fs::directory_iterator(characters, walk)) {
                 if (walk || !entry.is_directory(walk)) continue;
                 Value origin;
@@ -3846,21 +3882,40 @@ Response route(const fs::path& root, const std::string& method,
                                         origin, error) ||
                     !stored)
                     continue;
+                // What the import recorded, not what the upload was named: a zipped character
+                // folder arrives as `x.zip` and is still an MMD model.
+                const Value* kind = origin.find("kind");
                 const Value* source = origin.find("source");
-                if (source == nullptr || !source->is_string()) continue;
-                const fs::path file(source->text());
-                std::string extension = file.extension().generic_string();
-                for (char& letter : extension)
-                    letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
-                if (extension != ".pmx" && extension != ".pmd") continue;
-                found.emplace_back(file.filename().generic_string(),
-                                   entry.path().filename().generic_string());
+                const Value* model = origin.find("model_name");
+                std::string flavor = kind != nullptr && kind->is_string() ? kind->text() : "";
+                if (flavor.empty()) {
+                    if (source == nullptr || !source->is_string()) continue;
+                    const fs::path file(source->text());
+                    std::string extension = file.extension().generic_string();
+                    for (char& letter : extension)
+                        letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+                    if (extension != ".pmx" && extension != ".pmd") continue;
+                    flavor = "pmx";
+                }
+                const std::string shown = model != nullptr && model->is_string()
+                                              ? model->text()
+                                              : fs::path(source != nullptr && source->is_string()
+                                                             ? source->text()
+                                                             : std::string())
+                                                    .filename()
+                                                    .generic_string();
+                if (!shown.empty()) {
+                    found.emplace_back(shown, entry.path().filename().generic_string());
+                    kinds.emplace(shown, flavor);
+                }
             }
             std::sort(found.begin(), found.end());
             for (const auto& [name, id] : found) {
                 Value item = Value::object();
                 item.set("name", Value(name));
                 item.set("character", Value(id));
+                const auto flavor = kinds.find(name);
+                item.set("kind", Value(flavor != kinds.end() ? flavor->second : "pmx"));
                 list.push(std::move(item));
             }
             Value answer = Value::object();
@@ -4157,6 +4212,64 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(receipt));
         }
 
+        // The character as a skinned glTF: the mesh the importer baked, bound to the rig, in
+        // Y-up. Written on request rather than cached — it is a rewrite of rig.bin, and a
+        // handful of seconds is cheaper than a second copy that can go stale unnoticed.
+        if (tail.size() > 4 && tail.compare(tail.size() - 4, 4, "/glb") == 0) {
+            tail.resize(tail.size() - 4);
+            if (tail.size() < 2 || tail[0] != '/')
+                return error_response(404, "unknown character route");
+            const std::string id = tail.substr(1);
+            if (id.empty() || id == "." || id == ".." ||
+                fs::path(id).filename().generic_string() != id)
+                return error_response(403, "forbidden path");
+            const fs::path one = characters / id;
+            if (!fs::is_regular_file(one / "rig.json", code))
+                return error_response(404, "no such character");
+            if (method != "POST") return error_response(405, "POST");
+            const fs::path out = one / "character.glb";
+            const fs::path log = folder / "log" / "character_glb.log";
+            fs::create_directories(log.parent_path(), code);
+            std::vector<std::string> arguments{"--rig", one.generic_string(),
+                                               "--out", out.generic_string()};
+            void* process = nullptr;
+            if (!spawn_logged((root / "engine" / platform::exe("character_glb")).generic_string(),
+                              arguments, log, false, process, error))
+                return error_response(500, error);
+            platform::wait(process, -1);
+            const int status = platform::exit_code(process);
+            platform::close_handle(process);
+            if (status != 0)
+                return error_response(500, "the GLB export failed; see " + log.generic_string());
+            Value receipt = Value::object();
+            receipt.set("character", Value(id));
+            Value written = Value::array();
+            project::Stat stat;
+            if (project::file_stat(out.generic_string(), stat)) {
+                written.push(Value(stat.size));
+                written.push(Value(stat.modified));
+            }
+            receipt.set("glb_stat", std::move(written));
+            Value inputs = Value::object();
+            for (const auto& entry : {std::pair<const char*, fs::path>{"rig", one / "rig.json"},
+                                      {"bin", one / "rig.bin"},
+                                      {"tool", root / "engine" /
+                                                   platform::exe("character_glb")}}) {
+                project::Stat source;
+                Value kept = Value::array();
+                if (project::file_stat(entry.second.generic_string(), source)) {
+                    kept.push(Value(source.size));
+                    kept.push(Value(source.modified));
+                }
+                inputs.set(entry.first, std::move(kept));
+            }
+            receipt.set("inputs", std::move(inputs));
+            if (!project::atomic_json((one / "glb.json").generic_string(), receipt, error))
+                return error_response(500, error);
+            receipt.set("exists", Value(true));
+            return json_response(std::move(receipt));
+        }
+
         // The take as a file: the panel draws the BVH with its own reader, and the FBX is for
         // handing the character to a DCC. Both are what the take route writes. `rig.json` and
         // `rig.bin` are the descriptor and its buffers, served so the assembly panel can draw
@@ -4171,11 +4284,17 @@ Response route(const fs::path& root, const std::string& method,
               ServedCharacter{"/take.fbx", "take.fbx", "application/octet-stream"},
               ServedCharacter{"/rig.json", "rig.json", "application/json; charset=utf-8"},
               ServedCharacter{"/rig.bin", "rig.bin", "application/octet-stream"},
+              ServedCharacter{"/character.glb", "character.glb", "model/gltf-binary"},
               // The character's own surface, baked beside its take: the viewer streams it a
               // frame at a time with byte ranges, the way it does the body's vertices.
               ServedCharacter{"/char_mesh.json", "char_mesh.json",
                               "application/json; charset=utf-8"},
               ServedCharacter{"/char_vertices.f32", "char_vertices.f32",
+                              "application/octet-stream"},
+              // The surface's texture coordinates and per-triangle material, so the preview can
+              // texture the baked mesh instead of only shading it.
+              ServedCharacter{"/char_uv.f32", "char_uv.f32", "application/octet-stream"},
+              ServedCharacter{"/char_material.u32", "char_material.u32",
                               "application/octet-stream"},
               ServedCharacter{"/char_faces.u32", "char_faces.u32",
                               "application/octet-stream"}}) {
@@ -4191,6 +4310,33 @@ Response route(const fs::path& root, const std::string& method,
             if (!fs::is_regular_file(file, code))
                 return error_response(404, "no " + std::string(served.file) + " yet");
             return file_response(file, served.type, asked);
+        }
+
+        // A character's textures, by file name: the preview draws the baked surface with them,
+        // and the GLB embeds the same files, so one copy beside the character serves both.
+        {
+            const std::string marker = "/textures/";
+            const size_t at = tail.find(marker);
+            if (at != std::string::npos) {
+                const std::string id = tail.substr(1, at - 1);
+                const std::string name = tail.substr(at + marker.size());
+                if (id.empty() || id == "." || id == ".." ||
+                    fs::path(id).filename().generic_string() != id || name.empty() ||
+                    name == "." || name == ".." ||
+                    fs::path(name).filename().generic_string() != name)
+                    return error_response(403, "forbidden path");
+                const fs::path where = characters / id / "textures" / name;
+                if (!fs::is_regular_file(where, code))
+                    return error_response(404, "no such texture");
+                std::string lower = name;
+                for (char& letter : lower) letter = static_cast<char>(std::tolower(letter));
+                const char* type = "application/octet-stream";
+                if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".png") == 0)
+                    type = "image/png";
+                else if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".jpg") == 0)
+                    type = "image/jpeg";
+                return file_response(where, type, asked);
+            }
         }
 
         bool wants_map = false;
@@ -4276,6 +4422,14 @@ Response route(const fs::path& root, const std::string& method,
         path.rfind("/api/projects/", 0) == 0 && path.size() > export_suffix.size() &&
         path.compare(path.size() - export_suffix.size(), export_suffix.size(), export_suffix) ==
             0;
+    const std::string vrma_suffix = "/vrma";
+    const bool vrma_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > vrma_suffix.size() &&
+        path.compare(path.size() - vrma_suffix.size(), vrma_suffix.size(), vrma_suffix) == 0;
+    const std::string npz_suffix = "/npz";
+    const bool npz_route =
+        path.rfind("/api/projects/", 0) == 0 && path.size() > npz_suffix.size() &&
+        path.compare(path.size() - npz_suffix.size(), npz_suffix.size(), npz_suffix) == 0;
     const std::string vmd_suffix = "/vmd";
     const bool vmd_route =
         path.rfind("/api/projects/", 0) == 0 && path.size() > vmd_suffix.size() &&
@@ -4305,12 +4459,24 @@ Response route(const fs::path& root, const std::string& method,
     const bool trim_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/trim");
     const bool workspace_route =
         path.rfind("/api/projects/", 0) == 0 && ends_with("/workspace");
+    // The two face deliverables: the ARKit weight track, and the rig where a control point
+    // drives a bone. Both read the same `face_params.npz` the face stage writes.
+    const bool face_arkit_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/face/arkit");
+    const bool face_rig_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/face/rig");
+    // One submission that produces a `.blend`: a head the operator supplies, judged for the ARKit
+    // vocabulary, with the project's own expression track keyed on it.
+    const bool face_blend_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/face/blend");
     if (method == "POST" && path != "/api/jobs" && path != "/api/models" &&
         path != "/api/presets" && path.rfind("/api/presets/", 0) != 0 &&
         path != "/api/settings" && path != "/api/shutdown" &&
-        !person_route && !take_route && !contacts_route && !vmd_route &&
+        !person_route && !take_route && !contacts_route && !vmd_route && !npz_route &&
+        !vrma_route &&
         !correction_route && !export_route && !copy_route && !open_route && !hands_route &&
-        !preview_route && !trim_route && !options_route && !workspace_route)
+        !preview_route && !trim_route && !options_route && !workspace_route &&
+        !face_arkit_route && !face_rig_route && !face_blend_route)
         return error_response(405, "method not allowed");
     // `GET /api/projects/<id>/blend.zip` packs the portable Blender bundle: the
     // project it was built for, the clip beside it and the camera report.
@@ -4372,6 +4538,8 @@ Response route(const fs::path& root, const std::string& method,
         {"motion.bvh", "application/octet-stream", true},
         {"motion.fbx", "application/octet-stream", true},
         {"motion.vmd", "application/octet-stream", true},
+        {"motion.npz", "application/octet-stream", true},
+        {"motion.vrma", "model/gltf-binary", true},
         {"motion_mesh.json", "application/json; charset=utf-8", false},
         {"motion_vertices.f32", "application/octet-stream", false},
         {"motion_faces.u32", "application/octet-stream", false},
@@ -4380,6 +4548,12 @@ Response route(const fs::path& root, const std::string& method,
         // The face stage's tracked 478-point mesh, in image pixels: the page draws it over the
         // clip, so a tracked take can be checked by eye.
         {"face_landmarks.npy", "application/octet-stream", false},
+        // The face deliverables: ARKit weights, the rig binding and the points a rig binds.
+        {"face_arkit.json", "application/json; charset=utf-8", true},
+        {"face_rig.json", "application/json; charset=utf-8", true},
+        {"face_points.json", "application/json; charset=utf-8", true},
+        // The face Blender project: the submitted head with this project's expressions keyed on it.
+        {"face.blend", "application/octet-stream", true},
         // The composed clip + viewport preview written by the encoder.
         {"preview.mp4", "video/mp4", true},
     };
@@ -4512,8 +4686,9 @@ Response route(const fs::path& root, const std::string& method,
                 return error_response(400, "camera_move must be 0..100 percent");
             if (format != nullptr && (!format->is_string() ||
                                       (format->text() != "bvh" && format->text() != "fbx" &&
-                                       format->text() != "blend" && format->text() != "vmd")))
-                return error_response(400, "format must be bvh, fbx, blend or vmd");
+                                       format->text() != "blend" && format->text() != "vmd" &&
+                                       format->text() != "npz" && format->text() != "vrma")))
+                return error_response(400, "format must be bvh, fbx, blend, vmd, npz or vrma");
             if (mmd != nullptr && !mmd->is_bool())
                 return error_response(400, "mmd must be true or false");
             if (model != nullptr && !model->is_string())
@@ -4552,8 +4727,8 @@ Response route(const fs::path& root, const std::string& method,
                 const std::string wanted = model->text();
                 if (fs::path(wanted).filename().generic_string() != wanted)
                     return error_response(400, "model must be a file name");
-                const fs::path pmx_path = folder / "characters" / ".incoming" / wanted;
-                if (!fs::is_regular_file(pmx_path, code))
+                const fs::path pmx_path = uploaded_model(folder, wanted, code);
+                if (pmx_path.empty())
                     return error_response(400, "that model is not uploaded yet: " + wanted);
                 record.set("pmx", Value(pmx_path.generic_string()));
                 record.set("pmx_name", Value(wanted));
@@ -4568,9 +4743,15 @@ Response route(const fs::path& root, const std::string& method,
                                             stored, origin, error) ||
                         !stored)
                         continue;
+                    const Value* model_name = origin.find("model_name");
                     const Value* source = origin.find("source");
-                    if (source == nullptr || !source->is_string()) continue;
-                    if (fs::path(source->text()).filename().generic_string() == wanted)
+                    const std::string came_from =
+                        model_name != nullptr && model_name->is_string()
+                            ? model_name->text()
+                            : source != nullptr && source->is_string()
+                                  ? fs::path(source->text()).filename().generic_string()
+                                  : std::string();
+                    if (came_from == wanted)
                         owner = entry.path().filename().generic_string();
                 }
                 if (owner.empty())
@@ -5406,6 +5587,394 @@ Response route(const fs::path& root, const std::string& method,
     }
     // `GET /api/projects/<ref>` is the detail view and the last project route, so
     // the more specific ones above win; `<ref>` may be `<id>/takes/<window>`.
+    // -- the face deliverables -----------------------------------------------------------
+    // Two files from one artifact: the ARKit weight track every iOS face asset speaks, and the
+    // rig where a control point drives a bone. Both read `face_params.npz` — the face stage's
+    // output — and neither is a project format, so they are written on request rather than
+    // cached: the stage's output is the only input that can move.
+    if (face_arkit_route || face_rig_route) {
+        std::string error;
+        const std::string suffix = face_arkit_route ? "/face/arkit" : "/face/rig";
+        const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (method != "POST") return error_response(405, "POST");
+        std::error_code code;
+        const fs::path params = folder / "face_params.npz";
+        if (!fs::is_regular_file(params, code))
+            return error_response(400, "no face parameters; run the face stage first");
+        const fs::path log =
+            folder / "log" / (face_arkit_route ? "face_arkit.log" : "face_rig.log");
+        fs::create_directories(log.parent_path(), code);
+        const fs::path out =
+            folder / (face_arkit_route ? "face_arkit.json" : "face_rig.json");
+        std::vector<std::string> arguments;
+        if (face_arkit_route) {
+            arguments = {"--face", params.generic_string(), "--out", out.generic_string()};
+            // A head to check the weights against, when the project remembers one: a weight the
+            // model does not have is reported rather than written as if it existed.
+            bool found = false;
+            Value manifest;
+            std::string ignored;
+            if (project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                   ignored) &&
+                found) {
+                if (const Value* record = manifest.find("export")) {
+                    if (const Value* head = record->find("face_glb"))
+                        if (head->is_string() && fs::is_regular_file(head->text(), code))
+                            arguments.insert(arguments.end(), {"--glb", head->text()});
+                    // The target rig's own vocabulary, when the project names one: a rig with its
+                    // own list of weights is driven by those names rather than ARKit's.
+                    if (const Value* names = record->find("face_names"))
+                        if (names->is_string() && fs::is_regular_file(names->text(), code))
+                            arguments.insert(arguments.end(), {"--names", names->text()});
+                }
+            }
+        } else {
+            arguments = {"--out", out.generic_string()};
+        }
+        void* process = nullptr;
+        if (!spawn_logged((root / "engine" /
+                           platform::exe(face_arkit_route ? "face_arkit_export"
+                                                          : "face_rig_export"))
+                              .generic_string(),
+                          arguments, log, false, process, error))
+            return error_response(500, error);
+        platform::wait(process, -1);
+        const int status = platform::exit_code(process);
+        platform::close_handle(process);
+        if (status != 0)
+            return error_response(500, "the face export failed; see " + log.generic_string());
+        // The rig importer binds the empties the points sink writes, so the rig ships with them.
+        if (face_rig_route) {
+            const fs::path points = folder / "face_points.json";
+            void* point_process = nullptr;
+            if (!spawn_logged((root / "engine" / platform::exe("face_points_probe")).generic_string(),
+                              {"--in", params.generic_string(), "--out", points.generic_string()},
+                              log, false, point_process, error))
+                return error_response(500, error);
+            platform::wait(point_process, -1);
+            const int point_status = platform::exit_code(point_process);
+            platform::close_handle(point_process);
+            if (point_status != 0)
+                return error_response(500, "the face points failed; see " + log.generic_string());
+        }
+        Value receipt = Value::object();
+        receipt.set("schema", Value(std::string(face_arkit_route ? "rgbmocap.facestats/1"
+                                                                 : "rgbmocap.facerig/1")));
+        Value written = Value::array();
+        project::Stat stat;
+        if (project::file_stat(out.generic_string(), stat)) {
+            written.push(Value(stat.size));
+            written.push(Value(stat.modified));
+        }
+        receipt.set("file", Value(fs::path(out).filename().generic_string()));
+        receipt.set("size", std::move(written));
+        receipt.set("exists", Value(true));
+        log_line(std::string(face_arkit_route ? "face arkit: " : "face rig: ") +
+                 out.generic_string());
+        return json_response(std::move(receipt));
+    }
+
+    // -- the face Blender project --------------------------------------------------------
+    // One submission that produces a `.blend`: the operator names the head they uploaded, and the
+    // project's own expression track is keyed on it. The head is judged first — a model without
+    // the ARKit shapes would make a project whose keys animate nothing — and the verdict names
+    // what it lacks rather than failing later inside Blender.
+    if (face_blend_route) {
+        std::string error;
+        const std::string suffix = "/face/blend";
+        const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (method != "POST") return error_response(405, "POST");
+        std::error_code code;
+        const fs::path params = folder / "face_params.npz";
+        if (!fs::is_regular_file(params, code))
+            return error_response(400, "no face parameters; run the face stage first");
+        Value request;
+        std::string parse_error;
+        if (!body.empty() && (!Value::parse(body, request, parse_error) || !request.is_object()))
+            return error_response(400, "the request must be a JSON object");
+        const Value* named = request.find("vrm");
+        if (named == nullptr || !named->is_string() || named->text().empty())
+            return error_response(400, "vrm must be the name of an uploaded head");
+        const std::string uploaded = named->text();
+        if (fs::path(uploaded).filename().generic_string() != uploaded)
+            return error_response(400, "vrm must be a file name");
+        const fs::path head = uploaded_model(folder, uploaded, code);
+        if (head.empty())
+            return error_response(400, "that head is not uploaded yet: " + uploaded);
+        double scale = 0.063;
+        if (const Value* given = request.find("scale"))
+            if (given->is_number() && given->number() > 0.0) scale = given->number();
+
+        const fs::path log = folder / "log" / "face_blend.log";
+        fs::create_directories(log.parent_path(), code);
+        const fs::path arkit = folder / "face_arkit.json";
+        const fs::path coverage = folder / "log" / "face_coverage.json";
+        const fs::path points = folder / "face_points.json";
+        const fs::path rig = folder / "face_rig.json";
+        fs::remove(coverage, code);
+
+        const auto run_stage = [&](const char* stage, const std::vector<std::string>& arguments) {
+            void* process = nullptr;
+            if (!spawn_logged((root / "engine" / platform::exe(stage)).generic_string(),
+                              arguments, log, true, process, error))
+                return -1;
+            platform::wait(process, -1);
+            const int status = platform::exit_code(process);
+            platform::close_handle(process);
+            return status;
+        };
+        // 1. The ARKit track and the verdict on the head, in one pass.
+        if (run_stage("face_arkit_export",
+                      {"--face", params.generic_string(), "--glb", head.generic_string(),
+                       "--coverage", coverage.generic_string(), "--out", arkit.generic_string()}) != 0)
+            return error_response(500, "the face export failed; see " + log.generic_string());
+        Value verdict;
+        bool read = false;
+        std::string ignored;
+        project::read_json(coverage.generic_string(), read, verdict, ignored);
+        std::vector<std::string> missing;
+        if (const Value* list = verdict.find("missing"))
+            for (const Value& item : list->items())
+                if (item.is_string()) missing.push_back(item.text());
+        if (!missing.empty()) {
+            std::string listed;
+            for (size_t index = 0; index < missing.size() && index < 6; ++index)
+                listed += (index ? ", " : "") + missing[index];
+            if (missing.size() > 6) listed += ", ...";
+            Value answer = Value::object();
+            answer.set("error", Value("the head is missing " +
+                                      std::to_string(missing.size()) +
+                                      " of the ARKit shapes: " + listed));
+            Value names = Value::array();
+            for (const std::string& name : missing) names.push(Value(name));
+            answer.set("missing", std::move(names));
+            answer.set("head", Value(uploaded));
+            return json_response(std::move(answer), 400);
+        }
+        // 2. The other two documents: the points the rig binds, and the binding.
+        if (run_stage("face_points_probe",
+                      {"--in", params.generic_string(), "--out", points.generic_string()}) != 0)
+            return error_response(500, "the face points failed; see " + log.generic_string());
+        if (run_stage("face_rig_export", {"--out", rig.generic_string()}) != 0)
+            return error_response(500, "the face rig failed; see " + log.generic_string());
+        // 3. The project itself.
+        const fs::path blend = folder / "face.blend";
+        char scale_text[32] = {0};
+        std::snprintf(scale_text, sizeof(scale_text), "%.6f", scale);
+        if (run_stage("face_blend",
+                      {"--source", head.generic_string(), "--arkit", arkit.generic_string(),
+                       "--points", points.generic_string(), "--rig", rig.generic_string(),
+                       "--scale", scale_text, "--engine", (root / "engine").generic_string(),
+                       "--out", blend.generic_string()}) != 0)
+            return error_response(500, "the Blender project failed; see " + log.generic_string());
+
+        Value receipt = Value::object();
+        receipt.set("schema", Value(std::string("rgbmocap.faceblend/1")));
+        receipt.set("file", Value("face.blend"));
+        receipt.set("head", Value(uploaded));
+        receipt.set("scale", Value(scale));
+        Value stat_value = Value::array();
+        project::Stat stat;
+        if (project::file_stat(blend.generic_string(), stat)) {
+            stat_value.push(Value(stat.size));
+            stat_value.push(Value(stat.modified));
+        }
+        receipt.set("size", std::move(stat_value));
+        receipt.set("exists", Value(true));
+        log_line("face blend: " + blend.generic_string());
+        return json_response(std::move(receipt));
+    }
+
+    // -- the VRM Animation deliverable ---------------------------------------------------
+    // Same shape as the NPZ route: the humanoid animation is written from the prediction the
+    // take was decoded from, the receipt records that prediction, and a re-decoded take marks
+    // the file stale. A consumer retargets the file onto an avatar, so nothing about a
+    // character rig is involved here.
+    if (vrma_route) {
+        std::string error;
+        const std::string id = path.substr(14, path.size() - 14 - vrma_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        const fs::path receipt_path = folder / "vrma.json";
+        const fs::path prediction(preferred_prediction(folder, folder.generic_string()));
+        if (method == "GET") {
+            bool stored = false;
+            Value receipt;
+            if (!project::read_json(receipt_path.generic_string(), stored, receipt, error) ||
+                !stored || !receipt.is_object())
+                return error_response(404, "no vrma yet");
+            receipt.set("exists", Value(fs::is_regular_file(folder / "motion.vrma", code)));
+            bool stale = false;
+            if (const Value* inputs = receipt.find("inputs")) {
+                if (inputs->is_object()) {
+                    for (const auto& entry : inputs->members()) {
+                        if (entry.first != "prediction") continue;
+                        project::Stat stat;
+                        const auto& items = entry.second.items();
+                        stale = !project::file_stat(prediction.generic_string(), stat) ||
+                                items.size() != 2 || !items[0].is_integer() ||
+                                !items[1].is_number() || items[0].integer64() != stat.size ||
+                                items[1].number() != stat.modified;
+                    }
+                }
+            }
+            receipt.set("stale", Value(stale));
+            return json_response(std::move(receipt));
+        }
+        if (method != "POST") return error_response(405, "GET or POST");
+        if (!fs::is_regular_file(prediction, code))
+            return error_response(400, "no prediction yet at " + prediction.generic_string());
+        double fps = 30.0;
+        {
+            bool found = false;
+            Value manifest;
+            std::string ignored;
+            if (project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                   ignored) &&
+                found) {
+                if (const Value* rate = manifest.find("fps"))
+                    if (rate->is_number()) fps = rate->number();
+            }
+        }
+        const fs::path out = folder / "motion.vrma";
+        const fs::path log = folder / "log" / "vrma_export.log";
+        fs::create_directories(log.parent_path(), code);
+        std::vector<std::string> arguments{"--prediction", prediction.generic_string(),
+                                           "--out", out.generic_string(),
+                                           "--fps", std::to_string(fps)};
+        void* process = nullptr;
+        if (!spawn_logged((root / "engine" / platform::exe("vrma_export")).generic_string(),
+                          arguments, log, false, process, error))
+            return error_response(500, error);
+        platform::wait(process, -1);
+        const int status = platform::exit_code(process);
+        platform::close_handle(process);
+        if (status != 0)
+            return error_response(500, "the VRMA export failed; see " + log.generic_string());
+        Value receipt = Value::object();
+        receipt.set("prediction", Value(prediction.generic_string()));
+        receipt.set("fps", Value(fps));
+        Value written = Value::array();
+        project::Stat stat;
+        if (project::file_stat(out.generic_string(), stat)) {
+            written.push(Value(stat.size));
+            written.push(Value(stat.modified));
+        }
+        receipt.set("vrma_stat", std::move(written));
+        Value inputs = Value::object();
+        project::Stat source;
+        if (project::file_stat(prediction.generic_string(), source)) {
+            Value item = Value::array();
+            item.push(Value(source.size));
+            item.push(Value(source.modified));
+            inputs.set("prediction", std::move(item));
+        }
+        receipt.set("inputs", std::move(inputs));
+        if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
+            return error_response(500, error);
+        receipt.set("exists", Value(true));
+        log_line("vrma written: " + out.generic_string());
+        return json_response(std::move(receipt));
+    }
+
+    // -- the neutral pose archive --------------------------------------------------------
+    // The NPZ deliverable is the motion itself, in the form a research tool or a Blender script
+    // reads: axis-angle poses, the root translation, the body shape and the rate. It is written
+    // from the prediction the take was decoded from, so it does not depend on the retarget, and
+    // its receipt records that prediction so a re-decoded take marks the file stale.
+    if (npz_route) {
+        std::string error;
+        const std::string id = path.substr(14, path.size() - 14 - npz_suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        std::error_code code;
+        const fs::path receipt_path = folder / "npz.json";
+        const fs::path prediction(preferred_prediction(folder, folder.generic_string()));
+        if (method == "GET") {
+            bool stored = false;
+            Value receipt;
+            if (!project::read_json(receipt_path.generic_string(), stored, receipt, error) ||
+                !stored || !receipt.is_object())
+                return error_response(404, "no npz yet");
+            receipt.set("exists", Value(fs::is_regular_file(folder / "motion.npz", code)));
+            bool stale = false;
+            if (const Value* inputs = receipt.find("inputs")) {
+                if (inputs->is_object()) {
+                    for (const auto& entry : inputs->members()) {
+                        if (entry.first != "prediction") continue;
+                        project::Stat stat;
+                        const auto& items = entry.second.items();
+                        stale = !project::file_stat(prediction.generic_string(), stat) ||
+                                items.size() != 2 || !items[0].is_integer() ||
+                                !items[1].is_number() || items[0].integer64() != stat.size ||
+                                items[1].number() != stat.modified;
+                    }
+                }
+            }
+            receipt.set("stale", Value(stale));
+            return json_response(std::move(receipt));
+        }
+        if (method != "POST") return error_response(405, "GET or POST");
+        if (!fs::is_regular_file(prediction, code))
+            return error_response(400, "no prediction yet at " + prediction.generic_string());
+        double fps = 30.0;
+        {
+            bool found = false;
+            Value manifest;
+            std::string ignored;
+            if (project::read_json((folder / "project.json").generic_string(), found, manifest,
+                                   ignored) &&
+                found) {
+                if (const Value* rate = manifest.find("fps"))
+                    if (rate->is_number()) fps = rate->number();
+            }
+        }
+        const fs::path out = folder / "motion.npz";
+        const fs::path log = folder / "log" / "npz_export.log";
+        fs::create_directories(log.parent_path(), code);
+        std::vector<std::string> arguments{"--prediction", prediction.generic_string(),
+                                           "--out", out.generic_string(),
+                                           "--fps", std::to_string(fps)};
+        void* process = nullptr;
+        if (!spawn_logged((root / "engine" / platform::exe("npz_export")).generic_string(),
+                          arguments, log, false, process, error))
+            return error_response(500, error);
+        platform::wait(process, -1);
+        const int status = platform::exit_code(process);
+        platform::close_handle(process);
+        if (status != 0)
+            return error_response(500, "the NPZ export failed; see " + log.generic_string());
+        Value receipt = Value::object();
+        receipt.set("prediction", Value(prediction.generic_string()));
+        receipt.set("fps", Value(fps));
+        Value written = Value::array();
+        project::Stat stat;
+        if (project::file_stat(out.generic_string(), stat)) {
+            written.push(Value(stat.size));
+            written.push(Value(stat.modified));
+        }
+        receipt.set("npz_stat", std::move(written));
+        Value inputs = Value::object();
+        project::Stat source;
+        if (project::file_stat(prediction.generic_string(), source)) {
+            Value item = Value::array();
+            item.push(Value(source.size));
+            item.push(Value(source.modified));
+            inputs.set("prediction", std::move(item));
+        }
+        receipt.set("inputs", std::move(inputs));
+        if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
+            return error_response(500, error);
+        receipt.set("exists", Value(true));
+        log_line("npz written: " + out.generic_string());
+        return json_response(std::move(receipt));
+    }
+
     // -- the MMD deliverable ------------------------------------------------------------
     // The VMD writer is a tool; this is how a project reaches it. Its inputs are both already
     // in the project: the delivered take and, when the face stage has run, its parameters. The
@@ -5418,7 +5987,7 @@ Response route(const fs::path& root, const std::string& method,
         const fs::path folder = project_folder(root, id);
         if (folder.empty()) return error_response(403, "forbidden path");
         std::error_code code;
-        const fs::path take = folder / "motion.bvh";
+        const fs::path motion_take = folder / "motion.bvh";
         const fs::path receipt_path = folder / "vmd.json";
         if (method == "GET") {
             bool stored = false;
@@ -5443,6 +6012,19 @@ Response route(const fs::path& root, const std::string& method,
                         } else if (entry.first == "pmx") {
                             if (const Value* which = receipt.find("pmx"))
                                 if (which->is_string()) where = fs::path(which->text());
+                        } else if (entry.first == "camera") {
+                            if (const Value* which = receipt.find("camera_track"))
+                                if (which->is_string()) where = fs::path(which->text());
+                        } else if (entry.first == "take") {
+                            // A file written from a character's take goes stale when that take is
+                            // rebuilt, exactly as one written from the body motion does.
+                            if (const Value* which = receipt.find("take"))
+                                if (which->is_string()) where = fs::path(which->text());
+                        } else if (entry.first == "tool") {
+                            // A rebuilt writer answers differently — the transfer itself is
+                            // code — so every file it wrote is stale until it runs again, the
+                            // same contract the character take keeps for its solver.
+                            where = root / "engine" / platform::exe("vmd_export");
                         }
                         if (where.empty()) continue;
                         bool same = false;
@@ -5466,8 +6048,6 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(receipt));
         }
         if (method != "POST") return error_response(405, "GET or POST");
-        if (!fs::is_regular_file(take, code))
-            return error_response(400, "no delivered motion at " + take.generic_string());
         Value request;
         std::string parse_error;
         if (!Value::parse(body, request, parse_error) || !request.is_object())
@@ -5480,8 +6060,34 @@ Response route(const fs::path& root, const std::string& method,
         // The model the motion is written for, named rather than pathed: the page picks one of
         // the files it uploaded, and where those live here is the server's business.
         std::string model_name;
+        // The root's travel is the one VMD choice that changes what the file is for: a
+        // hand-off to MMD wants the take's whole path, an engine that drives the root itself
+        // wants the horizontal frozen. Both are written from the same take.
+        std::string root_motion = "reference";
+        // A character's own take, when the caller names one: the retarget has already applied
+        // the hand alignment, the foot pitch and the root-motion choice to it, so the VMD then
+        // carries the motion the viewport plays instead of the raw body take.
+        std::string character_id;
+        fs::path take = motion_take;
         for (const auto& member : request.members()) {
             if (member.first == "pmx") continue;
+            if (member.first == "character") {
+                if (!member.second.is_string())
+                    return error_response(400, "character must be an id");
+                character_id = member.second.text();
+                if (character_id.empty() || character_id == "." || character_id == ".." ||
+                    fs::path(character_id).filename().generic_string() != character_id)
+                    return error_response(403, "forbidden character id");
+                continue;
+            }
+            if (member.first == "root_motion") {
+                if (!member.second.is_string())
+                    return error_response(400, "root_motion must be a string");
+                root_motion = member.second.text();
+                if (root_motion != "reference" && root_motion != "in-place")
+                    return error_response(400, "root_motion takes reference or in-place");
+                continue;
+            }
             if (member.first == "name") {
                 if (!member.second.is_string())
                     return error_response(400, "name must be text");
@@ -5501,15 +6107,48 @@ Response route(const fs::path& root, const std::string& method,
             face = member.second.boolean();
             face_asked = true;
         }
+        if (!character_id.empty()) {
+            take = folder / "characters" / character_id / "take.bvh";
+            if (!fs::is_regular_file(take, code))
+                return error_response(400, "that character has no take yet: build it first");
+        } else if (!fs::is_regular_file(take, code)) {
+            return error_response(400, "no delivered motion at " + take.generic_string());
+        }
         const Value* pmx_value = request.find("pmx");
         std::string pmx_text =
             pmx_value != nullptr && pmx_value->is_string() ? pmx_value->text() : "";
         if (!model_name.empty()) {
             if (fs::path(model_name).filename().generic_string() != model_name)
                 return error_response(400, "model must be a file name");
-            pmx_text = (folder / "characters" / ".incoming" / model_name).generic_string();
-            if (!fs::is_regular_file(pmx_text, code))
+            const fs::path resolved = uploaded_model(folder, model_name, code);
+            if (resolved.empty())
                 return error_response(400, "that model is not uploaded yet: " + model_name);
+            pmx_text = resolved.generic_string();
+        }
+        // A character named by the caller is written for the model it was assembled from, which
+        // is what the take was solved on; naming a different one would key one rig's motion onto
+        // another's bones.
+        if (pmx_text.empty() && !character_id.empty()) {
+            bool found = false;
+            Value origin;
+            std::string ignored;
+            if (project::read_json((folder / "characters" / character_id / "import.json")
+                                       .generic_string(),
+                                   found, origin, ignored) &&
+                found && origin.is_object()) {
+                // `model` is what the import actually ran on (a zipped folder's PMX); `source`
+                // is the upload, which for a zip is not a PMX at all.
+                if (const Value* from = origin.find("model"))
+                    if (from->is_string()) pmx_text = from->text();
+                if (pmx_text.empty()) {
+                    if (const Value* from = origin.find("source"))
+                        if (from->is_string()) pmx_text = from->text();
+                }
+            }
+            if (pmx_text.empty())
+                return error_response(400, "that character recorded no source model; name a pmx");
+            if (fs::path(pmx_text).extension() != ".pmx")
+                return error_response(400, "that character was not imported from a PMX");
         }
         if (pmx_text.empty()) {
             // Remembered per project, like every other export choice: the dialog opens with the
@@ -5558,6 +6197,8 @@ Response route(const fs::path& root, const std::string& method,
         const bool have_camera = fs::is_regular_file(camera_track, code);
         if (have_camera)
             arguments.insert(arguments.end(), {"--camera", camera_track.generic_string()});
+        if (root_motion == "in-place")
+            arguments.insert(arguments.end(), {"--root-motion", "in-place"});
         // VMD is a fixed 30 Hz format; a take at a whole multiple of it is resampled, and the
         // report says so — the dialog must not silently change the timing of an export.
         const fs::path report = folder / "log" / "vmd_report.json";
@@ -5589,6 +6230,7 @@ Response route(const fs::path& root, const std::string& method,
         }
         receipt.set("face", Value(have_face));
         receipt.set("camera", Value(have_camera));
+        receipt.set("root_motion", Value(root_motion));
         {
             bool stored = false;
             Value numbers;
@@ -5609,6 +6251,10 @@ Response route(const fs::path& root, const std::string& method,
                                                                : Value(30.0));
                 if (const Value* value = numbers.find("frames_out"))
                     receipt.set("frames", *value);
+                // The travel the take has, in PMX units, so the dialog can say what an
+                // in-place file left behind rather than showing only the file's size.
+                if (const Value* value = numbers.find("travel"))
+                    receipt.set("travel", *value);
             }
         }
         receipt.set("name", Value(name));
@@ -5643,10 +6289,21 @@ Response route(const fs::path& root, const std::string& method,
             }
             inputs.set(key, std::move(item));
         };
-        record_input("motion", take);
+        record_input("motion", motion_take);
+        if (!character_id.empty()) {
+            receipt.set("character", Value(character_id));
+            receipt.set("take", Value(take.generic_string()));
+            record_input("take", take);
+        }
         record_input("pmx", pmx);
         if (have_face) record_input("face", face_path);
-        if (have_camera) record_input("camera", camera_track);
+        if (have_camera) {
+            // The path goes in the receipt too, or GET cannot tell which of the two tracks
+            // (placed or raw) the file was built from.
+            receipt.set("camera_track", Value(camera_track.generic_string()));
+            record_input("camera", camera_track);
+        }
+        record_input("tool", root / "engine" / platform::exe("vmd_export"));
         receipt.set("inputs", std::move(inputs));
         if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
             return error_response(500, error);
@@ -6372,9 +7029,10 @@ Response upload_character(const fs::path& root, const std::string& target, SOCKE
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
     bool allowed = false;
-    for (const char* candidate : {".fbx", ".pmx", ".vrm", ".glb", ".gltf", ".blend"})
+    for (const char* candidate : {".fbx", ".pmx", ".vrm", ".glb", ".gltf", ".blend", ".zip"})
         allowed = allowed || extension == candidate;
-    if (!allowed) return refuse(400, "choose an .fbx, .pmx, .vrm, .glb, .gltf or .blend file");
+    if (!allowed)
+        return refuse(400, "choose an .fbx, .pmx, .vrm, .glb, .gltf, .blend or .zip file");
     const fs::path incoming = folder / "characters" / ".incoming" / safe;
     fs::create_directories(incoming.parent_path(), code);
     if (code) return refuse(500, "cannot create the upload folder");

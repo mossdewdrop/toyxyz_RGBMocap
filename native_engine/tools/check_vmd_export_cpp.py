@@ -27,6 +27,7 @@ usage: check.cmd check_vmd_export_cpp.py
 """
 from __future__ import annotations
 
+import os
 import math
 import struct
 import json
@@ -38,9 +39,10 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data"))
 RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 EXE = RELEASE / "vmd_export.exe"
-PMX = Path(r"U:\toyxyz_RGBMocap\example_data\mmd\杏山カズサ.pmx")
+PMX = EXAMPLE / "mmd" / "杏山カズサ.pmx"
 TAKE = ROOT / "projects" / "_native_sam_test" / "person_001" / "motion.bvh"
 
 SIGNATURE = b"Vocaloid Motion Data 0002".ljust(30, b"\0")
@@ -366,6 +368,45 @@ def run(take: Path, out: Path):
     return result
 
 
+def hierarchy_take(frames: int, eye: str, ik: str, turn_eye: bool = False) -> str:
+    """A take written on the PMX's own hierarchy: 全ての親 at the root, the granted eyes and an
+    IK bone beside it, all of them at rest.
+
+    This is the shape a character take has — the rig imported from the PMX carries every bone —
+    and the writer must skip those structural bones rather than refuse the file. `turn_eye`
+    makes the take animate one, which is the case that has to be refused.
+    """
+    text = "HIERARCHY\nROOT 全ての親\n{\n  OFFSET 0 0 0\n"
+    text += "  CHANNELS 6 Xposition Yposition Zposition Xrotation Yrotation Zrotation\n"
+    text += "  JOINT センター\n  {\n    OFFSET 0 0 0.75\n"
+    text += "    CHANNELS 3 Xrotation Yrotation Zrotation\n"
+    text += "    JOINT 上半身\n    {\n      OFFSET 0 0.1 0\n"
+    text += "      CHANNELS 3 Xrotation Yrotation Zrotation\n"
+    text += "      JOINT 首\n      {\n        OFFSET 0 0.25 0\n"
+    text += "        CHANNELS 3 Xrotation Yrotation Zrotation\n      }\n    }\n  }\n"
+    text += "  JOINT 左足\n  {\n    OFFSET 0.09 -0.09 0\n"
+    text += "    CHANNELS 3 Xrotation Yrotation Zrotation\n"
+    text += "    JOINT 左足首\n    {\n      OFFSET 0 -0.77 0.05\n"
+    text += "      CHANNELS 3 Xrotation Yrotation Zrotation\n    }\n  }\n"
+    text += "  JOINT 右足\n  {\n    OFFSET -0.09 -0.09 0\n"
+    text += "    CHANNELS 3 Xrotation Yrotation Zrotation\n"
+    text += "    JOINT 右足首\n    {\n      OFFSET 0 -0.77 0.05\n"
+    text += "      CHANNELS 3 Xrotation Yrotation Zrotation\n    }\n  }\n}\n"
+    text += "ROOT 右目\n{\n  OFFSET 0 1.5 0\n"
+    text += "  CHANNELS 3 Xrotation Yrotation Zrotation\n}\n"
+    text += "ROOT 右足ＩＫ\n{\n  OFFSET 0 0 0\n"
+    text += "  CHANNELS 3 Xrotation Yrotation Zrotation\n}\n"
+    text += f"MOTION\nFrames: {frames}\nFrame Time: {1.0 / 30.0:.10f}\n"
+    channels = 6 + 3 + 3 + 3 + 3 + 3 + 3 + 3 + 3 + 3
+    for frame in range(frames):
+        row = [0.0] * channels
+        row[6] = 2.0 * frame              # センター turns, so the file is not static
+        if turn_eye:
+            row[channels - 6 + 0] = 5.0 * frame   # the granted eye turns
+        text += " ".join(f"{value:.6f}" for value in row) + "\n"
+    return text
+
+
 def print_map():
     result = subprocess.run([str(EXE), "--print-map"], capture_output=True, text=True)
     entries = {}
@@ -410,8 +451,20 @@ def main() -> int:
         take_names, take_frames, take_fps = take_joints(take_path)
         note(f"take: synthetic {frames} frames (the recorded take is absent)")
     expected_fps = 1.0 / take_fps
+    # VMD is a fixed 30 Hz format and the exporter resamples every rate onto it — the 60 and
+    # 24 fps cases below are that rule asserted directly — so the file's key count is the take
+    # projected onto that clock, not the take's own frame count. The recorded take is 60 fps,
+    # which is why this is not `take_frames` everywhere below.
+    ratio = expected_fps / 30.0
+    # The exporter snaps a ratio within a millionth of a whole number onto it (a take written
+    # as "Frame Time: 0.0333333" reads back a hair above 30 fps, and without the snap the last
+    # frame fell off the 30 Hz clock), so the expectation here has to snap the same way.
+    whole = round(ratio)
+    if whole > 0 and abs(ratio - whole) < 1e-6:
+        ratio = whole
+    output_frames = int(math.floor((take_frames - 1) / ratio)) + 1
     if abs(expected_fps - 30.0) > 1e-3:
-        fail(f"the take is {expected_fps:.3f} fps, not 30; the exporter should have refused")
+        note(f"take: {expected_fps:.3f} fps -> {output_frames} keys on the 30 Hz VMD clock")
 
     destinations = {mapping[name] for name in take_names
                     if name in mapping and mapping[name] in pmx_set}
@@ -482,8 +535,8 @@ def main() -> int:
     worst_norm = 0.0
     for name, records in names.items():
         frames = [record["frame"] for record in records]
-        if frames != list(range(take_frames)):
-            fail(f"{name}: frames {frames[:3]}..{frames[-1:]} are not 0..{take_frames - 1}")
+        if frames != list(range(output_frames)):
+            fail(f"{name}: frames {frames[:3]}..{frames[-1:]} are not 0..{output_frames - 1}")
         first = records[0]["rotation"]
         span = 0.0
         for record in records:
@@ -501,7 +554,7 @@ def main() -> int:
         fail(f"worst quaternion norm error {worst_norm:.2e}")
     if moved < min(10, len(names)):
         fail(f"only {moved} of {len(names)} bones move")
-    note(f"frames: {take_frames} per bone, {len(names)} bones; "
+    note(f"frames: {output_frames} per bone, {len(names)} bones; "
          f"{moved} move; worst |q|-1 = {worst_norm:.1e}")
 
     # Root travel: the take moves ~2.7 m except a synthetic one that moves 0.29 m.
@@ -514,7 +567,39 @@ def main() -> int:
         if travel < 0.05:
             fail(f"センター does not travel (max {travel:.4f} PMX units)")
         else:
-            note(f"センター travel: {travel:.3f} PMX units over {take_frames} frames")
+            note(f"センター travel: {travel:.3f} PMX units over {output_frames} frames")
+
+    # Root motion is a choice the caller makes: `in-place` keeps the height and freezes the
+    # horizontal, which is what an engine that drives the root itself wants. Same take, one
+    # flag, and the only difference is センター's x and z.
+    inplace_path = work / "inplace.vmd"
+    inplace = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(take_path),
+                              "--out", str(inplace_path), "--root-motion", "in-place"],
+                             capture_output=True, text=True)
+    if inplace.returncode != 0:
+        fail(f"--root-motion in-place failed:\n{inplace.stderr}")
+    elif center is not None and inplace_path.is_file():
+        inplace_parsed = read_vmd(inplace_path)
+        inplace_center = {raw.split(b"\0", 1)[0].decode("cp932", "replace"): records
+                          for raw, records in inplace_parsed["bones"].items()}.get("センター")
+        if not inplace_center:
+            fail("in-place dropped センター")
+        else:
+            frozen = max(abs(record["position"][0]) + abs(record["position"][2])
+                         for record in inplace_center)
+            height = max(abs(record["position"][1] - source["position"][1])
+                         for record, source in zip(inplace_center, center))
+            if frozen > 1e-6:
+                fail(f"in-place still moves horizontally by {frozen:.2e} PMX units")
+            elif height > 1e-6:
+                fail(f"in-place changed the height by {height:.2e} PMX units")
+            else:
+                note("in-place: horizontal frozen, height kept, everything else identical")
+    bad_motion = subprocess.run([str(EXE), "--pmx", str(PMX), "--take", str(take_path),
+                                 "--out", str(work / "walk.vmd"), "--root-motion", "walk"],
+                                capture_output=True, text=True)
+    if bad_motion.returncode == 0:
+        fail("--root-motion accepted 'walk' instead of refusing it")
 
     # --- IK is present and disabled ------------------------------------------
     if ik_names:
@@ -557,12 +642,22 @@ def main() -> int:
     take_model, rows = take_kinematics(take_path)
     take_position = {joint["name"]: index for index, joint in enumerate(take_model)}
     worst_world = 0.0
-    for frame in range(min(len(rows), take_frames)):
-        row = rows[frame]
+    for key_frame in range(output_frames):
+        # The key sits between two take rows whenever the take is not 30 fps, and the
+        # exporter blends channel values there, so the same blend is what the comparison
+        # has to read — comparing key 1 with row 1 of a 60 fps take would be a frame off.
+        position = key_frame * ratio
+        first = min(max(int(math.floor(position)), 0), len(rows) - 1)
+        second = min(first + 1, len(rows) - 1)
+        alpha = position - first
+
+        def blended(offset: int) -> float:
+            return rows[first][offset] + (rows[second][offset] - rows[first][offset]) * alpha
+
         take_world = []
         for joint in take_model:
-            angles = [row[joint["at"] + (3 if joint["channels"] == 6 else 0) + k]
-                      for k in range(3)]
+            at = joint["at"] + (3 if joint["channels"] == 6 else 0)
+            angles = [blended(at + k) for k in range(3)]
             local = matrix_from_order(joint["order"], angles)
             take_world.append(local if joint["parent"] < 0
                               else matmul(take_world[joint["parent"]], local))
@@ -571,7 +666,8 @@ def main() -> int:
             name = model["bones"][bone_index]["name"]
             raw = decoded_names.get(name)
             records = parsed["bones"].get(raw) if raw else None
-            rotation = records[frame]["rotation"] if records and frame < len(records) else None
+            rotation = (records[key_frame]["rotation"]
+                        if records and key_frame < len(records) else None)
             key = quaternion_matrix(rotation) if rotation else IDENTITY
             parent = pmx_parents[bone_index]
             if parent < 0:
@@ -600,6 +696,42 @@ def main() -> int:
              f"(the rest frames differ from the identity, so this is expected)")
     else:
         note(f"transfer: mirrored take frames reproduced, worst element {worst_world:.1e}")
+
+    # --- a take written on the PMX's own hierarchy ----------------------------
+    # The rig imported from the PMX carries 全ての親, the granted eyes and the IK bones, so a
+    # character take has them at rest. Their presence must not refuse the file — that is what
+    # makes the character path exportable — and the same bones must still be refused when the
+    # take turns one.
+    eye_name = sorted(granted)[0] if granted else None
+    ik_name = sorted(ik_names)[0] if ik_names else None
+    if eye_name and ik_name:
+        shaped = work / "hierarchy.bvh"
+        shaped.write_text(hierarchy_take(take_frames, eye_name, ik_name), encoding="utf-8")
+        shaped_out = work / "hierarchy.vmd"
+        shaped_run = run(shaped, shaped_out)
+        if shaped_run.returncode != 0:
+            message = (shaped_run.stderr.strip().splitlines() or ["(no message)"])[0]
+            fail(f"a take on the PMX's own hierarchy was refused: {message[:160]}")
+        else:
+            keyed = {raw.split(b"\0", 1)[0].decode("cp932", "replace")
+                     for raw in read_vmd(shaped_out)["bones"]}
+            leaked = sorted(keyed & {ROOT_CANCEL, eye_name, ik_name})
+            if leaked:
+                fail(f"structural bones were keyed: {leaked}")
+            elif "センター" not in keyed:
+                fail("the hierarchy take keyed no body bone")
+            else:
+                note(f"hierarchy take: {len(keyed)} bones keyed; {ROOT_CANCEL}, "
+                     f"{eye_name} and {ik_name} skipped")
+        turned = work / "hierarchy-eye.bvh"
+        turned.write_text(hierarchy_take(take_frames, eye_name, ik_name, turn_eye=True),
+                          encoding="utf-8")
+        turned_run = run(turned, work / "hierarchy-eye.vmd")
+        if turned_run.returncode == 0:
+            fail("a take that turns a granted bone was accepted")
+        else:
+            note("a take that turns a granted eye is refused: "
+                 + turned_run.stderr.strip().splitlines()[0][:120])
 
     # --- the refusals, each asserted by making it happen ----------------------
     def negative(label: str, take_text: str) -> None:
@@ -673,11 +805,11 @@ def main() -> int:
     camera_poses = np.tile(
         np.array([[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, -1.5],
                   [0.0, 0.0, -1.0, 5.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
-        (take_frames, 1, 1))
+        (output_frames, 1, 1))
     focal = height / (2.0 * math.tan(math.radians(15.0)))
     camera_intrinsics = np.tile(
         np.array([[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0],
-                  [0.0, 0.0, 1.0]], dtype=np.float32), (take_frames, 1, 1))
+                  [0.0, 0.0, 1.0]], dtype=np.float32), (output_frames, 1, 1))
     camera_path = work / "camera.npz"
     np.savez(camera_path, camera_RT_yup=camera_poses, K=camera_intrinsics,
              image_size_hw=np.array([height, width], dtype=np.int64))
@@ -696,7 +828,7 @@ def main() -> int:
     # The eye is the stored point plus `distance` along MMD's +Z here, so its y is the height
     # and its x is zero: the scale cancels out of both.
     lifted = all(abs(key["position"][0]) < 1e-3 for key in camera_keys)
-    camera_ok = (camera_run.returncode == 0 and len(camera_keys) == take_frames and upright
+    camera_ok = (camera_run.returncode == 0 and len(camera_keys) == output_frames and upright
                  and static and framed and ordered and lifted)
     if camera_ok:
         note(f"camera: {len(camera_keys)} keys, fov {camera_keys[0]['fov']}, "
@@ -718,8 +850,6 @@ def main() -> int:
     # here. The parameters are synthesised rather than measured: what this gates is the mapping
     # and the container, and the measured path — `face_track` on real footage — belongs to
     # `check_face_c1c_cpp.py`.
-    import numpy as np
-
     face_frames = 4
     values = np.zeros((face_frames, 24), np.float32)
     series = {

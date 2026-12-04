@@ -99,6 +99,35 @@ RGB.StageRenderer = function (canvas, options) {
       gl_FragColor = vec4(uColor * (0.40 + 0.55 * key + 0.20 * fill), 1.0);
     }`;
 
+  // The lit pass again, textured: the character's baked surface carries a uv layer and a
+  // material per triangle, so what is drawn can be the model's own skin instead of a tint.
+  const TEXTURED_VERTEX = `
+    attribute vec3 aPosition;
+    attribute vec3 aNormal;
+    attribute vec2 aUv;
+    uniform mat4 uMvp;
+    varying vec3 vNormal;
+    varying vec2 vUv;
+    void main() {
+      gl_Position = uMvp * vec4(aPosition, 1.0);
+      vNormal = aNormal;
+      vUv = aUv;
+    }`;
+  const TEXTURED_FRAGMENT = `
+    precision mediump float;
+    varying vec3 vNormal;
+    varying vec2 vUv;
+    uniform sampler2D uTexture;
+    uniform vec3 uTint;
+    void main() {
+      vec3 n = normalize(vNormal);
+      float key = max(0.0, dot(n, normalize(vec3(-0.4, 0.8, -0.6))));
+      float fill = max(0.0, dot(n, normalize(vec3(0.6, 0.3, 0.7))));
+      vec4 tex = texture2D(uTexture, vUv);
+      vec3 shaded = tex.rgb * uTint * (0.55 + 0.50 * key + 0.20 * fill);
+      gl_FragColor = vec4(shaded, 1.0);
+    }`;
+
   const SHADOW_VERTEX = `
     attribute vec3 aPosition;
     attribute vec2 aUv;
@@ -140,19 +169,56 @@ RGB.StageRenderer = function (canvas, options) {
   let flat = null;
   let lit = null;
   let shadow = null;
+  let textured = null;
   if (gl) {
     flat = link(FLAT_VERTEX, FLAT_FRAGMENT, ["aPosition", "aColor", "aAlpha"], ["uMvp"]);
     lit = link(LIT_VERTEX, LIT_FRAGMENT, ["aPosition", "aNormal"], ["uMvp", "uColor"]);
     shadow = link(SHADOW_VERTEX, SHADOW_FRAGMENT, ["aPosition", "aUv"], ["uMvp"]);
-    // `uTexture` is sampler 0; the fragment above references it once.
+    textured = link(TEXTURED_VERTEX, TEXTURED_FRAGMENT, ["aPosition", "aNormal", "aUv"],
+                    ["uMvp", "uTint"]);
+    // `uTexture` is sampler 0; the fragments above reference it once.
     gl.useProgram(shadow.program);
     gl.uniform1i(gl.getUniformLocation(shadow.program, "uTexture"), 0);
+    gl.useProgram(textured.program);
+    gl.uniform1i(gl.getUniformLocation(textured.program, "uTexture"), 0);
   }
 
   const flatBuffer = gl ? gl.createBuffer() : null;
   const litBuffer = gl ? gl.createBuffer() : null;
   const normalBuffer = gl ? gl.createBuffer() : null;
   const shadowBuffer = gl ? gl.createBuffer() : null;
+  const texturedBuffer = gl ? gl.createBuffer() : null;
+  // What a material without an image draws with: opaque white, so the tint carries it.
+  const whiteTexture = gl ? makeSolidTexture([255, 255, 255, 255]) : null;
+
+  function makeSolidTexture(rgba) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+                  new Uint8Array(rgba));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return texture;
+  }
+
+  // A decoded image the page handed over, as a texture. The page owns the decoding (it has
+  // `createImageBitmap`); the renderer owns the GL object.
+  function uploadTexture(bitmap) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return texture;
+  }
   const shadowTexture = gl ? makeShadowTexture() : null;
 
   function makeShadowTexture() {
@@ -689,17 +755,39 @@ RGB.StageRenderer = function (canvas, options) {
     const head = rig.head >= 0 ? joints[rig.head] : null;
     const hips = rig.hips >= 0 ? joints[rig.hips] : null;
     if (!head) return null;
-    // The face's up is the torso's, not the neck to head bone: this rig's Head bone runs up
-    // and back over the skull (measured 53 degrees off vertical on an upright frame), and a
-    // plane built from it stands the face on the crown instead of on the face.
-    let up = hips ? sub(head, hips) : [0, 1, 0];
+    // The head's own axes, from the take's forward kinematics — not the camera. A BVH joint
+    // carries no rest rotation, so its world basis at rest *is* the take's frame; whatever the
+    // joint's rotation does to that basis is the head's turn. The face plane therefore follows
+    // the head, and turns away from the viewer when the actor looks away.
+    const poseFrames = parsed && parsed.frames ? parsed.frames.length : 0;
+    const headMatrix = poseFrames
+      ? view.poseAt(parsed, Math.min(frame, poseFrames - 1))[rig.head] : null;
+    let up;
+    let front;
+    if (headMatrix) {
+      up = [headMatrix[1], headMatrix[5], headMatrix[9]];        // the joint's own Y
+      front = [headMatrix[2], headMatrix[6], headMatrix[10]];    // and its Z, the face's forward
+    } else {
+      up = hips ? sub(head, hips) : [0, 1, 0];
+      front = [0, 0, 1];
+    }
     if (lengthOf(up) < 1e-5) up = [0, 1, 0];
     up = normalize(up);
-    const { basis } = camera();
-    let right = sub(basis[0], scale(up, dot(basis[0], up)));
-    if (lengthOf(right) < 1e-4) right = cross(up, basis[2]);
-    right = normalize(right);
-    const front = normalize(cross(right, up));
+    // Which side the body faces, from the shoulder line: the take's rest frame may have the
+    // model turned around, and the face must not be painted on backwards.
+    let across = null;
+    if (rig.shoulder[0] >= 0 && rig.shoulder[1] >= 0 &&
+        joints[rig.shoulder[0]] && joints[rig.shoulder[1]])
+      across = sub(joints[rig.shoulder[1]], joints[rig.shoulder[0]]);
+    if (across && lengthOf(across) > 1e-5) {
+      // `across` is the subject's own right (right shoulder minus left). With up that gives
+      // forward as up × right, not right × up — the other order turns the face around.
+      across = normalize(sub(across, scale(up, dot(across, up))));
+      const bodyForward = normalize(cross(up, across));
+      if (dot(front, bodyForward) < 0) front = scale(front, -1);
+    }
+    front = normalize(sub(front, scale(up, dot(front, up))));
+    const right = normalize(cross(up, front));
     const points = track.points;
     const base = frame * FACE_STRIDE;
     let lowX = Infinity, highX = -Infinity, lowY = Infinity, highY = -Infinity;
@@ -1425,6 +1513,98 @@ RGB.StageRenderer = function (canvas, options) {
     return data;
   }
 
+  // The same soup, with the model's own texture coordinates and a material per triangle.
+  // Flat shading: the normal of each corner is its triangle's, which is what a skin with no
+  // smoothing groups looks like and costs one cross product per triangle.
+  function buildCharacterTextured(character, shift) {
+    const baked = character.baked;
+    if (!baked || !baked.data || !character.mesh) return null;
+    const uv = character.uv;
+    const material = character.material;
+    if (!uv || !material || !uv.length || !material.length) return null;
+    const cache = character.texturedCache || (character.texturedCache = new Map());
+    const cached = cache.get(baked.frame);
+    if (cached) return cached;
+    const vertices = baked.data;
+    const faces = character.mesh.faces;
+    // One contiguous run per material, in triangle order: the material stream arrives per
+    // triangle and is written in the same order as the faces.
+    if (!character.texturedRanges) {
+      const ranges = [];
+      let first = 0;
+      for (let triangle = 0; triangle < material.length; triangle += 1) {
+        const next = triangle + 1 < material.length ? material[triangle + 1] : -1;
+        if (next !== material[triangle]) {
+          ranges.push({material: material[triangle], start: first * 3,
+                       count: (triangle + 1 - first) * 3});
+          first = triangle + 1;
+        }
+      }
+      character.texturedRanges = ranges;
+    }
+    const data = new Float32Array(faces.length * 8);
+    for (let triangle = 0; triangle * 3 + 2 < faces.length; triangle += 1) {
+      const a = faces[triangle * 3];
+      const b = faces[triangle * 3 + 1];
+      const c = faces[triangle * 3 + 2];
+      const ax = vertices[a * 3], ay = vertices[a * 3 + 1], az = vertices[a * 3 + 2];
+      const bx = vertices[b * 3], by = vertices[b * 3 + 1], bz = vertices[b * 3 + 2];
+      const cx = vertices[c * 3], cy = vertices[c * 3 + 1], cz = vertices[c * 3 + 2];
+      const ux = bx - ax, uy = by - ay, uz = bz - az;
+      const vx = cx - ax, vy = cy - ay, vz = cz - az;
+      let nx = uy * vz - uz * vy;
+      let ny = uz * vx - ux * vz;
+      let nz = ux * vy - uy * vx;
+      const length = Math.hypot(nx, ny, nz) || 1;
+      nx /= length; ny /= length; nz /= length;
+      for (let corner = 0; corner < 3; corner += 1) {
+        const vertex = faces[triangle * 3 + corner];
+        const at = (triangle * 3 + corner) * 8;
+        data[at] = vertices[vertex * 3] + shift[0];
+        data[at + 1] = vertices[vertex * 3 + 1] + shift[1];
+        data[at + 2] = vertices[vertex * 3 + 2] + shift[2];
+        data[at + 3] = nx;
+        data[at + 4] = ny;
+        data[at + 5] = nz;
+        data[at + 6] = uv[vertex * 2];
+        data[at + 7] = uv[vertex * 2 + 1];
+      }
+    }
+    const built = {data, ranges: character.texturedRanges};
+    cache.set(baked.frame, built);
+    while (cache.size > 8) cache.delete(cache.keys().next().value);
+    return built;
+  }
+
+  function drawCharacterTextured(mvp, character, shift) {
+    const built = buildCharacterTextured(character, shift);
+    if (!built || !built.data.length) return false;
+    gl.useProgram(textured.program);
+    gl.uniformMatrix4fv(textured.un.uMvp, false, new Float32Array(mvp));
+    gl.uniform3fv(textured.un.uTint, new Float32Array([1, 1, 1]));
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, texturedBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(textured.at.aPosition);
+    gl.vertexAttribPointer(textured.at.aPosition, 3, gl.FLOAT, false, 32, 0);
+    gl.enableVertexAttribArray(textured.at.aNormal);
+    gl.vertexAttribPointer(textured.at.aNormal, 3, gl.FLOAT, false, 32, 12);
+    gl.enableVertexAttribArray(textured.at.aUv);
+    gl.vertexAttribPointer(textured.at.aUv, 2, gl.FLOAT, false, 32, 24);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+    for (const range of built.ranges) {
+      const handle = character.textureHandles && character.textureHandles[range.material];
+      gl.bindTexture(gl.TEXTURE_2D, handle || whiteTexture);
+      gl.drawArrays(gl.TRIANGLES, range.start, range.count);
+    }
+    state.surfaceBufferCount = built.data.length / 8;
+    return true;
+  }
+
   function drawCharacterBaked(mvp, character, shift) {
     const data = buildCharacterBaked(character, shift);
     if (!data || !data.length) return false;
@@ -1827,7 +2007,11 @@ RGB.StageRenderer = function (canvas, options) {
     // same shape the body's vertices come in — and only a character without one is skinned
     // here, which costs about 45 ms a frame.
     if (hasCharacter && state.character.baked && state.character.baked.data) {
-      drawCharacterBaked(mvp, state.character, state.characterShift || [0, 0, 0]);
+      const shift = state.characterShift || [0, 0, 0];
+      const drew = state.character.textureHandles && state.character.textureHandles.length
+        ? drawCharacterTextured(mvp, state.character, shift)
+        : false;
+      if (!drew) drawCharacterBaked(mvp, state.character, shift);
       state.meshPresented = true;
     } else if (hasCharacter && state.character.rig) {
       drawCharacterSurface(mvp, state.character, state.frame,
@@ -2108,6 +2292,12 @@ RGB.StageRenderer = function (canvas, options) {
     // motion alone.
     setCharacter(character) {
       state.character = character && character.parsed ? character : null;
+      if (state.character && gl) {
+        // Decoded images in, GL handles out: the page does the decoding, this owns the objects.
+        const images = state.character.textures || [];
+        state.character.textureHandles = images.map((bitmap) =>
+          bitmap ? uploadTexture(bitmap) : null);
+      }
       requestDraw();
     },
     character() { return state.character; },

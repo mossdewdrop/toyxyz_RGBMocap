@@ -9,6 +9,7 @@ usage: check.cmd check_rig_infer_cpp.py [--rig <descriptor folder>] [--expect <n
 """
 from __future__ import annotations
 
+import os
 import argparse
 import json
 import subprocess
@@ -18,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / "native_engine" / "build_gpu" / "Release" / "rig_infer.exe"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 
 BODY = ["Hips", "LeftUpLeg", "RightUpLeg", "Spine", "LeftLeg", "RightLeg", "Spine1",
         "LeftFoot", "RightFoot", "Spine2", "LeftToeBase", "RightToeBase", "Neck",

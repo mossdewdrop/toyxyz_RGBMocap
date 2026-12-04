@@ -83,10 +83,12 @@ std::string document(double fps, const std::vector<double>& values, int64_t coun
         jsonlite::Value point = jsonlite::Value::object();
         point.set("name", jsonlite::Value(names[static_cast<size_t>(index)]));
         point.set("rest", array_of(rest[static_cast<size_t>(index)].at));
-        // A point is translated by definition; the bones that rotate are *also* reported as
-        // points here, at the position their pivot sits, so the two sinks name the same
-        // things and a project can switch between them.
-        point.set("kind", jsonlite::Value("translate"));
+        // A joint has no translation to key, so its point is an *aim target*: the spot the
+        // bone would look at if its rotation were applied to the face's forward axis. That is
+        // what lets one control point drive a hinge — the rig aims the bone at the point,
+        // and moving the point is rotating the bone.
+        point.set("kind", jsonlite::Value(rest[static_cast<size_t>(index)].rotates ? "track"
+                                                                                  : "translate"));
         points.push(std::move(point));
     }
     root.set("points", std::move(points));
@@ -108,6 +110,35 @@ std::string document(double fps, const std::vector<double>& values, int64_t coun
                 at[static_cast<size_t>(index)][static_cast<size_t>(axis)] =
                     rest[static_cast<size_t>(index)].at[static_cast<size_t>(axis)] +
                     pose.shift[static_cast<size_t>(index)][static_cast<size_t>(axis)];
+            }
+            if (!rest[static_cast<size_t>(index)].rotates) continue;
+            // The aim target: the pivot plus the rotated forward axis, one aim distance out.
+            // `kAim` is in interocular distances — long enough that a degree of rotation moves
+            // the point by a measurable amount, short enough to stay inside the face.
+            constexpr double kAim = 0.2;
+            const double* degrees = pose.rotate[static_cast<size_t>(index)].data();
+            const double radians[3] = {degrees[0] * 3.14159265358979323846 / 180.0,
+                                       degrees[1] * 3.14159265358979323846 / 180.0,
+                                       degrees[2] * 3.14159265358979323846 / 180.0};
+            const double cx = std::cos(radians[0]), sx = std::sin(radians[0]);
+            const double cy = std::cos(radians[1]), sy = std::sin(radians[1]);
+            const double cz = std::cos(radians[2]), sz = std::sin(radians[2]);
+            // R = Rz * Ry * Rx, the same extrinsic xyz the rest of the engine uses.
+            const double matrix[9] = {
+                cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+                sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+                -sy, cy * sx, cy * cx};
+            // The displacement of the rotated forward axis, not the axis itself: a neutral
+            // frame must leave every point exactly on its rest, and a point 0.2 out would not.
+            // Aiming at where the axis went is the same direction, and its length is the chord.
+            const double forward[3] = {0.0, 0.0, -1.0};
+            for (int axis = 0; axis < 3; ++axis) {
+                const double turned = matrix[axis * 3 + 0] * forward[0] +
+                                      matrix[axis * 3 + 1] * forward[1] +
+                                      matrix[axis * 3 + 2] * forward[2];
+                at[static_cast<size_t>(index)][static_cast<size_t>(axis)] =
+                    rest[static_cast<size_t>(index)].at[static_cast<size_t>(axis)] +
+                    (turned - forward[axis]) * kAim;
             }
         }
         const char* label = "missing";

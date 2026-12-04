@@ -20,6 +20,7 @@ usage: check.cmd check_character_take_cpp.py
 """
 from __future__ import annotations
 
+import os
 import importlib.util
 import json
 import re
@@ -46,7 +47,7 @@ from check_workspace_cpp import browser, dump, fixture  # noqa: E402
 RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 SERVER = RELEASE / "mocap_server.exe"
 TOOLS = Path(__file__).resolve().parent
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 PORT = 8893
 

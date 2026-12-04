@@ -1,7 +1,9 @@
 #include "face_arkit.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <set>
 
 #include "face_params.h"
 
@@ -56,6 +58,24 @@ const std::vector<Weight>& weights() {
     return table;
 }
 
+const std::vector<std::string>& canonical() {
+    // Apple's list (ARFaceAnchor.BlendShapeLocation), alphabetical as the API reports it.
+    static const std::vector<std::string> names{
+        "browDown_L", "browDown_R", "browInnerUp", "browOuterUp_L", "browOuterUp_R",
+        "cheekPuff", "cheekSquint_L", "cheekSquint_R",
+        "eyeBlink_L", "eyeBlink_R", "eyeLookDown_L", "eyeLookDown_R", "eyeLookIn_L",
+        "eyeLookIn_R", "eyeLookOut_L", "eyeLookOut_R", "eyeLookUp_L", "eyeLookUp_R",
+        "eyeSquint_L", "eyeSquint_R", "eyeWide_L", "eyeWide_R",
+        "jawForward", "jawLeft", "jawOpen", "jawRight",
+        "mouthClose", "mouthDimple_L", "mouthDimple_R", "mouthFrown_L", "mouthFrown_R",
+        "mouthFunnel", "mouthLeft", "mouthLowerDown_L", "mouthLowerDown_R", "mouthPress_L",
+        "mouthPress_R", "mouthPucker", "mouthRight", "mouthRollLower", "mouthRollUpper",
+        "mouthShrugLower", "mouthShrugUpper", "mouthSmile_L", "mouthSmile_R",
+        "mouthStretch_L", "mouthStretch_R", "mouthUpperUp_L", "mouthUpperUp_R",
+        "noseSneer_L", "noseSneer_R", "tongueOut"};
+    return names;
+}
+
 const std::vector<std::string>& pose_channels() {
     static const std::vector<std::string> names{"head_yaw", "head_pitch", "head_roll"};
     return names;
@@ -79,11 +99,36 @@ std::vector<float> compute(const std::vector<float>& values, int64_t frames) {
     return out;
 }
 
+std::string key(const std::string& name) {
+    // A side is spelled `_L` (Blender, Unreal), `L` or `Left` (Apple's own API) and the rest of
+    // the name is camelCased or not: `browDown_L`, `browDownL` and `browDownLeft` are one weight.
+    std::string flat;
+    for (const char letter : name)
+        if (letter != '_' && letter != ' ' && letter != '-' && letter != '.')
+            flat.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(letter))));
+    std::string side;
+    for (const char* word : {"left", "right"}) {
+        const std::string suffix(word);
+        if (flat.size() > suffix.size() && flat.compare(flat.size() - suffix.size(),
+                                                        suffix.size(), suffix) == 0) {
+            side = suffix;
+            flat.resize(flat.size() - suffix.size());
+            break;
+        }
+    }
+    if (side.empty() && flat.size() > 1 && (flat.back() == 'l' || flat.back() == 'r')) {
+        side = flat.back() == 'l' ? "left" : "right";
+        flat.pop_back();
+    }
+    return flat + "|" + side;
+}
+
 std::vector<std::string> missing(const std::vector<std::string>& model_names) {
+    std::set<std::string> shown;
+    for (const std::string& name : model_names) shown.insert(key(name));
     std::vector<std::string> absent;
     for (const Weight& weight : weights())
-        if (std::find(model_names.begin(), model_names.end(), weight.name) == model_names.end())
-            absent.push_back(weight.name);
+        if (shown.count(key(weight.name)) == 0) absent.push_back(weight.name);
     return absent;
 }
 

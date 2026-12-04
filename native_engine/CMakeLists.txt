@@ -195,6 +195,9 @@ add_executable(camera_refine_probe tools/camera_refine_probe.cpp
 # The pipeline pass: decode a project's clip at a bounded width and refine its camera.
 add_executable(refine_camera tools/refine_camera.cpp src/camera_refine.cpp src/artifacts.cpp)
 target_link_libraries(refine_camera PRIVATE video_reader)
+# The face Blender project: a submitted head with the project's expression animation.
+add_executable(face_blend tools/face_blend.cpp src/blender.cpp)
+
 # Expression bones from a parameter set.
 add_executable(face_bones_probe tools/face_bones_probe.cpp src/face_bones.cpp
                src/face_params.cpp)
@@ -235,6 +238,18 @@ add_executable(pmx_probe tools/pmx_probe.cpp src/pmx.cpp)
 add_executable(vmd_export tools/vmd_export.cpp src/pmx.cpp src/pmx_axes.cpp src/vmd_writer.cpp
                src/sjis.cpp src/mmd_map.cpp src/mixamo.cpp src/artifacts.cpp
                src/face_params.cpp)
+# The neutral pose archive: axis-angle poses, root translation and the body shape.
+add_executable(npz_export tools/npz_export.cpp src/smpl.cpp src/artifacts.cpp)
+# The character's skinned mesh: rig.json + rig.bin into a glTF with a skin.
+add_executable(character_glb tools/character_glb.cpp src/glb.cpp)
+# The face-rig binding document: one bone per expression, driven by its control point.
+add_executable(face_rig_export tools/face_rig_export.cpp src/face_rig.cpp src/face_bones.cpp
+               src/face_params.cpp)
+# VRM Animation: the humanoid bone set, animated from the take's 52 joints.
+add_executable(vrma_export tools/vrma_export.cpp src/vrma.cpp src/glb.cpp src/smpl.cpp
+               src/artifacts.cpp)
+# The glTF container probe: header, chunks, nodes and animation accessors.
+add_executable(glb_probe tools/glb_probe.cpp src/glb.cpp)
 # BVH writer probe.
 add_executable(bvh_probe tools/bvh_probe.cpp src/bvh.cpp)
 # Character Studio naming and ZXY re-encoding for 3ds Max Biped.
@@ -339,8 +354,9 @@ set(ENGINE_TARGETS
     detector_service reid_service pose_service sam_service flow_dit_service vggt_service
     hamer_service people_stage flowhmr_project correct_flow export_flow export_mesh
     make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
-    export_character_mesh vmd_export face_arkit_export
-    face_track cuda_probe refine_camera)
+    export_character_mesh character_glb vmd_export npz_export vrma_export
+    face_arkit_export face_rig_export face_points_probe
+    face_track cuda_probe refine_camera face_blend)
 set(DEV_TARGETS
     runner attn_probe graph_determinism mhr_test check_artifacts check_smpl
     video_probe detect_video
@@ -356,6 +372,14 @@ install(TARGETS ${ENGINE_TARGETS} RUNTIME DESTINATION engine)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/blend_export_scene.py" DESTINATION engine)
 # The character importer writes the rig descriptor the same way: inside Blender.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/rig_import.py" DESTINATION engine)
+# The face deliverables are consumed inside Blender too: the ARKit weights as shape keys, the
+# control points as empties, the rig as the bones those empties drive.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_arkit_import.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_points_import.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_rig_import.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_sample.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_blend_scene.py"
+        DESTINATION engine)
 # MMD characters arrive as PMX, which only MMD Tools reads; the importer enables it
 # from this folder, so it travels beside the script rather than in a user profile.
 # OpenCC (pure-Python) is what MMD Tools imports for name conversion.

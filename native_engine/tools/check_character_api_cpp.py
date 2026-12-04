@@ -13,6 +13,7 @@ usage: check.cmd check_character_api_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import socket
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -31,7 +33,7 @@ RELEASE = ROOT / "native_engine" / "build_gpu" / "Release"
 SERVER = RELEASE / "mocap_server.exe"
 STAGE = RELEASE / "rig_import.exe"
 SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
-FIXTURE = Path(r"U:\toyxyz_RGBMocap\example_data\Anna")
+FIXTURE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data")) / "Anna"
 PROJECT = "_char_api_test"
 
 
@@ -90,7 +92,11 @@ def main() -> int:
     try:
         deadline = time.time() + 30
         while time.time() < deadline:
-            status, _ = request(port, "/api/health")
+            try:
+                status, _ = request(port, "/api/health")
+            except OSError:
+                time.sleep(0.3)
+                continue
             if status == 200:
                 break
             time.sleep(0.3)
@@ -121,9 +127,12 @@ def main() -> int:
         listed = status == 200 and len(ids) == 1
         ok &= bool(listed)
         print(f"  list after import: {ids} -> {'OK' if listed else 'FAIL'}")
+        # A character id may hold a space ("Anna - Regular"); a URL may not, so the
+        # check encodes the id the way a browser does.
         name = ids[0] if listed else "anna"
+        encoded = urllib.parse.quote(name, safe="")
 
-        status, body = request(port, f"/api/projects/{PROJECT}/characters/{name}/skeleton")
+        status, body = request(port, f"/api/projects/{PROJECT}/characters/{encoded}/skeleton")
         bones = (body or {}).get("bones", [])
         has_rest = bones and all(len(bone.get("rest", [])) == 3 for bone in bones)
         skeleton_ok = status == 200 and len(bones) == 149 and has_rest
@@ -131,14 +140,14 @@ def main() -> int:
         print(f"  skeleton: {len(bones)} bones with rest positions -> "
               f"{'OK' if skeleton_ok else 'FAIL'}")
 
-        status, body = request(port, f"/api/projects/{PROJECT}/characters/{name}/map")
+        status, body = request(port, f"/api/projects/{PROJECT}/characters/{encoded}/map")
         slots = (body or {}).get("body", {})
         filled = sum(1 for value in slots.values() if value)
         inferred = status == 200 and filled >= 18
         ok &= inferred
         print(f"  inferred map: {filled}/22 body slots -> {'OK' if inferred else 'FAIL'}")
 
-        status, body = request(port, f"/api/projects/{PROJECT}/characters/{name}/map",
+        status, body = request(port, f"/api/projects/{PROJECT}/characters/{encoded}/map",
                               {"body": {"LeftToeBase": slots.get("LeftFoot")}})
         saved = (status == 200
                  and (body or {}).get("body", {}).get("LeftToeBase") == slots.get("LeftFoot"))
@@ -153,12 +162,12 @@ def main() -> int:
         print(f"  list remembers the map: {'yes' if remembered else 'no'} -> "
               f"{'OK' if remembered else 'FAIL'}")
 
-        status, _ = request(port, f"/api/projects/{PROJECT}/characters/{name}/map",
+        status, _ = request(port, f"/api/projects/{PROJECT}/characters/{encoded}/map",
                             {"body": {"LeftToeBase": "jnt_999"}})
         ok &= status == 400
         print(f"  unknown bone refused: {status} -> {'OK' if status == 400 else 'FAIL'}")
 
-        status, _ = request(port, f"/api/projects/{PROJECT}/characters/{name}/map",
+        status, _ = request(port, f"/api/projects/{PROJECT}/characters/{encoded}/map",
                             {"body": {"Bogus": "jnt_001"}})
         ok &= status == 400
         print(f"  unknown slot refused: {status} -> {'OK' if status == 400 else 'FAIL'}")

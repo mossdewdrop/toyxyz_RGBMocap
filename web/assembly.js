@@ -1817,6 +1817,37 @@ RGB.Assembly = (function () {
         takeFbx.title = t("assembly.takeFbxNote");
         takeFbx.download = "take.fbx";
         takeFbx.hidden = true;
+        // The character as a skinned glTF. It is written on demand — a rewrite of rig.bin — and
+        // then handed to the browser as a download, the same way the FBX beside it is.
+        const characterGlb = document.createElement("a");
+        characterGlb.className = "button";
+        characterGlb.id = "assembly-character-glb";
+        characterGlb.textContent = t("assembly.characterGlb");
+        characterGlb.title = t("assembly.characterGlbNote");
+        characterGlb.download = "character.glb";
+        characterGlb.href = "#";
+        characterGlb.addEventListener("click", async (event) => {
+          event.preventDefault();
+          if (!state.id) return;
+          const url = `${base(project)}/${encodeURIComponent(state.id)}/glb`;
+          const file = `${base(project)}/${encodeURIComponent(state.id)}/character.glb`;
+          try {
+            await RGB.Api.post(url, {});
+          } catch (problem) {
+            RGB.Shell.setStatus("message.error", "bad",
+                                {message: RGB.Api.localize(problem)});
+            return;
+          }
+          if (RGB.Shell.state.selftest) {
+            RGB.Shell.state.lastDownload = "character.glb";
+            RGB.Shell.setStatus("message.exported", "ok", {name: "character.glb"});
+            return;
+          }
+          const link = document.createElement("a");
+          link.href = file;
+          link.download = "character.glb";
+          link.click();
+        });
         const frame = document.createElement("input");
         frame.type = "range";
         frame.id = "assembly-frame";
@@ -1834,7 +1865,7 @@ RGB.Assembly = (function () {
         takeStatus.className = "assembly-take-status";
         takeStatus.id = "assembly-take-status";
         top.append(choose, flipButton, reload, saveButton, removeButton);
-        takeRow.append(takeFbx, alignLabel, rootSelect, frame, takeStatus);
+        takeRow.append(takeFbx, characterGlb, alignLabel, rootSelect, frame, takeStatus);
 
         const middle = document.createElement("div");
         middle.className = "assembly-middle";
@@ -1958,7 +1989,7 @@ RGB.Assembly = (function () {
         file.type = "file";
         file.className = "assembly-file";
         file.id = "assembly-file";
-        file.accept = ".fbx,.pmx,.vrm,.glb,.gltf,.blend";
+        file.accept = ".fbx,.pmx,.vrm,.glb,.gltf,.blend,.zip";
         const fileName = document.createElement("span");
         fileName.className = "assembly-file-name";
         fileName.id = "assembly-file-name";

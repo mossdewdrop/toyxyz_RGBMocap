@@ -20,6 +20,7 @@ usage: check.cmd check_vmd_mmd_cpp.py
 """
 from __future__ import annotations
 
+import os
 import json
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = Path(os.environ.get("RGB_MOCAP_EXAMPLE_DATA", r"U:\toyxyz_RGBMocap\example_data"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from blender_path import locate  # noqa: E402
@@ -34,8 +36,8 @@ from blender_path import locate  # noqa: E402
 EXE = ROOT / "native_engine" / "build_gpu" / "Release" / "vmd_export.exe"
 
 PMX_CANDIDATES = (
-    Path(r"U:\toyxyz_RGBMocap\example_data\聖園ミカ_配布_ver1.1\聖園ミカ_軽装_ver1.1.pmx"),
-    Path(r"U:\toyxyz_RGBMocap\example_data\mmd\杏山カズサ.pmx"),
+    EXAMPLE / "聖園ミカ_配布_ver1.1" / "聖園ミカ_軽装_ver1.1.pmx",
+    EXAMPLE / "mmd" / "杏山カズサ.pmx",
 )
 TAKE = Path(r"E:\toyxyz_RGBMocap\projects\_e2e_test\motion.bvh")
 # The root chain carries the take's own yaw (this recording faces ~141 degrees away), so a body
@@ -163,7 +165,11 @@ def main() -> int:
     upright = above is not None and span > 0 and above > 0.5 * span
     grounded = (hips_height is not None and rest_height > 0
                 and abs(hips_height - rest_height) < 0.25 * rest_height)
-    untangled = report["worst_body_deg"] < 120.0
+    # The bound was 120 and the old absolute-orientation transfer measured 91 on this take
+    # (上半身). With the relative, rest-aligned transfer the same take reads 47.4 (首), and the
+    # reference implementation's own frames give 75, so 90 is the line between "a person
+    # leaning" and "a bone keyed in a frame it does not belong to".
+    untangled = report["worst_body_deg"] < 90.0
     ok = bool(report["finite"] and upright and grounded and untangled)
     print(f"  applied in Blender: {report['bones']} bones, finite={report['finite']}, "
           f"head-above-hips={above} of {span:.3f}, hips={hips_height} (rest {rest_height}), "
