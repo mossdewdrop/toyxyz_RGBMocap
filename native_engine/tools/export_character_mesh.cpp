@@ -188,6 +188,7 @@ struct Mesh {
 
 struct Descriptor {
     std::vector<std::array<double, 3>> rest;   // bind position per bone, Z-up
+    std::vector<std::string> names;            // per bone, the order `rest` is in
     std::vector<Mesh> meshes;
 };
 
@@ -240,6 +241,13 @@ bool load_descriptor(const std::string& folder, Descriptor& out, std::string& er
         std::memcpy(values, rest_bytes + index * 12, sizeof(values));
         out.rest[static_cast<size_t>(index)] = {values[0], values[1], values[2]};
     }
+    if (const jsonlite::Value* armatures = document.find("armatures"))
+        if (armatures->is_array() && !armatures->items().empty())
+            if (const jsonlite::Value* bones = armatures->items().front().find("bones"))
+                if (bones->is_array())
+                    for (const jsonlite::Value& entry : bones->items())
+                        if (const jsonlite::Value* name = entry.find("name"))
+                            out.names.push_back(name->text());
     const jsonlite::Value* meshes = document.find("meshes");
     if (meshes == nullptr || !meshes->is_array()) return true;
     for (const jsonlite::Value& entry : meshes->items()) {
@@ -354,6 +362,94 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: the take has %d bones and the descriptor %zu\n",
                      bone_total, descriptor.rest.size());
         return 1;
+    }
+
+    // A take the retarget yawed — a rest that faced the descriptor's +Y, so the transfer
+    // flipped it 180 degrees to face the source — shows here: the take's OFFSET chain
+    // reconstructs its own rest, and a toe direction opposed to the descriptor's means
+    // the skin must ride the same flip. The rest positions and the bind vertices both
+    // turn about the centre the retarget used, so the mesh lands exactly on the bones
+    // the take moves instead of smearing across the flip.
+    {
+        std::vector<std::array<double, 3>> take_rest(static_cast<size_t>(bone_total),
+                                                     std::array<double, 3>{0.0, 0.0, 0.0});
+        std::map<std::string, int> bone_of_name;
+        int next = 0;
+        for (size_t index = 0; index < take.joints.size(); ++index) {
+            const TakeJoint& joint = take.joints[index];
+            if (joint.end_site) continue;
+            bone_of_name[joint.name] = next;
+            const int parent =
+                joint.parent < 0 ? -1 : bone_of[static_cast<size_t>(joint.parent)];
+            take_rest[static_cast<size_t>(next)] =
+                parent < 0
+                    ? joint.offset
+                    : std::array<double, 3>{take_rest[static_cast<size_t>(parent)][0] +
+                                                joint.offset[0],
+                                            take_rest[static_cast<size_t>(parent)][1] +
+                                                joint.offset[1],
+                                            take_rest[static_cast<size_t>(parent)][2] +
+                                                joint.offset[2]};
+            ++next;
+        }
+        std::array<double, 3> front_file{0.0, 0.0, 0.0};
+        std::array<double, 3> back_file{0.0, 0.0, 0.0};
+        std::array<double, 3> front_take{0.0, 0.0, 0.0};
+        std::array<double, 3> back_take{0.0, 0.0, 0.0};
+        int pairs = 0;
+        for (size_t bone = 0;
+             bone < descriptor.names.size() && bone < descriptor.rest.size(); ++bone) {
+            std::string flat;
+            for (const char letter : descriptor.names[bone])
+                flat += static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+            const bool toe = flat.find("toe") != std::string::npos;
+            const bool ankle = !toe && flat.find("foot") != std::string::npos;
+            if (!toe && !ankle) continue;
+            const auto found = bone_of_name.find(descriptor.names[bone]);
+            if (found == bone_of_name.end()) continue;
+            const std::array<double, 3>& file = descriptor.rest[bone];
+            const std::array<double, 3>& from_take = take_rest[static_cast<size_t>(found->second)];
+            std::array<double, 3>& front = toe ? front_file : back_file;
+            std::array<double, 3>& back = toe ? front_take : back_take;
+            for (int axis = 0; axis < 3; ++axis) {
+                front[static_cast<size_t>(axis)] += file[axis];
+                back[static_cast<size_t>(axis)] += from_take[axis];
+            }
+            ++pairs;
+        }
+        if (pairs > 0) {
+            // Forward horizontal per space: the descriptor is Z up (x, y), the take Y up
+            // (x, z). The basis change alone carries file (fx, fy) to take (fx, -fy), so
+            // the un-yawed relation is that one; the yaw turns it into (-fx, fy) — its
+            // exact opposite. The dot test reads the yaw, not the basis.
+            const double file_x = front_file[0] - back_file[0];
+            const double file_y = front_file[1] - back_file[1];
+            const double take_x = front_take[0] - back_take[0];
+            const double take_z = front_take[2] - back_take[2];
+            const double file_reach = std::sqrt(file_x * file_x + file_y * file_y);
+            const double take_reach = std::sqrt(take_x * take_x + take_z * take_z);
+            if (file_reach > 1e-4 && take_reach > 1e-4 &&
+                (file_x * take_x - file_y * take_z) / (file_reach * take_reach) < 0.0) {
+                std::array<double, 2> centre{0.0, 0.0};
+                for (const std::array<double, 3>& bone : descriptor.rest) {
+                    centre[0] += bone[0];
+                    centre[1] += bone[1];
+                }
+                const double count = static_cast<double>(descriptor.rest.size());
+                centre[0] /= count;
+                centre[1] /= count;
+                for (std::array<double, 3>& bone : descriptor.rest)
+                    bone = {2.0 * centre[0] - bone[0], 2.0 * centre[1] - bone[1], bone[2]};
+                for (Mesh& mesh : descriptor.meshes)
+                    for (size_t vertex = 0; vertex < mesh.positions.size() / 3; ++vertex) {
+                        float* point = mesh.positions.data() + vertex * 3;
+                        point[0] = static_cast<float>(2.0 * centre[0] - point[0]);
+                        point[1] = static_cast<float>(2.0 * centre[1] - point[1]);
+                    }
+                std::printf("export_character_mesh: the take is yawed against the descriptor; "
+                            "skinned with the same flip\n");
+            }
+        }
     }
     if (descriptor.meshes.empty()) {
         std::fprintf(stderr, "error: the descriptor has no skinned mesh\n");

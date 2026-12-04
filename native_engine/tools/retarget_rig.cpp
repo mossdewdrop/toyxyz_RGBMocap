@@ -494,7 +494,7 @@ bool read_contacts(const std::string& path, std::vector<retarget_foot::Contact>&
 bool load_foot_geometry(const std::string& folder, const rig_map::Rig& rig,
                         const std::vector<int>& bone_of_slot,
                         const std::vector<int>& slot_of_bone,
-                        const std::vector<std::array<double, 3>>& rest,
+                        const std::vector<std::array<double, 3>>& rest, bool yawed,
                         retarget_foot::Geometry& geometry, std::string& error) {
     geometry = retarget_foot::Geometry{};
     const std::string header = read_text(folder + "/rig.json");
@@ -562,8 +562,12 @@ bool load_foot_geometry(const std::string& folder, const rig_map::Rig& rig,
                 for (int64_t index = 0; index < position_count / 3; ++index) {
                     float values[3] = {0, 0, 0};
                     std::memcpy(values, positions + index * 12, sizeof(values));
-                    // The descriptor is Blender space (Z up); the take is Y up.
-                    vertices[base + static_cast<size_t>(index)] = {values[0], values[2], -values[1]};
+                    // The descriptor is Blender space (Z up); the take is Y up. A rest the
+                    // transfer yawed carries the same flip here, so the skin lines up with
+                    // the bones: descriptor flip then basis change is one composition.
+                    vertices[base + static_cast<size_t>(index)] =
+                        yawed ? std::array<double, 3>{-values[0], -values[2], values[1]}
+                              : std::array<double, 3>{values[0], values[2], -values[1]};
                 }
                 for (int64_t index = 0; index < weight_count; ++index) {
                     int32_t pair[2] = {-1, -1};
@@ -894,6 +898,70 @@ int main(int argc, char** argv) {
         if (bone_of_slot[static_cast<size_t>(slot)] >= 0)
             aligned_bone[static_cast<size_t>(bone_of_slot[static_cast<size_t>(slot)])] = 1;
 
+    // The descriptor records the character the way its importer stood it up, and imports
+    // disagree about which way that is: PMX and FBX face the descriptor's -Y, a VRM's
+    // normalized skeleton faces +Y. The transfer assumes the target's rest faces the
+    // source's way — the basis change below maps a -Y rest onto the take's forward (+Z) —
+    // so a +Y rest transfers the motion mirrored: the character walks the right path
+    // facing backwards, its left where the source's right is. Measure the facing from the
+    // mapped toes against the ankles and yaw the whole rest 180 degrees about the rig's
+    // own centre when it opposes; everything downstream — the face bones appended on the
+    // head, the basis change, the transfer, both writers — then sees one convention. The
+    // same flip has to reach `load_foot_geometry` and `export_character_mesh`, which read
+    // the descriptor's raw rest again.
+    bool yawed = false;
+    {
+        std::array<double, 3> front{0.0, 0.0, 0.0};
+        std::array<double, 3> back{0.0, 0.0, 0.0};
+        int fronts = 0;
+        int backs = 0;
+        for (const int slot : {10, 11}) {
+            const int bone = bone_of_slot[static_cast<size_t>(slot)];
+            if (bone < 0) continue;
+            for (int axis = 0; axis < 3; ++axis)
+                front[static_cast<size_t>(axis)] += rig.bones[static_cast<size_t>(bone)].rest[axis];
+            ++fronts;
+        }
+        for (const int slot : {7, 8}) {
+            const int bone = bone_of_slot[static_cast<size_t>(slot)];
+            if (bone < 0) continue;
+            for (int axis = 0; axis < 3; ++axis)
+                back[static_cast<size_t>(axis)] += rig.bones[static_cast<size_t>(bone)].rest[axis];
+            ++backs;
+        }
+        if (fronts > 0 && backs > 0) {
+            const std::array<double, 2> facing{front[0] / fronts - back[0] / backs,
+                                               front[1] / fronts - back[1] / backs};
+            const double reach =
+                std::sqrt(facing[0] * facing[0] + facing[1] * facing[1]);
+            // A stance is never perfectly straight, but a half turn is not a stance:
+            // only a rest whose toes point meaningfully against the descriptor's -Y flips.
+            if (reach > 1e-4 && facing[1] > 0.2 * reach) {
+                yawed = true;
+                std::array<double, 2> centre{0.0, 0.0};
+                for (const rig_map::Bone& bone : rig.bones) {
+                    centre[0] += bone.rest[0];
+                    centre[1] += bone.rest[1];
+                }
+                const double count = static_cast<double>(rig.bones.size());
+                centre[0] /= count;
+                centre[1] /= count;
+                const Mat3 flip{-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0};
+                for (rig_map::Bone& bone : rig.bones) {
+                    bone.rest = {2.0 * centre[0] - bone.rest[0],
+                                 2.0 * centre[1] - bone.rest[1], bone.rest[2]};
+                    Mat3 rotation{};
+                    std::copy(bone.rest_rotation.begin(), bone.rest_rotation.end(),
+                              rotation.begin());
+                    const Mat3 turned = multiply(multiply(flip, rotation), transpose(flip));
+                    std::copy(turned.begin(), turned.end(), bone.rest_rotation.begin());
+                }
+                std::printf("retarget: the rest faces the descriptor's +Y; yawed 180 degrees "
+                            "to match the source\n");
+            }
+        }
+    }
+
     // --- expression bones ---------------------------------------------------------
     //
     // The face take drives these directly, so they have no source joint: they are appended
@@ -952,10 +1020,12 @@ int main(int argc, char** argv) {
             // The face frame is (right, down, towards the camera); the descriptor is
             // Blender's (right, forward, up) and the take's basis change below turns that
             // into Y-up. `face_i` therefore enters as (x, z, -y): down becomes -up, and
-            // towards the camera becomes forward.
+            // towards the camera becomes forward. A yawed rest flipped the descriptor's
+            // right and forward, so the offset flips with them.
             const std::array<double, 3>& at = table[static_cast<size_t>(index)].at;
-            bone.rest = {head_rest[0] + at[0] * interocular,
-                         head_rest[1] + at[2] * interocular,
+            const double flip = yawed ? -1.0 : 1.0;
+            bone.rest = {head_rest[0] + flip * at[0] * interocular,
+                         head_rest[1] + flip * at[2] * interocular,
                          head_rest[2] - at[1] * interocular};
             for (int axis = 0; axis < 3; ++axis)
                 bone.rest_rotation[static_cast<size_t>(axis * 3 + axis)] = 1.0;
@@ -1581,8 +1651,8 @@ int main(int argc, char** argv) {
             std::printf("retarget foot-lock: skipped, no --contacts file was given%c", '\n');
         } else if (!read_contacts(contacts_path, contacts, foot_error)) {
             std::printf("retarget foot-lock: skipped, %s%c", foot_error.c_str(), '\n');
-        } else if (!load_foot_geometry(rig_path, rig, bone_of_slot, slot_of_bone, rest, geometry,
-                                       foot_error)) {
+        } else if (!load_foot_geometry(rig_path, rig, bone_of_slot, slot_of_bone, rest, yawed,
+                                       geometry, foot_error)) {
             std::printf("retarget foot-lock: skipped, %s%c", foot_error.c_str(), '\n');
         } else {
             const double fps = take.frame_time > 0.0 ? 1.0 / take.frame_time : 30.0;

@@ -195,6 +195,21 @@ def import_character(actor, first, end, group):
                    for name in names if parent_of[name] in rest_d}
     driver_world = driver.matrix_world
     model_world_inv = model.matrix_world.inverted()
+    # The take rides the character's own names, but its rest is the descriptor the
+    # retarget worked from — and a rest the retarget yawed (a VRM facing the descriptor's
+    # +Y, flipped half a turn to face the source) leaves the driver armature a half turn
+    # against the model Blender just imported. Measured at one shared bone's world rest
+    # orientation, that turn conjugates every frame's world delta back into the model's
+    # frame. Conventions that already agree — PMX, FBX — measure to the identity and the
+    # bake is untouched.
+    pivot = next((name for name in ('Hips', 'J_Bip_C_Hips', 'waist', 'center', 'センター')
+                  if name in names), names[0])
+    turn = (driver.matrix_world @ rest_d[pivot]).to_quaternion() \
+        @ (model.matrix_world @ rest_m[pivot]).to_quaternion().inverted()
+    turn_inv = None
+    if abs(turn.angle) > 1e-6:
+        turn = turn.to_matrix().to_4x4()
+        turn_inv = turn.inverted()
     channels = {name: ([], [], []) for name in names}
     # The take's keyed range is this actor's window (the import offset placed it there).
     driver_curves = []
@@ -212,6 +227,8 @@ def import_character(actor, first, end, group):
         posed = {}
         for name in names:
             delta = (driver_world @ driver.pose.bones[name].matrix) @ rest_world_inv[name]
+            if turn_inv is not None:
+                delta = turn_inv @ delta @ turn
             posed[name] = model_world_inv @ (delta @ rest_world[name])
         parent_inv = {}
         for name in names:

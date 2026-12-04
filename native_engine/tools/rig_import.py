@@ -713,6 +713,53 @@ def copy_textures(source: Path, meshes: list[dict], out: Path) -> None:
                 log("texture " + name)
 
 
+def set_anatomical_tails() -> None:
+    """The glTF importer ends a bone at its first child, and a VRoid rig parks its
+    skirt/hair physics bones (J_Sec) under the thighs and hands: a femur whose tail
+    points at a skirt bone draws as a shin, a hand as a nub. Re-point each bone at its
+    anatomical child — the non-physics child with the largest subtree — and keep the
+    physics bones' own sticks short, so the rig reads like the character. Tails do not
+    enter the descriptor's rest positions or inverse bind; this is display only."""
+    physics = ("j_sec", "transferable")
+
+    def physical(name: str) -> bool:
+        flat = name.lower()
+        return any(word in flat for word in physics)
+
+    for armature in [item for item in bpy.data.objects if item.type == "ARMATURE"]:
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            edit = armature.data.edit_bones
+            children: dict[str, list[str]] = {bone.name: [] for bone in edit}
+            for bone in edit:
+                if bone.parent is not None:
+                    children[bone.parent.name].append(bone.name)
+
+            def subtree(name: str) -> int:
+                return 1 + sum(subtree(child) for child in children[name])
+
+            moves = []
+            for bone in edit:
+                anatomical = [child for child in children[bone.name]
+                              if not physical(child)]
+                if anatomical:
+                    best = max(anatomical, key=lambda name: subtree(name))
+                    moves.append((bone.name, edit[best].head.copy()))
+                elif not children[bone.name] and physical(bone.name) \
+                        and bone.parent is not None:
+                    direction = bone.head - bone.parent.head
+                    if direction.length > 1e-6:
+                        moves.append((bone.name, bone.head + direction.normalized()
+                                      * min(direction.length, 0.05)))
+            for name, tail in moves:
+                bone = edit[name]
+                if (tail - bone.head).length > 1e-5:
+                    bone.tail = tail
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+
 def main() -> int:
     arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     parser = argparse.ArgumentParser()
@@ -739,6 +786,8 @@ def main() -> int:
         import_glb(source)
     else:
         fail("no importer for character kind " + kind)
+    if kind == "glb":
+        set_anatomical_tails()
     armatures = collect_armatures()
     if not armatures:
         fail("the file has no armature")
