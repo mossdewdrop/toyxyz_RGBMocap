@@ -128,10 +128,12 @@ dist/
   engine/    inference services (detector, reid, sam, flow_dit, vggt, hamer)
              and the pipeline stages (people_stage, flowhmr_project, face_track,
              correct_flow, export_flow, export_mesh, export_character_mesh,
-             rig_import, rig_infer, retarget_rig, vmd_export, npz_export,
-             vrma_export, character_glb, face_arkit_export, refine_camera,
-             make_take, probes), plus the Blender-side importer
-             (rig_import.py, mmd_tools/, opencc/)
+             rig_import, rig_infer, retarget_rig, place_motion, make_take,
+             hand_refine, vmd_export, npz_export, vrma_export, character_glb,
+             face_arkit_export, refine_camera, blend_bundle, face_blend, probes),
+             plus the Blender-side scripts and importer (rig_import.py,
+             blend_export_scene.py, face_blend_scene.py, tpose_normalize.py,
+             face_arkit_import.py, mmd_tools/, opencc/)
   models/    graphs/*.onnx, body_models/smplh/neutral/model.npz,
              yolo/, reid/
   data/      engine data the conversion installs: flow/decode_stats.npz,
@@ -258,6 +260,14 @@ collapsible console at the bottom.
   the vocabulary is refused before Blender runs, with the names it lacks; a project with no
   face parameters is refused before that. `check_face_blend_route_cpp.py` drives the whole
   route and then opens the file it produced.
+- The main export delivers the same thing in one project. The export dialog's
+  character pick resolves an assembled character by its id (its model may live on
+  a server-side path no browser can name), and a picked face head rides the same
+  export into the bundle — bone-parented to the character's Head bone — while the
+  character's own shape keys carry the expression track (a PMX's Japanese morphs
+  are aliased onto their ARKit sources, so the match is by meaning, not by name).
+  A whole-body model picked as a face head is refused, and a blend job whose
+  character lost its model file fails loudly instead of degrading to a plain body.
 - Export BVH as the plain skeleton or the Character Studio flavour (3ds Max
   Biped), optionally led by a T-pose frame, placed at the origin, or with a
   symmetric rest pose (paired limbs averaged and mirrored, central chain
@@ -275,7 +285,8 @@ collapsible console at the bottom.
   tracked view or the shared scene camera. An independent COLMAP solve of the same
   clip lands on the same path (0.574 m against 0.594 m, 2.7 cm mean residual after
   one similarity alignment), so the travel is measured, not invented.
-- Import a character: File ▸ Rig Assembly… takes an FBX or a PMX/PMD, or a `.zip` of
+- Import a character: File ▸ Rig Assembly… takes an FBX, a PMX/PMD, a
+  VRM/GLB/GLTF, or a `.zip` of
   the character's folder — a PMX points at its textures by a path beside the model,
   so a one-file upload cannot carry them and the archive is unpacked before the
   import. The import runs inside Blender with the vendored MMD Tools add-on; it
@@ -283,7 +294,12 @@ collapsible console at the bottom.
   metre-sized numbers), normalises a character that arrives outside 5 cm..20 m to
   metres, measures bone lengths from the joints when a joint-only FBX hands every
   bone the same default, and keeps UTF-8 bone names. IK targets, deform copies and
-  dummies are not treated as limbs.
+  dummies are not treated as limbs, and the glTF importer's hidden helper objects
+  (an `Icosphere` that ships inside VRM files) are purged so they never reach a
+  deliverable. A VRM whose rest is not a true T-pose — VRoid shoulders droop 8° —
+  is levelled to a true T-pose on import, the per-joint rotation recorded in
+  `rig.json`, because the rest reaches everything that preserves it: the take's
+  OFFSET chain, the blend bake and the page bind would each keep the droop.
 - Assemble it: the rig panel lists the slots down the chains rather than as one
   flat column — hips carry the spine and the legs, the spine carries the neck and
   the arms, hands have their own pages — fills in what geometry can prove and
@@ -330,12 +346,16 @@ symmetric-rest options of the original.
 Blender is also where a character is read. `rig_import` starts Blender headless
 with `rig_import.py`, which enables the vendored MMD Tools add-on from the folder
 beside the engine — nothing has to be installed into the user's Blender profile —
-imports the PMX or FBX and writes the rig descriptor the mapper and the assembly
-panel work from. The same invocation keeps UTF-8 bone names intact, which is what
-MMD rigs need.
+imports the PMX, FBX or VRM/GLB and writes the rig descriptor the mapper and the
+assembly panel work from. The same invocation keeps UTF-8 bone names intact, which
+is what MMD rigs need, and levels a non-T rest to a true T-pose (`tpose_normalize.py`,
+shared with the blend export so driver and model rests agree per bone).
 
 Portable `.blend` bundles ship as well: the skeleton, the source video, the shared
-camera and — on request — the person's body skinned to that skeleton, in one file.
+camera and — on request — the person's body skinned to that skeleton, an imported
+character driven by the same motion (its own shape keys carrying the expression
+track when it has them), and a separately picked face head mounted on the
+character's head, in one file.
 Those builder scripts run inside Blender (`bpy` comes from Blender itself, so the
 app still needs no Python installation of its own); the engine prepares the bundle
 and invokes Blender headless. The export dialog carries two project options: include
@@ -613,7 +633,7 @@ the names the server spawns, which is what a clean install breaks on first.
 page does and asserts every stage, the BVH, the FBX, the preview surface and the
 export receipt.
 
-A full run is 128 checks — 126 `check_*_cpp.py` plus 2 `check_*_import.py` — and
+A full run is 131 checks — 128 `check_*_cpp.py` plus 3 `check_*_import.py` — and
 they fall into seven kinds:
 
 - **numerical parity** with the reference implementation — video decode, detector,
@@ -651,8 +671,9 @@ deliverables add `check_npz_export_cpp.py` and `check_npz_route_cpp.py`,
 
 ## What is not ported
 
-The engine runs FlowHMR end to end and retargets a take onto an imported PMX or
-FBX rig. It exports BVH, FBX, a Blender project, a preview video, an MMD motion
+The engine runs FlowHMR end to end and retargets a take onto an imported PMX,
+FBX or VRM/GLB rig. It exports BVH, FBX, a Blender project, a preview video, an
+MMD motion
 (VMD, with the camera and the expression track), a neutral pose archive (NPZ), a
 VRM Animation (VRMA) and a skinned glTF of the character (`POST .../characters/<name>/glb`,
 with its materials and base-colour textures embedded). The workspace keeps the
@@ -664,11 +685,12 @@ disabled, with a translated note:
 - Fast SAM, batching and hand-crop switches: the C++ FlowHMR service is one fused,
   batched, GPU-crop implementation, so the options are recorded and reported but do
   not change a run.
-- The character round is written and gated, but two things are unverified because
-  this machine cannot provide them: how the VMD output and the face morph keys
-  *look* inside MMD itself (facing and ±Z handedness included), and built-in preset
-  cards, which wait on a shippable character mesh — a card carries a path and a
-  skeleton picture, never the mesh.
+- The VMD output and the face morph keys are accepted through Blender with the
+  vendored `mmd_tools` (facing and ±Z handedness asserted by
+  `check_vmd_mmd_cpp.py`), not by MMD itself, which this machine does not run.
+  Built-in preset cards — the upstream's cards that bundle a character mesh —
+  are out of scope: a card here carries a path and a skeleton picture, never
+  the mesh.
 - Runs are queued one at a time, because two chains would need two sets of GPU
   services at once.
 
@@ -686,10 +708,17 @@ the animation through the FBX, the VMD and the Blender project, a PMX or FBX rig
 is imported through Blender, mapped slot by slot, saved as a preset card and
 retargeted into a take that plays in the viewport, the VMD writer carries the
 camera and the face morph keys, and the face stage gates its 24 channels against a
-real close-up.
+real close-up. **The deliverables round** (2026-12-02..05): the shot framed around
+the actor with the shared camera and floor, the pose deliverables beyond
+BVH/FBX/VMD — a skinned glTF of the character, VRM Animation and neutral-pose
+archives, face rigs, the character's planted feet locked after the retarget — the
+face head delivered with the main blend export, characters assembled from
+VRM/GLB beside PMX/FBX, a non-T rest levelled to a true T-pose before anything
+binds it, and the retarget's mirror, rest-yaw and slot-map fixes the VRM rigs
+exposed.
 
 What remains — per-layer SAM paging for cards under 5.3 GiB, a worker pool for
-stalled downloads, MMD's own visual acceptance of the VMD output, and the
+stalled downloads, and the
 measurements the earlier decisions rest on — is in [docs/roadmap.md](docs/roadmap.md)
 and [docs/round2-flowhmr-retarget-face.md](docs/round2-flowhmr-retarget-face.md).
 
