@@ -608,6 +608,9 @@
     state.windowEnd = window_[1];
     state.frames = clipFrames;
     shell.state.project = project.id;
+    // The assembly dialog survives the switch; it reloads the character's take
+    // for the new project on its own.
+    RGB.Assembly.projectChanged();
     shell.setProjectTitle(describeLabel(project));
     const url = new URL(location.href);
     url.searchParams.set("project", id);

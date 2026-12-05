@@ -293,7 +293,10 @@ the UI:
 `rig.bin` carries the float buffers (vertices, indices are in `rig.json` if small
 enough; inverse-bind, weights, bone rest matrices) so JSON stays readable.
 Textures are copied or hard-linked under `textures/`, the way the bundle tool
-copies `video.mp4`.
+copies `video.mp4`. Formats the browser and the GLB cannot read (a PMX's
+`.tga`, an FBX's `.dds`) are re-encoded to `.png` through Blender at import,
+and the recorded names follow the converted files — the records always name
+something `textures/` actually holds.
 
 `<root>/characters/<char-id>/map.json` — the assembly, edited by the UI:
 

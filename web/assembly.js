@@ -82,6 +82,9 @@ RGB.Assembly = (function () {
     // panel draws the character posed instead of at rest, which is the only way a choice
     // about the hands can be *seen* rather than read about.
     take: null,
+    // The project the loaded take belongs to: switching projects while the panel
+    // is open must re-read the take, not keep the previous project's motion.
+    takeProject: null,
     // `align_hands` is a request option on the retarget: the source's hand-bone rotations
     // are applied to the character's hand rest directions as-is, or its rest directions are
     // first turned onto the source's. Both are kept, because the second straightens the
@@ -1324,6 +1327,7 @@ RGB.Assembly = (function () {
 
   async function loadTake() {
     const project = currentProject();
+    state.takeProject = project || null;
     state.take = null;
     if (!project || !state.id) return;
     try {
@@ -1352,6 +1356,15 @@ RGB.Assembly = (function () {
         view.takeFbx.href =
           `${RGB.Api.projectPath(project)}/characters/${encodeURIComponent(state.id)}/take.fbx`;
     }
+  }
+
+  // The dialog stays open across a project switch; the take is per project, so the
+  // workspace tells the panel and it re-reads whichever take the new project holds.
+  async function projectChanged() {
+    if (!api || !state.id) return;
+    if (state.takeProject === (currentProject() || null)) return;
+    await loadTake();
+    refresh();
   }
 
   // The retarget reads `map.json`, and the motion is only produced when the character is
@@ -2341,6 +2354,7 @@ RGB.Assembly = (function () {
 
   // `nearest` and `screen` are exposed for the harness: a drag can only start on a bone, and a
   // browser test has no other way to find where one is on screen.
-  return {open, refresh, state: state_, nearest, screen: () => (view && view.screen) || null,
+  return {open, refresh, projectChanged, state: state_, nearest,
+          screen: () => (view && view.screen) || null,
           targets: () => (view && view.targetScreen) || null};
 })();

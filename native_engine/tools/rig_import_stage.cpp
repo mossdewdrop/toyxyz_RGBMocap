@@ -87,8 +87,13 @@ int main(int argc, char** argv) {
                              "[--copy-textures] [--kind fbx] [--blender <exe>]\n");
         return 2;
     }
-    const fs::path source(source_text);
-    const fs::path out(out_text);
+    // Both paths are made absolute before anything else: the publish step re-bases
+    // the texture files with fs::relative against the staging folder, and a relative
+    // argument turns every re-based name empty — the copies vanished with it,
+    // silently, whenever the caller (a server started with `--root .`) passed a
+    // relative path. The folder layouts themselves are unaffected.
+    const fs::path source = fs::absolute(fs::path(source_text));
+    const fs::path out = fs::absolute(fs::path(out_text));
     std::error_code code;
     if (!fs::is_regular_file(source, code)) {
         std::fprintf(stderr, "error: no such file: %s\n", source_text.c_str());

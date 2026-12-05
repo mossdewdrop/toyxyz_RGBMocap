@@ -693,24 +693,62 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
     return records
 
 
+# Extensions every consumer decodes as-is: the page's createImageBitmap and the
+# GLB writer's mime sniffing both read png and jpeg only. A PMX's .tga is the
+# common anything-else, and leaving it in place turns every material untextured —
+# one flat colour over the whole model. Blender has the image decoded already, so
+# the copy re-encodes it as png and the records are pointed at the new name.
+WEB_SAFE = {".png", ".jpg", ".jpeg"}
+
+
 def copy_textures(source: Path, meshes: list[dict], out: Path) -> None:
     target = out / "textures"
     target.mkdir(parents=True, exist_ok=True)
-    seen: set[str] = set()
+    published: dict[str, str] = {}
     for mesh in meshes:
         for material in mesh["materials"]:
             for texture in material["textures"]:
                 name = texture["file"]
-                if not name or name in seen:
+                if not name:
+                    continue
+                if name in published:
+                    texture["file"] = published[name]
                     continue
                 candidate = Path(bpy.path.abspath(texture["source"]))
                 if not candidate.is_file():
                     candidate = source.parent / name
                 if not candidate.is_file():
                     continue
-                seen.add(name)
-                (target / name).write_bytes(candidate.read_bytes())
-                log("texture " + name)
+                if candidate.suffix.lower() in WEB_SAFE:
+                    (target / name).write_bytes(candidate.read_bytes())
+                    published[name] = name
+                    log("texture " + name)
+                    continue
+                stem = name.rsplit(".", 1)[0] if "." in name else name
+                converted = stem + ".png"
+                try:
+                    image = bpy.data.images.load(str(candidate))
+                    # A freshly loaded image reads its file lazily, and neither
+                    # has_data nor reload() pulls the buffer in on its own;
+                    # saving before that fails with "does not have any image
+                    # data". Touching the pixels is what forces the read.
+                    if not image.has_data:
+                        image.pixels[0]
+                except RuntimeError:
+                    log("texture " + name + " unreadable, left out")
+                    continue
+                try:
+                    image.filepath_raw = str(target / converted)
+                    image.file_format = "PNG"
+                    image.save()
+                except RuntimeError as problem:
+                    bpy.data.images.remove(image)
+                    log("texture " + name + " not saved as png: " + str(problem))
+                    continue
+                bpy.data.images.remove(image)
+                published[name] = converted
+                texture["file"] = converted
+                log("texture " + name + " -> " + converted)
 
 
 def set_anatomical_tails() -> None:
@@ -864,10 +902,13 @@ def main() -> int:
     }
     # Round-trip through a stable encoding: sorted keys, one line per record, so two
     # imports of the same file hash the same.
-    (out / "rig.json").write_text(json.dumps(descriptor, ensure_ascii=False, sort_keys=True),
-                                  encoding="utf-8")
+    # Textures before the write: a non-web-safe source is re-encoded as png and the
+    # records are renamed in place, so the descriptor has to be serialized after the
+    # copy has made its changes, not before.
     if options.copy_textures:
         copy_textures(source, meshes, out)
+    (out / "rig.json").write_text(json.dumps(descriptor, ensure_ascii=False, sort_keys=True),
+                                  encoding="utf-8")
 
     digest = hashlib.sha256((out / "rig.json").read_bytes()).hexdigest()
     log("bones=%d meshes=%d vertices=%d weights=%d digest=%s"
