@@ -165,6 +165,17 @@ def import_character(actor, first, end, group):
     if len(arms) != 1:
         raise ValueError('The character did not import as one armature')
     model = arms[0]
+    # The descriptor (and so the take) may carry a T-levelled arm rest (rig_import's
+    # tpose pass), while this file imports the raw model with its authored droop.
+    # The bake is `delta @ rest_model` with delta built from the driver's rest, so
+    # a per-bone rest mismatch would leak the droop into the render; level the
+    # model the same way so both rests agree before any of them is read.
+    if suffix in ('.vrm', '.glb', '.gltf'):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import tpose_normalize
+        tpose_normalize.normalize_tpose(
+            model, [item for item in character if item.type == 'MESH'],
+            lambda message: print('@@TPose ' + message, flush=True))
     driver_before = set(scene.objects)
     bpy.ops.import_scene.fbx(filepath=str(folder / info['take']),
                              anim_offset=first,

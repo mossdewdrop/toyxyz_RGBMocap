@@ -372,7 +372,9 @@ install(TARGETS ${ENGINE_TARGETS} RUNTIME DESTINATION engine)
 # The Blender scene builder runs inside Blender, so it travels as data.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/blend_export_scene.py" DESTINATION engine)
 # The character importer writes the rig descriptor the same way: inside Blender.
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/rig_import.py" DESTINATION engine)
+# tpose_normalize is the shared rest-leveling pass both Blender scripts import.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/rig_import.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/tpose_normalize.py" DESTINATION engine)
 # The face deliverables are consumed inside Blender too: the ARKit weights as shape keys, the
 # control points as empties, the rig as the bones those empties drive.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_arkit_import.py"

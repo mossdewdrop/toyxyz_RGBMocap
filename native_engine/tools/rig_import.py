@@ -788,6 +788,15 @@ def main() -> int:
         fail("no importer for character kind " + kind)
     if kind == "glb":
         set_anatomical_tails()
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import tpose_normalize
+        tpose = tpose_normalize.normalize_tpose(
+            next((item for item in bpy.data.objects if item.type == "ARMATURE"), None),
+            [item for item in bpy.data.objects if item.type == "MESH"
+             and all(collection.name != "glTF_not_exported"
+                     for collection in item.users_collection)])
+    else:
+        tpose = []
     armatures = collect_armatures()
     if not armatures:
         fail("the file has no armature")
@@ -840,6 +849,10 @@ def main() -> int:
                        "unit_scale_factor": record.get("unit_scale_factor"),
                        "models_at_100": record.get("models_at_100", 0),
                        "models_at_0_01": record.get("models_at_0_01", 0)},
+        # The arm-chain rest bones levelled to a true T-pose (a VRM may be authored
+        # with drooped shoulders; every consumer — take, blend bake, page bind —
+        # inherits the rest, so the rest itself is corrected here, mesh included).
+        "tpose": tpose,
         "conventions": {
             "rest_positions": "world metres, one xyz per bone",
             "rest_local": "parent-relative rest matrix in armature space; the root's is armature-absolute. Multiply the chain by matrix_world to reach world",
