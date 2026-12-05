@@ -611,6 +611,12 @@
     // The assembly dialog survives the switch; it reloads the character's take
     // for the new project on its own.
     RGB.Assembly.projectChanged();
+    // The stage character keeps dancing the previous project's take otherwise: the
+    // dropdown remembers *which* character is worn, and re-selecting it re-fetches
+    // that character's take — building one first when this project has none — from
+    // the project that is now open.
+    const worn = (document.getElementById("select-character") || {}).value || "";
+    if (worn) selectCharacter(worn);
     shell.setProjectTitle(describeLabel(project));
     const url = new URL(location.href);
     url.searchParams.set("project", id);
