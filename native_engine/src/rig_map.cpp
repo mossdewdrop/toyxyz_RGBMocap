@@ -363,16 +363,28 @@ std::string lowered(std::string text) {
     return text;
 }
 
+// A bare side letter only counts as its own token: "_l" must not fire inside "_lowerarm".
+bool has_side_token(const std::string& name, char letter) {
+    size_t start = 0;
+    while (start < name.size()) {
+        size_t stop = start;
+        while (stop < name.size() && name[stop] != '_' && name[stop] != '.' &&
+               name[stop] != '-' && name[stop] != ' ' && name[stop] != ':')
+            ++stop;
+        if (stop - start == 1 && name[start] == letter) return true;
+        start = stop + 1;
+    }
+    return false;
+}
+
 bool mentions_left(const std::string& name) {
-    return name.find("left") != std::string::npos || name.find("l_") != std::string::npos ||
-           name.find("_l") != std::string::npos || name.find("左") != std::string::npos ||
-           name.find(".l") != std::string::npos;
+    return name.find("left") != std::string::npos || name.find("左") != std::string::npos ||
+           has_side_token(name, 'l');
 }
 
 bool mentions_right(const std::string& name) {
-    return name.find("right") != std::string::npos || name.find("r_") != std::string::npos ||
-           name.find("_r") != std::string::npos || name.find("右") != std::string::npos ||
-           name.find(".r") != std::string::npos;
+    return name.find("right") != std::string::npos || name.find("右") != std::string::npos ||
+           has_side_token(name, 'r');
 }
 
 // The body slot a bone's own name claims, or -1. Sides come from the name, never from the
@@ -645,13 +657,27 @@ Map infer(const Rig& rig) {
             if (rig.bones[static_cast<size_t>(index)].name == wanted) chest_bone = index;
         break;
     }
+    // VRM rigs hang the arms off an UpperChest that only extends the chest; walk down
+    // through single-child anatomy extensions until the fan-bearing arm forks appear.
+    int arms_root = chest_bone;
+    while (true) {
+        int only = -1;
+        int anatomy_children = 0;
+        for (const int child : rig.children[static_cast<size_t>(arms_root)]) {
+            if (not_anatomy(child)) continue;
+            ++anatomy_children;
+            only = child;
+        }
+        if (anatomy_children != 1 || !subtree_has_fan(rig, only)) break;
+        arms_root = only;
+    }
     struct Candidate {
         int bone = -1;
         double reach = 0.0;
         bool fan = false;
     };
     std::vector<Candidate> arms;
-    for (const int child : rig.children[static_cast<size_t>(chest_bone)]) {
+    for (const int child : rig.children[static_cast<size_t>(arms_root)]) {
         double reach = 0.0;
         for (int index = 0; index < count; ++index) {
             bool inside = false;
