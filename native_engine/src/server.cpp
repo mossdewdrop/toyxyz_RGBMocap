@@ -3857,9 +3857,14 @@ Response route(const fs::path& root, const std::string& method,
         std::error_code walk;
         for (const auto& project_entry : fs::directory_iterator(root / "projects", walk)) {
             if (walk) break;
-            if (!project_entry.is_directory(walk)) continue;
+            // A fresh error code per probe: `is_directory` writes ENOENT into it for
+            // every project that never assembled this character, and a shared code —
+            // read by the `if (walk) break` above — stopped the sweep silently at the
+            // first such project, leaving every later take folder in place.
+            std::error_code probe;
+            if (!project_entry.is_directory(probe)) continue;
             const fs::path one = project_entry.path() / "characters" / id;
-            if (!fs::is_directory(one, walk)) continue;
+            if (!fs::is_directory(one, probe)) continue;
             const fs::path take_trash = project_entry.path() / "characters" / ".trash";
             std::error_code make;
             fs::create_directories(take_trash, make);
