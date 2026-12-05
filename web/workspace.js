@@ -478,6 +478,7 @@
       state.renderer.setCharacter(character);
       if (hideLabel) hideLabel.hidden = false;
       if (characterMesh.metadata) ensureCharacterFrame(state.renderer.state.frame);
+      shell.setStatus("viewport.characterReady", "ok", {name: id});
     } catch (problem) {
       state.renderer.setCharacter(null);
       if (hideLabel) hideLabel.hidden = true;
@@ -1175,6 +1176,11 @@
     if (hideUnmapped)
       hideUnmapped.addEventListener("change", () => {
         if (renderer) renderer.setHideUnmapped(hideUnmapped.checked);
+      });
+    const characterTexture = document.getElementById("toggle-character-texture");
+    if (characterTexture)
+      characterTexture.addEventListener("change", () => {
+        if (renderer) renderer.setCharacterTextured(characterTexture.checked);
       });
     document.getElementById("action-tl-frame-all").addEventListener("click", () => {
       RGB.Timeline.frameAll && RGB.Timeline.frameAll();

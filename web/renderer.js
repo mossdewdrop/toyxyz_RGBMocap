@@ -278,6 +278,8 @@ RGB.StageRenderer = function (canvas, options) {
     // A rig carries most of its bones as helpers; with this on, the character's overlay keeps
     // only the bones a slot was mapped to.
     hideUnmapped: false,
+    // Off draws the character's baked surface as a plain tint, even when its textures are in.
+    characterTextured: true,
     actorBadges: [],
     cameras: null,
     cameraFrustums: 0,
@@ -2061,7 +2063,8 @@ RGB.StageRenderer = function (canvas, options) {
     // here, which costs about 45 ms a frame.
     if (hasCharacter && state.character.baked && state.character.baked.data) {
       const shift = state.characterShift || [0, 0, 0];
-      const drew = state.character.textureHandles && state.character.textureHandles.length
+      const drew = state.characterTextured && state.character.textureHandles &&
+                   state.character.textureHandles.length
         ? drawCharacterTextured(mvp, state.character, shift)
         : false;
       if (!drew) drawCharacterBaked(mvp, state.character, shift);
@@ -2356,6 +2359,10 @@ RGB.StageRenderer = function (canvas, options) {
     character() { return state.character; },
     setHideUnmapped(on) {
       state.hideUnmapped = Boolean(on);
+      requestDraw();
+    },
+    setCharacterTextured(on) {
+      state.characterTextured = Boolean(on);
       requestDraw();
     },
     // One frame of the character's baked surface as the timeline moves; the page holds the

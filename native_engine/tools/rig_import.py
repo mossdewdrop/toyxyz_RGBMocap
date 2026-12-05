@@ -322,22 +322,54 @@ def import_pmx(path: Path) -> None:
 MODEL_SUFFIXES = (".pmx", ".pmd", ".fbx", ".glb", ".gltf", ".blend", ".vrm")
 
 
-def member_path(info) -> "Path | None":
+def member_path(info, codec="cp437") -> "Path | None":
     """The name a zip member was meant to have.
 
-    A zip written by Windows Explorer stores Shift-JIS names without the UTF-8 flag, so the
-    standard library hands them back decoded as cp437; re-encoding recovers the author's name —
-    the same name the texture references inside a PMX are written in.
+    A zip written on Windows stores its names in the packer's code page without the UTF-8
+    flag, so the standard library hands them back decoded as cp437 and `codec` reads the
+    author's name back — the same names the texture references inside a PMX are written in.
+    Newer stdlibs decode those names themselves, seen in a cp437 re-encode failing.
     """
     name = info.filename
     if not info.flag_bits & 0x800:
         try:
-            name = name.encode("cp437").decode("cp932")
+            name = name.encode("cp437").decode(codec)
         except (UnicodeEncodeError, UnicodeDecodeError):
             pass
     parts = [part for part in name.replace("\\", "/").split("/")
              if part not in ("", ".", "..") and not part.endswith(":")]
     return Path(*parts) if parts else None
+
+
+def archive_codec(bundle) -> str:
+    """The code page an archive's member names are written in, judged over the whole set.
+
+    Japanese MMD packs write cp932 and Chinese repacks cp936, and a cp936 name can survive
+    cp932 by wearing halfwidth katakana where the author wrote kanji — so the codec whose
+    reading of every member decodes cleanest wins, cp932 first because that is what MMD
+    ships in.
+    """
+    raws = []
+    for info in bundle.infolist():
+        if info.flag_bits & 0x800:
+            continue
+        try:
+            raws.append(info.filename.encode("cp437"))
+        except UnicodeEncodeError:
+            return "cp437"
+    best, best_penalty = "cp437", None
+    for codec in ("cp932", "cp936", "cp950", "cp949"):
+        penalty = 0
+        for raw in raws:
+            try:
+                text = raw.decode(codec)
+            except UnicodeDecodeError:
+                penalty += 10 ** 6
+                continue
+            penalty += sum(1 for ch in text if 0xFF61 <= ord(ch) <= 0xFF9F)
+        if best_penalty is None or penalty < best_penalty:
+            best, best_penalty = codec, penalty
+    return best
 
 
 def unpack_archive(archive: Path) -> Path:
@@ -356,10 +388,11 @@ def unpack_archive(archive: Path) -> Path:
     room.mkdir(parents=True)
     total = 0
     with zipfile.ZipFile(archive) as bundle:
+        codec = archive_codec(bundle)
         for info in bundle.infolist():
             if info.is_dir():
                 continue
-            relative = member_path(info)
+            relative = member_path(info, codec)
             if relative is None:
                 continue
             total += info.file_size
