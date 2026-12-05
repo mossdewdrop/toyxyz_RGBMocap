@@ -170,15 +170,18 @@ def main() -> int:
                 except OSError:
                     time.sleep(0.25)
 
-            status, imported = call("POST", "/api/projects/demo/characters",
+            status, imported = call("POST", "/api/characters",
                                     {"source": str(source_fbx)})
             if status != 200:
                 print(f"  the character import failed ({status}): {imported.get('error', '')}")
                 return 1
             name = imported["id"]
             # The page asks with `encodeURIComponent`; a bare space in a path is refused
-            # by http.client before the server ever sees it.
-            base = f"/api/projects/demo/characters/{urllib.parse.quote(name)}"
+            # by http.client before the server ever sees it. The character itself lives in
+            # the shared library; only its take sits under the project.
+            quoted = urllib.parse.quote(name)
+            base = f"/api/projects/demo/characters/{quoted}"
+            lib = f"/api/characters/{quoted}"
 
             status, _ = call("GET", base + "/take")
             early = status == 404
@@ -217,6 +220,11 @@ def main() -> int:
                   f"{'OK' if shaped else 'FAIL'}")
             if not shaped:
                 return 1
+            laid = ((project / "characters" / name / "take.bvh").is_file()
+                    and (room / "characters" / name / "rig.json").is_file())
+            ok.append(laid)
+            print(f"  the take lands in the project, the rig in the library -> "
+                  f"{'OK' if laid else 'FAIL'}")
 
             # A take says what it was made from — the motion, the map, the rig — and says when
             # one of them has moved since. Editing the slot map and not re-baking leaves a file
@@ -226,16 +234,16 @@ def main() -> int:
             ok.append(made)
             print(f"  a fresh take reports its inputs and is not stale -> "
                   f"{'OK' if made else 'FAIL'}")
-            _, current = call("GET", base + "/map")
+            _, current = call("GET", lib + "/map")
             used = set((current.get("body") or {}).values()) | set(
                 (current.get("fingers") or {}).values())
-            _, skeleton = call("GET", base + "/skeleton")
+            _, skeleton = call("GET", lib + "/skeleton")
             spare = next((bone["name"] for bone in skeleton.get("bones", [])
                           if bone["name"] not in used), None)
             if spare is None:
                 print("  every bone is already mapped: the staleness case was not exercised")
             else:
-                status, _ = call("POST", base + "/map", {"body": {"LeftToeBase": spare}})
+                status, _ = call("POST", lib + "/map", {"body": {"LeftToeBase": spare}})
                 status, drifted = call("GET", base + "/take")
                 reported = status == 200 and drifted.get("stale") is True
                 ok.append(reported)
@@ -292,7 +300,7 @@ def main() -> int:
             call("POST", "/api/projects/demo/correction", {"character_foot_lock": False})
             call("POST", base + "/take", {"align_hands": False})
 
-            slots = json.loads((project / "characters" / name / "map.json")
+            slots = json.loads((room / "characters" / name / "map.json")
                                .read_text(encoding="utf-8"))
             fingers = slots["fingers"]
             body = slots["body"]

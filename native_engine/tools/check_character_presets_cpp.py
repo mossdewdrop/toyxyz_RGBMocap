@@ -1,29 +1,27 @@
 """Character presets (B6): the second character costs minutes, not an hour.
 
 A card is the file a character came from plus the slot map assembled for it, kept beside the
-installation because it is a property of the rig rather than of any one project. It is the
-reusable half of B6 that the PMX reader and the 51-entry name table made possible: without it,
-every new project re-imports the same file and walks 22 slots by hand.
-
-This drives the real server end to end:
+installation because it is a property of the rig rather than of any one project. The character
+itself lives in the library now — one copy every project shares — so the checks follow the
+protections that keep a shared character from being clobbered:
 
   * a character that was assembled can be saved as a card, and the card carries the file, the
     kind, the map and whether that file is still there;
-  * adding a character from a card is one request, and the map it applies is the assembled one —
-    proved by the take: the character added from a card and the one assembled by hand retarget
-    to the *same bytes*;
+  * importing a name the library already holds is refused (409) until the request says
+    `replace: true`, and a replacing import keeps the operator's own slot leniently — the
+    assembled slot survives, and the project's baked take turns stale because the rig it was
+    made from has been rewritten;
+  * adding the character from its card applies the card's map strictly — proved by the map the
+    library then serves: the assembled slot is still the assembled slot;
   * a card whose file has moved reports it (the list says so, and adding it refuses with a
     reason instead of importing half a character);
   * a card name is one path component: a name that walks out of `presets/` is refused, and an
     unknown preset is a 404;
-  * a card can be removed, and the list drops it.
+  * deleting the character retires the library folder to characters/.trash and each project's
+    take folder to that project's own .trash, and the lists stop offering it.
 
   * a card's picture is uploaded by the page (nothing here renders a mesh) and served back
     byte for byte, and a body that is not a PNG is refused.
-
-What this does not establish: a card never ships character *files* — only their paths and a
-picture of the skeleton — so a shared card is only useful on a machine that has the mesh at the
-same place.
 
 usage: check.cmd check_character_presets_cpp.py
 """
@@ -41,7 +39,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from runtime_names import exe, link_tree
+from runtime_names import exe, link_tree, pick_port
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -70,15 +68,6 @@ def call(method: str, path: str, payload=None):
         return failure.code, json.loads(body or b"{}")
 
 
-def slots_of(document) -> dict:
-    """A map as a flat {slot: bone} so two maps compare without their metadata."""
-    out = {}
-    for group in ("body", "fingers"):
-        for slot, bone in (document.get(group) or {}).items():
-            out[slot] = bone
-    return out
-
-
 def main() -> int:
     if not SERVER.is_file():
         print("  skipped: the server is not built")
@@ -101,14 +90,14 @@ def main() -> int:
     room = Path(tempfile.mkdtemp(prefix="presets_"))
     ok = []
     try:
-        demo = fixture(room)
+        # The project the take is baked in: one project is enough now, since the character
+        # itself is library-wide and the protections are checked on that one copy.
+        fixture(room)
         for name in ("engine", "models", "data"):
             link_tree(str(ROOT / "dist" / name), str(room / name))
-        # A second project with the same delivered take: adding the card there has to produce
-        # what assembling by hand in the first one produced.
-        second = room / "projects" / "second"
-        shutil.copytree(demo, second)
 
+        global PORT
+        PORT = pick_port(PORT)
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -124,7 +113,7 @@ def main() -> int:
             ok.append(fresh)
             print(f"  a fresh installation has no presets -> {'OK' if fresh else 'FAIL'}")
 
-            status, imported = call("POST", "/api/projects/demo/characters",
+            status, imported = call("POST", "/api/characters",
                                     {"source": str(source_fbx)})
             if status != 200:
                 print(f"  the character import failed ({status}): {imported.get('error', '')}")
@@ -136,8 +125,8 @@ def main() -> int:
             # Assemble something the inference would not produce, so that "the card carries
             # the assembly" is a claim neither the map that is inferred on read nor the take
             # can satisfy by accident.
-            _, skeleton = call("GET", f"/api/projects/demo/characters/{cid}/skeleton")
-            _, guessed = call("GET", f"/api/projects/demo/characters/{cid}/map")
+            _, skeleton = call("GET", f"/api/characters/{cid}/skeleton")
+            _, guessed = call("GET", f"/api/characters/{cid}/map")
             taken = set((guessed.get("body") or {}).values()) | set(
                 (guessed.get("fingers") or {}).values())
             spare = next((bone["name"] for bone in skeleton.get("bones", [])
@@ -145,7 +134,7 @@ def main() -> int:
             if spare is None:
                 print("  every bone is already mapped: cannot assemble a distinguishing slot")
                 return 1
-            status, assembled = call("POST", f"/api/projects/demo/characters/{cid}/map",
+            status, assembled = call("POST", f"/api/characters/{cid}/map",
                                      {"body": {"LeftToeBase": spare}})
             if status != 200 or (assembled.get("body") or {}).get("LeftToeBase") != spare:
                 print(f"  could not assemble the slot ({status})")
@@ -153,7 +142,7 @@ def main() -> int:
             print(f"  assembled LeftToeBase -> {spare}, which inference did not pick")
 
             status, card = call("POST", "/api/presets",
-                                {"from_project": "demo", "from_character": character})
+                                {"from_character": character})
             # The server records paths the way it was given them, which is forward-slash; the
             # comparison is on the resolved path, not on the spelling.
             shaped = (status == 200 and card.get("kind") == "fbx"
@@ -233,76 +222,85 @@ def main() -> int:
 
             # Refusals: a card name is one path component, and an unknown one is not a card.
             status, _ = call("POST", "/api/presets",
-                             {"from_project": "demo", "from_character": "../../etc"})
+                             {"from_character": "../../etc"})
             traversal = status == 403
             ok.append(traversal)
             print(f"  a card name that walks out of presets/ is refused ({status}) -> "
                   f"{'OK' if traversal else 'FAIL'}")
 
-            status, _ = call("POST", "/api/projects/second/characters", {"preset": "nope"})
+            status, _ = call("POST", "/api/characters", {"preset": "nope"})
             unknown = status == 404
             ok.append(unknown)
             print(f"  an unknown preset is refused ({status}) -> {'OK' if unknown else 'FAIL'}")
 
-            # The point of a card: one request, and the map is the one that was assembled.
-            status, added = call("POST", "/api/projects/second/characters", {"preset": character})
+            # The library is shared, so importing a name it already holds is refused until
+            # the request confirms the replacement — and that is what makes the card add
+            # below carry `replace`.
+            status, refused_import = call("POST", "/api/characters",
+                                          {"source": str(source_fbx)})
+            guarded = status == 409 and character in (refused_import.get("error") or "")
+            ok.append(guarded)
+            print(f"  re-importing the same file is refused until confirmed ({status}) -> "
+                  f"{'OK' if guarded else 'FAIL'}")
+
+            # The point of a card: one request, and the map it applies is the assembled one.
+            status, added = call("POST", "/api/characters",
+                                 {"preset": character, "replace": True})
             if status != 200:
                 print(f"  adding from the card failed ({status}): {added.get('error', '')}")
                 return 1
             via_card = (added.get("mapped") is True and added.get("id") == character)
             ok.append(via_card)
             print(f"  added from the card with its map -> {'OK' if via_card else 'FAIL'}")
+            _, now = call("GET", f"/api/characters/{cid}/map")
+            carried = (now.get("body") or {}).get("LeftToeBase") == spare
+            ok.append(carried)
+            print(f"  the card's map is the assembled map (LeftToeBase {spare}) -> "
+                  f"{'OK' if carried else 'FAIL'}")
 
-            _, first = call("GET", f"/api/projects/demo/characters/{cid}/map")
-            _, other = call("GET", f"/api/projects/second/characters/{cid}/map")
-            same_map = slots_of(first) == slots_of(other)
-            carried = (other.get("body") or {}).get("LeftToeBase") == spare
-            ok.append(same_map and carried)
-            print(f"  the card's map is the assembled map ({len(slots_of(first))} entries, "
-                  f"LeftToeBase {spare}) -> {'OK' if same_map and carried else 'FAIL'}")
+            # The take this project bakes from its own motion lives under the project; the
+            # rig it was retargeted onto lives in the library.
+            take_base = f"/api/projects/demo/characters/{cid}"
+            status, receipt = call("POST", take_base + "/take", {"align_hands": True})
+            if status != 200:
+                print(f"  the take failed ({status}): {receipt.get('error', '')}")
+                return 1
+            take_file = room / "projects" / "demo" / "characters" / character / "take.bvh"
+            laid = (take_file.is_file()
+                    and (room / "characters" / character / "rig.json").is_file())
+            ok.append(laid)
+            print(f"  the take lands in the project, the rig in the library -> "
+                  f"{'OK' if laid else 'FAIL'}")
 
-            # And the stronger claim: the two characters retarget to the same take.
-            takes = {}
-            for project in ("demo", "second"):
-                status, receipt = call(
-                    "POST", f"/api/projects/{project}/characters/{cid}/take",
-                    {"align_hands": True})
-                if status != 200:
-                    print(f"  the {project} take failed ({status}): {receipt.get('error', '')}")
-                    return 1
-                takes[project] = (room / "projects" / project / "characters" / character /
-                                  "take.bvh").read_bytes()
-            identical = takes["demo"] == takes["second"]
-            ok.append(identical)
-            print(f"  both characters retarget to the same take "
-                  f"({len(takes['demo'])} bytes) -> {'OK' if identical else 'FAIL'}")
-
-            # Adding a card over a character that already exists re-imports it, and the import
-            # used to replace the folder: the operator's slot map and the take they baked went
-            # with it, silently. Both have to survive, and the take has to report that the rig it
-            # was made from has been rewritten since.
-            status, _ = call("POST", "/api/projects/second/characters", {"preset": character})
-            folder = second / "characters" / character
-            survived = status == 200 and (folder / "map.json").is_file() and                 (folder / "take.bvh").is_file()
-            status, drifted = call("GET", f"/api/projects/second/characters/{cid}/take")
-            told = status == 200 and drifted.get("stale") is True
-            ok.append(survived and told)
-            print(f"  adding a card over an existing character keeps its map and take, and the "
-                  f"take turns stale ({survived}/{told}) -> "
-                  f"{'OK' if survived and told else 'FAIL'}")
+            # A replacing import keeps the operator's slot leniently and rewrites the rig,
+            # so the take baked from the old rig has to say it no longer describes it.
+            status, again = call("POST", "/api/characters",
+                                 {"source": str(source_fbx), "replace": True})
+            _, drifted = call("GET", take_base + "/take")
+            _, after_map = call("GET", f"/api/characters/{cid}/map")
+            still = (after_map.get("body") or {}).get("LeftToeBase") == spare
+            kept = (status == 200 and again.get("mapped") is True
+                    and drifted.get("stale") is True and still)
+            ok.append(kept)
+            print(f"  a replacing import keeps the slot ({still}) and turns the take stale "
+                  f"({drifted.get('stale')}) -> {'OK' if kept else 'FAIL'}")
+            status, _ = call("POST", take_base + "/take", {"align_hands": True})
+            _, settled = call("GET", take_base + "/take")
+            fresh = status == 200 and settled.get("stale") is False
+            ok.append(fresh)
+            print(f"  and a rebuilt take is current again -> {'OK' if fresh else 'FAIL'}")
 
             # Re-saving the same character keeps its map, so that is allowed; a bare file under
             # the same id would replace a card that has one, which is refused rather than done.
-            status, again = call("POST", "/api/presets",
-                                 {"from_project": "demo", "from_character": character})
-            replaced_ok = status == 200
-            status, refused_replace = call("POST", "/api/presets",
-                                           {"source": str(source_fbx), "id": character})
-            kept = status == 409 and "map" in refused_replace.get("error", "").lower()
-            ok.append(replaced_ok and kept)
-            print(f"  re-saving a card keeps its map ({replaced_ok}), a bare file may not "
+            status, _ = call("POST", "/api/presets", {"from_character": character})
+            resaved = status == 200
+            status, refused_save = call("POST", "/api/presets",
+                                        {"source": str(source_fbx), "id": character})
+            bare_refused = status == 409 and "map" in refused_save.get("error", "").lower()
+            ok.append(resaved and bare_refused)
+            print(f"  re-saving a card keeps its map ({resaved}), a bare file may not "
                   f"replace one that has a map ({status}) -> "
-                  f"{'OK' if replaced_ok and kept else 'FAIL'}")
+                  f"{'OK' if resaved and bare_refused else 'FAIL'}")
 
             # A card whose file has moved says so instead of failing at import time.
             card_path = room / "presets" / character / "card.json"
@@ -314,24 +312,30 @@ def main() -> int:
                           for item in listed.get("presets", []))
             ok.append(missing)
             print(f"  a card whose file has moved reports it -> {'OK' if missing else 'FAIL'}")
-            status, refused = call("POST", "/api/projects/second/characters",
+            status, refused = call("POST", "/api/characters",
                                    {"preset": character})
             declined = status == 400
             ok.append(declined)
             print(f"  adding that card is refused with a reason ({status}) -> "
                   f"{'OK' if declined else 'FAIL'}")
 
-            # A character can be retired the way a project can: moved to characters/.trash, so a
-            # delete is recoverable, and the list stops offering it.
-            status, retired = call("DELETE", f"/api/projects/second/characters/{cid}")
+            # The character can be retired the way a project can: the library folder moves to
+            # characters/.trash and each project's take folder to that project's own .trash,
+            # so a delete is recoverable, and the lists stop offering it.
+            status, retired = call("DELETE", f"/api/characters/{cid}")
             trash = Path(retired.get("trash", "")).name if retired else ""
-            where = second / "characters" / ".trash"
-            kept_aside = (status == 200 and bool(trash) and (where / trash).is_dir())
-            _, remaining = call("GET", "/api/projects/second/characters")
+            stamp = trash[len(character) + 1:] if trash.startswith(character + "-") else ""
+            kept_aside = (status == 200 and bool(trash)
+                          and (room / "characters" / ".trash" / trash).is_dir()
+                          and bool(stamp)
+                          and (room / "projects" / "demo" / "characters" / ".trash" /
+                               f"{character}-{stamp}").is_dir()
+                          and not (room / "projects" / "demo" / "characters" / character).exists())
+            _, remaining = call("GET", "/api/characters")
             gone = all(item["id"] != character for item in remaining.get("characters", []))
             ok.append(kept_aside and gone)
-            print(f"  a character is retired to .trash and leaves the list ({kept_aside}/{gone}) -> "
-                  f"{'OK' if kept_aside and gone else 'FAIL'}")
+            print(f"  a character is retired to .trash with every project's take "
+                  f"({kept_aside}/{gone}) -> {'OK' if kept_aside and gone else 'FAIL'}")
 
             status, removed = call("DELETE", f"/api/presets/{cid}")
             status2, after = call("GET", "/api/presets")

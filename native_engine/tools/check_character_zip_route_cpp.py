@@ -42,7 +42,6 @@ SCRIPT = ROOT / "native_engine" / "tools" / "rig_import.py"
 # named by the environment on a machine that keeps it elsewhere.
 FIXTURE = Path(os.environ.get("MOCAP_MMD_FIXTURE", r"U:\toyxyz_RGBMocap\example_data\mmd"))
 MODEL = "杏山カズサ.pmx"
-PROJECT = "_char_zip_test"
 
 FAILED: list[str] = []
 
@@ -85,11 +84,6 @@ def main() -> int:
     (root / "engine").mkdir(parents=True)
     shutil.copy2(STAGE, root / "engine" / exe(STAGE.stem))
     shutil.copy2(SCRIPT, root / "engine" / SCRIPT.name)
-    project = root / "projects" / PROJECT
-    project.mkdir(parents=True)
-    (project / "project.json").write_text(json.dumps({"frames": 12, "fps": 30.0,
-                                                      "width": 640, "height": 360}),
-                                          encoding="utf-8")
 
     # The character as it is published: the model beside its textures, in one file.
     bundle = room / "kazuha.zip"
@@ -116,18 +110,18 @@ def main() -> int:
             print("  the server did not become ready")
             return 1
 
-        status, body = upload(port, f"/api/projects/{PROJECT}/characters?name=kazuha.zip",
+        status, body = upload(port, "/api/characters?name=kazuha.zip",
                               bundle.read_bytes())
         stored = status == 200 and (body or {}).get("name") == "kazuha.zip"
         note(f"the zip uploads as one file: {status} {body} -> {'OK' if stored else 'FAIL'}")
         if not stored:
             fail("the zip upload was refused")
 
-        status, body = request(port, f"/api/projects/{PROJECT}/characters",
+        status, body = request(port, "/api/characters",
                                {"name": "kazuha.zip"})
         imported = status == 200 and body and body.get("bones", 0) > 100
         if not imported:
-            log = project / "log" / "rig_import.log"
+            log = root / "log" / "rig_import.log"
             said = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
             if "mmd_tools is not installed" in said:
                 print("  skipped: this Blender has no mmd_tools, so a PMX cannot be imported here")
@@ -137,7 +131,7 @@ def main() -> int:
             print("FAIL")
             return 1
 
-        assembled = project / "characters" / "kazuha"
+        assembled = root / "characters" / "kazuha"
         recorded = json.loads((assembled / "import.json").read_text(encoding="utf-8"))
         told = recorded.get("model_name") == MODEL and recorded.get("kind") == "pmx"
         note(f"the record names the model inside: {recorded.get('model_name')} / "
@@ -152,7 +146,7 @@ def main() -> int:
         if not published:
             fail("no textures were published from the archive")
 
-        status, body = request(port, f"/api/projects/{PROJECT}/characters/models")
+        status, body = request(port, "/api/characters/models")
         models = [one.get("name") for one in (body or {}).get("models", [])]
         listed = status == 200 and MODEL in models
         note(f"the export list offers the PMX by its own name: {models} -> "
@@ -160,7 +154,7 @@ def main() -> int:
         if not listed:
             fail("the zipped character is missing from the export dialog's models")
 
-        status, _ = upload(port, f"/api/projects/{PROJECT}/characters?name=note.txt", b"nope\n")
+        status, _ = upload(port, "/api/characters?name=note.txt", b"nope\n")
         refused = status == 400
         note(f"a file that is not a character is refused at upload: {status} -> "
              f"{'OK' if refused else 'FAIL'}")

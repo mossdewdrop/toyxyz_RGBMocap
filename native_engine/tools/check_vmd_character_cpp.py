@@ -46,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_workspace_cpp import SERVER, fixture  # noqa: E402
 from blender_path import locate  # noqa: E402
-from runtime_names import exe, link_tree  # noqa: E402
+from runtime_names import exe, link_tree, pick_port  # noqa: E402
 
 PMX_CANDIDATES = (
     EXAMPLE / "mmd" / "杏山カズサ.pmx",
@@ -176,10 +176,12 @@ def main() -> int:
         if not take_source.is_file():
             print("  skipped: the fixture has no recorded take")
             return 0
-        incoming = project / "characters" / ".incoming"
+        incoming = room / "characters" / ".incoming"
         incoming.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(pmx, incoming / pmx.name)
 
+        global PORT
+        PORT = pick_port(PORT)
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -191,7 +193,7 @@ def main() -> int:
                     time.sleep(0.25)
 
             started = time.time()
-            status, imported = call("POST", "/api/projects/demo/characters",
+            status, imported = call("POST", "/api/characters",
                                     {"name": pmx.name})
             character = imported.get("id") if isinstance(imported, dict) else None
             got = status == 200 and bool(character)
@@ -245,8 +247,8 @@ def main() -> int:
 
             # The character as a skinned glTF, from the same import: the route is a rewrite of
             # rig.bin, and what comes back has to be a glTF with a skin rather than a skeleton.
-            status, glb = call("POST", f"/api/projects/demo/characters/{character}/glb", {})
-            glb_file = project / "characters" / character / "character.glb"
+            status, glb = call("POST", f"/api/characters/{character}/glb", {})
+            glb_file = room / "characters" / character / "character.glb"
             shaped = (status == 200 and bool(glb.get("glb_stat")) and glb_file.is_file()
                       and glb_file.read_bytes()[:4] == b"glTF")
             ok.append(shaped)
@@ -263,7 +265,7 @@ def main() -> int:
                 ok.append(skinned)
                 print(f"  and it carries the skin: {len(document['skins'][0]['joints'])} "
                       f"joints -> {'OK' if skinned else 'FAIL'}")
-            served_url = ("http://127.0.0.1:%d/api/projects/demo/characters/%s/character.glb"
+            served_url = ("http://127.0.0.1:%d/api/characters/%s/character.glb"
                           % (PORT, urllib.parse.quote(character)))
             with urllib.request.urlopen(served_url, timeout=60) as reply:
                 served = reply.read()

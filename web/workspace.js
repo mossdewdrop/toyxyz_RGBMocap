@@ -1,3 +1,4 @@
+
 // Workspace boot: one project per window, like the original desktop app.
 (function () {
   "use strict";
@@ -220,15 +221,16 @@
     state.renderer.setOtherActors(others);
   }
 
-  // The characters this project has imported: each one carries the take the retarget stage
-  // wrote for it, which is what the viewport can play beside the motion.
+  // The characters the library holds (shared by every project): each one carries, per
+  // project, the take the retarget stage wrote for it, which is what the viewport can
+  // play beside the motion.
   async function loadCharacters() {
     const select = document.getElementById("select-character");
     if (!select) return;
     let characters = [];
     if (state.projectId) {
       try {
-        const answer = await api.get(`${api.projectPath(state.projectId)}/characters`);
+        const answer = await api.get("/api/characters");
         characters = answer.characters || [];
       } catch (problem) {
         characters = [];
@@ -331,10 +333,11 @@
     state.renderer.setCharacterFrame(frame, data);
   }
 
-  async function fetchCharacterFile(id, name, parse) {
+  async function fetchCharacterFile(id, name, parse, shared) {
     try {
       const response = await fetch(
-        `${api.projectPath(state.projectId)}/characters/${encodeURIComponent(id)}/${name}`);
+        shared ? `/api/characters/${encodeURIComponent(id)}/${name}`
+               : `${api.projectPath(state.projectId)}/characters/${encodeURIComponent(id)}/${name}`);
       if (!response.ok) return null;
       return await parse(response);
     } catch (problem) {
@@ -405,10 +408,12 @@
       }
       const parsed = window.BvhView.parseBvh(takeText);
       const [document_, buffer, map] = await Promise.all([
-        fetchCharacterFile(id, `rig.json${version}`, (reply) => reply.json()),
-        fetchCharacterFile(id, `rig.bin${version}`, (reply) => reply.arrayBuffer()),
+        // The rig, its buffers and the slot map are the library's, shared by every
+        // project; the take and the bake beside it are this project's own files.
+        fetchCharacterFile(id, `rig.json${version}`, (reply) => reply.json(), true),
+        fetchCharacterFile(id, `rig.bin${version}`, (reply) => reply.arrayBuffer(), true),
         // The served name is `map`; `map.json` is the file on disk.
-        fetchCharacterFile(id, `map${version}`, (reply) => reply.json()),
+        fetchCharacterFile(id, `map${version}`, (reply) => reply.json(), true),
       ]);
       const rig = document_ && buffer ? readCharacterRig(document_, buffer) : null;
       // The bones the map actually filled: the ones the overlay keeps when the operator asks
@@ -461,7 +466,8 @@
           if (!file) return null;
           try {
             const blob = await fetchCharacterFile(
-              id, `textures/${encodeURIComponent(file)}${version}`, (reply) => reply.blob());
+              id, `textures/${encodeURIComponent(file)}${version}`, (reply) => reply.blob(),
+              true);
             return blob ? await createImageBitmap(blob) : null;
           } catch (problem) {
             return null;
@@ -1225,7 +1231,7 @@
       return;
     }
     try {
-      const target = `${api.projectPath(id)}/characters?name=${encodeURIComponent(picked.name)}`;
+      const target = `/api/characters?name=${encodeURIComponent(picked.name)}`;
       const reply = await fetch(target, {method: "POST", body: picked});
       if (!reply.ok) {
         const text = (await reply.text()).trim();
@@ -1607,7 +1613,7 @@
             delete body.headUpload;
             return;
           }
-          const target = `${api.projectPath(project.id)}/characters?name=${encodeURIComponent(picked.name)}`;
+          const target = `/api/characters?name=${encodeURIComponent(picked.name)}`;
           body.headUpload = (async () => {
             try {
               const reply = await fetch(target, {method: "POST", body: picked});
@@ -1644,7 +1650,7 @@
         const loadModels = async (preferred) => {
           let answer = null;
           try {
-            answer = await RGB.Api.get(`${RGB.Api.projectPath(project.id)}/characters/models`);
+            answer = await RGB.Api.get("/api/characters/models");
           } catch (problem) {
             answer = null;
           }
@@ -2658,12 +2664,8 @@
     if (save && !save.disabled) {
       save.click();
       await new Promise((resolve) => setTimeout(resolve, 900));
-      const project = typeof RGB.Shell.state.project === "string"
-        ? RGB.Shell.state.project
-        : RGB.Shell.state.project.id;
       const map = await RGB.Api.get(
-        `${RGB.Api.projectPath(project)}/characters/` +
-        `${encodeURIComponent(RGB.Assembly.state().id)}/map`);
+        `/api/characters/${encodeURIComponent(RGB.Assembly.state().id)}/map`);
       saved = Boolean(assigned) && map.body.LeftToeBase === assigned;
     }
 
@@ -2708,15 +2710,11 @@
     let removeArmed = false;
     let removeKept = false;
     if (removeButton && !removeButton.disabled) {
-      const projectId = typeof RGB.Shell.state.project === "string"
-        ? RGB.Shell.state.project
-        : (RGB.Shell.state.project || {}).id;
       const loading = RGB.Assembly.state().id;
       removeButton.click();
       await new Promise((resolve) => setTimeout(resolve, 400));
       removeArmed = removeButton.classList.contains("armed");
-      const listed = await RGB.Api.get(`${RGB.Api.projectPath(projectId)}/characters`)
-        .catch(() => null);
+      const listed = await RGB.Api.get("/api/characters").catch(() => null);
       removeKept = Boolean(listed
         && (listed.characters || []).some((item) => item.id === loading));
     }
@@ -2741,11 +2739,21 @@
       if (kept) {
         const card = kept.find((option) => option.value).value;
         presetChoose.value = card;
+        // The character is already in the library by now, so the first click arms the
+        // replace two-step the shared library requires (409) and a second one confirms it,
+        // like the import does.
         presetAdd.click();
         announced = Boolean(await waitFor(() => {
           const shown = ((document.getElementById("assembly-status") || {}).textContent || "").trim();
           return shown === RGB.I18n.t("presets.added", {name: card}).trim() ? shown : null;
-        }, 180000));
+        }, 30000));
+        if (!announced) {
+          presetAdd.click();
+          announced = Boolean(await waitFor(() => {
+            const shown = ((document.getElementById("assembly-status") || {}).textContent || "").trim();
+            return shown === RGB.I18n.t("presets.added", {name: card}).trim() ? shown : null;
+          }, 180000));
+        }
       }
       // The card's picture is the half only the page can make: saving a preset renders the rig
       // and uploads it, and the panel shows what came back.
@@ -2831,7 +2839,7 @@
       : (RGB.Shell.state.project && RGB.Shell.state.project.id);
     let chars = "?";
     try {
-      const probe = await RGB.Api.get(`${RGB.Api.projectPath(pid)}/characters`);
+      const probe = await RGB.Api.get("/api/characters");
       chars = (probe.characters || []).length;
     } catch (problem) {
       chars = "err:" + RGB.Api.localize(problem);

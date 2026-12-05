@@ -15,7 +15,7 @@ will be built, smallest first.
 | 3 | **Camera animation inside FBX** — optional `animate_camera`, `translation_scale` | `fbx_export.py` | **Missing** |
 | 4 | **`.blend` project bundle** — skeleton + video background + baked camera, one file per person | `blend_export*.py`, `blend_support.py` | **Done** (`blend_bundle.cpp`, `blend_export_scene.py`, `GET /blend.zip`) |
 | 5 | **Whole-scene `.blend`** — every checked person in one shared world, optionally with their surfaces | `blend_multicam*.py` | **Done**, single-camera flavour (`--cast`, `--mesh`) |
-| 6 | **Character import + retarget** — bring a rig (FBX/PMX), retarget the motion, pack textures, export FBX/PMX/VMD | `character_*.py` | **Missing**, out of scope for now |
+| 6 | **Character import + retarget** — bring a rig (FBX/PMX), retarget the motion, pack textures, export FBX/PMX/VMD | `character_*.py` | **Done** (`rig_import`, `retarget_rig`, `export_character_mesh`, `character_glb`; the rig lives in the shared `characters/` library, each project keeps its take) |
 
 Pieces 1 and 2 ship in `dist/` today and are covered by `check_fbx_cpp.py`,
 `check_fbx_export_cpp.py`, `check_mixamo*_cpp.py` and `check_full_chain_cpp.py`.
@@ -231,4 +231,4 @@ with a single person the option yields the ordinary single-take project.
 | 3 — camera animation in FBX | ~1 day |
 | 4 — single-person `.blend` | **Done** |
 | 5 — whole-scene `.blend` | **Done** |
-| 6 — character import + retarget (out of scope for now) | ~8–12 days |
+| 6 — character import + retarget — **Done** (shared `characters/` library, per-project takes) |

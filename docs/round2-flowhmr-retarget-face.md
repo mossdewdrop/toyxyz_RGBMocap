@@ -718,6 +718,11 @@ empty), but nothing has confirmed it since the walk changed.
 
 ### B2b. The map's HTTP surface (done 2026-11-28)
 
+> Since 2026-12-05 the character itself lives in a shared library: the routes below
+> moved from `/api/projects/<id>/characters…` to `/api/characters…`, and only the
+> take stayed per project. See `camera-character-and-quality.md` §B for the current
+> surface; the table records the round as it shipped.
+
 The endpoints the panel will use are in `server.cpp` and tested against a real
 server process:
 

@@ -224,7 +224,8 @@ def main() -> int:
         # A character assembled from a server-side path (its import record carries
         # `source`, and `.incoming` never saw it) is picked by id, not by upload
         # name: the model-only request is the refusal the character id replaces.
-        characters = project / "characters" / "alya"
+        # Characters live in the library at the root now.
+        characters = root / "characters" / "alya"
         characters.mkdir(parents=True)
         model_file = project / "models" / "alya.pmx"
         model_file.parent.mkdir(parents=True)
@@ -263,8 +264,8 @@ def main() -> int:
 
         # A blendshape head the dialog picked rides on the same record: an unknown
         # name is refused, an empty one clears the choice.
-        incoming = project / "characters" / ".incoming"
-        incoming.mkdir(parents=True)
+        incoming = root / "characters" / ".incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
         (incoming / "kazusa_head.glb").write_bytes(b"glb")
         status, document = call("POST", "/api/projects/demo/export",
                                 {"face_head": "kazusa_head.glb"})

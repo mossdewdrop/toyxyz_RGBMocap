@@ -43,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_workspace_cpp import SERVER, browser, dump, fixture  # noqa: E402
+from runtime_names import pick_port  # noqa: E402
 
 PMX = Path(r"U:\toyxyz_RGBMocap\example_data\mmd\杏山カズサ.pmx")
 CLOSE_UP = Path(r"U:\toyxyz_RGBMocap\example_data\halfbody\video.mp4")
@@ -116,6 +117,8 @@ def main() -> int:
         for name in ("engine", "models", "data"):
             link_tree(str(ROOT / "dist" / name), str(room / name))
 
+        global PORT
+        PORT = pick_port(PORT)
         server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(room)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -142,10 +145,10 @@ def main() -> int:
             # by the model's name. A file that was only uploaded is not offered — the model is
             # configured in the rig panel — while the route still exports one by name for a
             # headless caller.
-            incoming = project / "characters" / ".incoming"
+            incoming = room / "characters" / ".incoming"
             incoming.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(PMX, incoming / PMX.name)
-            status, listed = call("GET", "/api/projects/demo/characters/models")
+            status, listed = call("GET", "/api/characters/models")
             names = [entry.get("name") for entry in listed.get("models") or []]
             listed_ok = status == 200 and PMX.name not in names
             ok.append(listed_ok)
@@ -301,13 +304,19 @@ def main() -> int:
             granted = [bone["name"] for bone in model["bones"] if bone["grant"] is not None]
             ik = [bone["name"] for bone in model["bones"] if bone["ik"]]
             if granted and ik:
+                # The character lives in the library (its import record and its assembled
+                # rig), while its take is this project's artifact.
+                home = room / "characters" / "kazu"
+                home.mkdir(parents=True, exist_ok=True)
+                (home / "import.json").write_text(json.dumps({"source": str(PMX)}),
+                                                  encoding="utf-8")
+                (home / "rig.json").write_text("{}", encoding="utf-8")
+                (home / "map.json").write_text("{}", encoding="utf-8")
                 one = project / "characters" / "kazu"
                 one.mkdir(parents=True, exist_ok=True)
                 (one / "take.bvh").write_text(
                     vmd.hierarchy_take(12, sorted(granted)[0], sorted(ik)[0]),
                     encoding="utf-8")
-                (one / "import.json").write_text(json.dumps({"source": str(PMX)}),
-                                                 encoding="utf-8")
 
                 status, refused_take = call("POST", "/api/projects/demo/vmd",
                                             {"character": "nobody"})

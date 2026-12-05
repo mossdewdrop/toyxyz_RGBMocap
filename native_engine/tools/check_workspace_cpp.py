@@ -32,7 +32,7 @@ EXPORT = ROOT / "native_engine" / "build_gpu" / "Release" / "export_flow.exe"
 PORT = 8876
 # The browser the page is dumped from: Chromium-family, found per platform or through
 # `RGB_MOCAP_BROWSER` — see `runtime_names.browser`.
-from runtime_names import browser
+from runtime_names import browser, pick_port
 
 
 def fixture(root: Path) -> Path:
@@ -99,12 +99,14 @@ def dump(executable: Path, url: str, limit: float = 120, budget: int = 14000) ->
 
 
 def main() -> int:
+    global PORT
     executable = browser()
     if executable is None:
         print("  no browser installed: skipping")
         return 0
     root = Path(tempfile.mkdtemp(prefix="workspace_root_"))
     fixture(root)
+    PORT = pick_port(PORT)
     server = subprocess.Popen([str(SERVER), "--port", str(PORT), "--root", str(root)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ok = []

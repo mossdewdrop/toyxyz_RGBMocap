@@ -205,13 +205,13 @@ def main() -> int:
         if not refused:
             fail("an unknown head was accepted")
 
-        status, _ = upload(port, f"/api/projects/{PROJECT}/characters?name=anna_head.vrm",
+        status, _ = upload(port, "/api/characters?name=anna_head.vrm",
                            HEAD.read_bytes())
         if status != 200:
             fail(f"the head upload failed: {status}")
             print("FAIL")
             return 1
-        status, _ = upload(port, f"/api/projects/{PROJECT}/characters?name=bad_head.glb",
+        status, _ = upload(port, "/api/characters?name=bad_head.glb",
                            bad.read_bytes())
         if status != 200:
             fail(f"the bad head upload failed: {status}")

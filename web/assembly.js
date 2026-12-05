@@ -142,8 +142,10 @@ RGB.Assembly = (function () {
     return typeof project === "string" ? project : (project && project.id) || "";
   }
 
-  function base(id) {
-    return `${RGB.Api.projectPath(id)}/characters`;
+  // The character library is shared by every project, so its routes hang off the
+  // root, not off a project; only the take is per project.
+  function base() {
+    return "/api/characters";
   }
 
   // Body and finger slots live in two groups of the same map; one lookup reads both.
@@ -1287,7 +1289,8 @@ RGB.Assembly = (function () {
           // The map or the motion changed since this file was written: it is still on disk and
           // still draws, which is exactly why it has to say so.
           (state.take.receipt && state.take.receipt.stale ? " · " + t("assembly.takeStale") : "")
-        : t("assembly.takeMissing");
+        : currentProject() ? t("assembly.takeMissing")
+                           : t("assembly.takeNeedsProject");
     if (live.arm) live.arm.textContent = t("assembly.armed", {slot: state.armed});
     if (live.save) live.save.disabled = !state.dirty;
     if (live.presetSave) live.presetSave.disabled = !state.id || !state.map;
@@ -1316,7 +1319,7 @@ RGB.Assembly = (function () {
   }
 
   function takeUrl(project, id) {
-    return `${base(project)}/${encodeURIComponent(id)}/take`;
+    return `${RGB.Api.projectPath(project)}/characters/${encodeURIComponent(id)}/take`;
   }
 
   async function loadTake() {
@@ -1347,7 +1350,7 @@ RGB.Assembly = (function () {
       view.takeFbx.hidden = !written;
       if (written)
         view.takeFbx.href =
-          `${base(project)}/${encodeURIComponent(state.id)}/take.fbx`;
+          `${RGB.Api.projectPath(project)}/characters/${encodeURIComponent(state.id)}/take.fbx`;
     }
   }
 
@@ -1363,7 +1366,25 @@ RGB.Assembly = (function () {
   // The take is not assembled here. Retargeting is what playing the character does: the
   // viewport asks for the motion when the character is put on screen, builds it if the rig, the
   // map or the solver changed since it was written, and plays it. Assembling is editing the
-  // map; this panel only reads whatever take exists, for the pose preview and the download.
+  // map; this panel only reads whatever take exists, for the pose preview and the download —
+  // with one exception: the hand-alignment box is a retarget choice, so turning it re-asks for
+  // the take at once, and what is drawn below answers rather than promises.
+  async function rebuildTake() {
+    const project = currentProject();
+    if (!project || !state.id || !state.take) return;
+    const receipt = state.take.receipt || {};
+    try {
+      await RGB.Api.post(takeUrl(project, state.id), {
+        align_hands: state.alignHands,
+        fbx: Boolean(receipt.fbx),
+        root_motion: receipt.root_motion || "reference",
+      });
+    } catch (problem) {
+      state.status = RGB.Api.localize(problem);
+    }
+    await loadTake();
+    refresh();
+  }
 
   // -- presets ---------------------------------------------------------------
   // A card's picture: the rig, at card size. There is no mesh renderer here, so a card shows
@@ -1452,13 +1473,38 @@ RGB.Assembly = (function () {
     if (view.presetSave) view.presetSave.disabled = !state.id || !state.map;
   }
 
+  // Importing a name that is already in the library replaces it for every project,
+  // so the first press only says so and arms the button; the second one confirms.
+  // Both import entry points (a picked file, a preset card) share the state.
+  let replaceArmed = false;
+  function armReplace(button) {
+    replaceArmed = true;
+    if (button) {
+      button.classList.add("armed");
+      button.textContent = t("assembly.replaceConfirm");
+    }
+  }
+  function disarmReplace() {
+    replaceArmed = false;
+    if (view && view.importButton) {
+      view.importButton.classList.remove("armed");
+      view.importButton.textContent = t("assembly.import");
+    }
+    if (view && view.presetAdd) {
+      view.presetAdd.classList.remove("armed");
+      view.presetAdd.textContent = t("presets.add");
+    }
+  }
+
   async function addFromPreset(id) {
-    const project = currentProject();
-    if (!project || !id) return;
+    if (!id || !view || !view.presetAdd) return;
     state.status = t("presets.adding");
     refresh();
     try {
-      const answer = await RGB.Api.post(base(project), {preset: id});
+      const answer = await RGB.Api.post(base(),
+                                        replaceArmed ? {preset: id, replace: true}
+                                                     : {preset: id});
+      disarmReplace();
       state.id = answer.id;
       await loadList();
       await loadCharacter(answer.id);
@@ -1469,16 +1515,19 @@ RGB.Assembly = (function () {
       refresh();
     } catch (problem) {
       state.status = RGB.Api.localize(problem);
+      // The library already holds a character of that name: arming turns the next
+      // click into the replacement that touches every project.
+      if (problem && problem.status === 409 && !replaceArmed)
+        armReplace(view.presetAdd);
       refresh();
     }
   }
 
   async function removeCharacter() {
-    const project = currentProject();
-    if (!project || !state.id) return;
+    if (!state.id) return;
     const id = state.id;
     try {
-      await RGB.Api.del(`${base(project)}/${encodeURIComponent(id)}`);
+      await RGB.Api.del(`${base()}/${encodeURIComponent(id)}`);
       state.id = null;
       state.skeleton = null;
       state.map = null;
@@ -1505,11 +1554,9 @@ RGB.Assembly = (function () {
   }
 
   async function saveAsPreset() {
-    const project = currentProject();
-    if (!project || !state.id) return;
+    if (!state.id) return;
     try {
-      const saved = await RGB.Api.post("/api/presets",
-                                       {from_project: project, from_character: state.id});
+      const saved = await RGB.Api.post("/api/presets", {from_character: state.id});
       if (saved && saved.id) {
         const picture = await thumbnailBlob();
         if (picture) {
@@ -1533,10 +1580,8 @@ RGB.Assembly = (function () {
 
   // -- loading ---------------------------------------------------------------
   async function loadList() {
-    const project = currentProject();
-    if (!project) return;
     try {
-      const answer = await RGB.Api.get(base(project));
+      const answer = await RGB.Api.get(base());
       state.characters = answer.characters || [];
     } catch (problem) {
       state.characters = [];
@@ -1562,7 +1607,6 @@ RGB.Assembly = (function () {
   }
 
   async function loadCharacter(id) {
-    const project_ = currentProject();
     state.skeleton = null;
     state.map = null;
     state.mesh = null;
@@ -1573,8 +1617,8 @@ RGB.Assembly = (function () {
     state.status = "";
     try {
       const [skeleton, map] = await Promise.all([
-        RGB.Api.get(`${base(project_)}/${encodeURIComponent(id)}/skeleton`),
-        RGB.Api.get(`${base(project_)}/${encodeURIComponent(id)}/map`),
+        RGB.Api.get(`${base()}/${encodeURIComponent(id)}/skeleton`),
+        RGB.Api.get(`${base()}/${encodeURIComponent(id)}/map`),
       ]);
       state.skeleton = skeleton;
       // Row → bone lookups by name: the list highlights the bone a mapped slot holds.
@@ -1592,8 +1636,8 @@ RGB.Assembly = (function () {
     // character folder has no descriptor buffers and the panel simply draws sticks.
     try {
       const [document_, buffer] = await Promise.all([
-        RGB.Api.get(`${base(project_)}/${encodeURIComponent(id)}/rig.json`),
-        fetch(`${base(project_)}/${encodeURIComponent(id)}/rig.bin`)
+        RGB.Api.get(`${base()}/${encodeURIComponent(id)}/rig.json`),
+        fetch(`${base()}/${encodeURIComponent(id)}/rig.bin`)
           .then((reply) => (reply.ok ? reply.arrayBuffer() : null)),
       ]);
       state.mesh = buildMesh(document_, buffer);
@@ -1608,9 +1652,8 @@ RGB.Assembly = (function () {
   }
 
   async function importCharacter() {
-    const project = currentProject();
     const picked = view.file && view.file.files && view.file.files[0];
-    if (!project || !picked) return;
+    if (!picked) return;
     // The page never learns where the file lands on the server: it names the file it picked
     // and says how big it is, and the server answers whether that same file is already there
     // and whether a character was already assembled from it. Only then does anything travel.
@@ -1619,7 +1662,7 @@ RGB.Assembly = (function () {
     let found = null;
     try {
       found = await RGB.Api.get(
-        `${base(project)}/lookup?name=${encodeURIComponent(picked.name)}&size=${picked.size}`);
+        `${base()}/lookup?name=${encodeURIComponent(picked.name)}&size=${picked.size}`);
     } catch (problem) {
       state.status = RGB.Api.localize(problem);
       refresh();
@@ -1628,14 +1671,23 @@ RGB.Assembly = (function () {
     if (found && Array.isArray(found.characters) && found.characters.length) {
       const id = found.characters[0].id;
       state.status = t("assembly.alreadyImported", {id});
+      disarmReplace();
       await adoptCharacter(id);
+      return;
+    }
+    // The library already holds a character of that name: importing replaces it for
+    // every project, so the first press only says so and arms the button.
+    if (found && found.replaces && !replaceArmed) {
+      state.status = t("assembly.replaceWarning", {id: found.replaces});
+      if (view.status) view.status.textContent = state.status;
+      armReplace(view.importButton);
       return;
     }
     if (!found || !found.uploaded) {
       state.status = t("assembly.uploading", {name: picked.name});
       if (view.status) view.status.textContent = state.status;
       try {
-        await uploadCharacter(project, picked);
+        await uploadCharacter(picked);
       } catch (problem) {
         state.status = problem.message || String(problem);
         refresh();
@@ -1648,11 +1700,16 @@ RGB.Assembly = (function () {
     state.status = t("assembly.importing");
     if (view.status) view.status.textContent = state.status;
     try {
-      const answer = await RGB.Api.post(base(project), {name: picked.name});
+      const answer = await RGB.Api.post(base(),
+                                        replaceArmed ? {name: picked.name, replace: true}
+                                                     : {name: picked.name});
+      disarmReplace();
       state.status = t("assembly.imported", {bones: answer.bones});
       await adoptCharacter(answer.id);
     } catch (problem) {
       state.status = RGB.Api.localize(problem);
+      if (problem && problem.status === 409 && !replaceArmed)
+        armReplace(view.importButton);
       refresh();
     }
   }
@@ -1667,10 +1724,10 @@ RGB.Assembly = (function () {
     await loadCharacter(id);
   }
 
-  // Streams the chosen file to the server's upload folder. The answer names the file; the
+  // Streams the chosen file to the library's upload folder. The answer names the file; the
   // path it was written to stays on the server.
-  async function uploadCharacter(project, file) {
-    const target = `${base(project)}?name=${encodeURIComponent(file.name)}`;
+  async function uploadCharacter(file) {
+    const target = `${base()}?name=${encodeURIComponent(file.name)}`;
     const reply = await fetch(target, {method: "POST", body: file});
     if (!reply.ok) {
       const text = (await reply.text()).trim();
@@ -1686,11 +1743,10 @@ RGB.Assembly = (function () {
   }
 
   async function save(quiet) {
-    const project = currentProject();
-    if (!project || !state.id || !state.map) return false;
+    if (!state.id || !state.map) return false;
     try {
       const answer = await RGB.Api.post(
-        `${base(project)}/${encodeURIComponent(state.id)}/map`,
+        `${base()}/${encodeURIComponent(state.id)}/map`,
         {body: state.map.body, fingers: state.map.fingers});
       state.map = answer;
       state.dirty = false;
@@ -1706,10 +1762,9 @@ RGB.Assembly = (function () {
 
   // -- the panel -------------------------------------------------------------
   function open() {
-    if (!currentProject()) {
-      RGB.Shell.setStatus("message.noProject", "bad");
-      return;
-    }
+    // A library shared by every project opens with no project required; the take
+    // row says when a project is needed to build one.
+    disarmReplace();
     api = RGB.Shell.openDialog({
       titleKey: "dialog.assembly",
       render(body) {
@@ -1791,6 +1846,7 @@ RGB.Assembly = (function () {
         // below is the answer rather than a promise of one.
         alignBox.addEventListener("change", () => {
           state.alignHands = alignBox.checked;
+          rebuildTake();
         });
         // The root's travel is a choice the operator can see: the reference scales the path
         // by the leg-length ratio, `exact` copies the source's, `in-place` freezes it.
@@ -1829,8 +1885,8 @@ RGB.Assembly = (function () {
         characterGlb.addEventListener("click", async (event) => {
           event.preventDefault();
           if (!state.id) return;
-          const url = `${base(project)}/${encodeURIComponent(state.id)}/glb`;
-          const file = `${base(project)}/${encodeURIComponent(state.id)}/character.glb`;
+          const url = `${base()}/${encodeURIComponent(state.id)}/glb`;
+          const file = `${base()}/${encodeURIComponent(state.id)}/character.glb`;
           try {
             await RGB.Api.post(url, {});
           } catch (problem) {
@@ -2003,6 +2059,7 @@ RGB.Assembly = (function () {
         file.addEventListener("change", () => {
           const picked = file.files && file.files[0];
           fileName.textContent = picked ? picked.name : t("assembly.noFile");
+          disarmReplace();
         });
         bottom.append(file, fileName, importButton);
 
@@ -2081,7 +2138,7 @@ RGB.Assembly = (function () {
         body.appendChild(wrap);
 
         Object.assign(view, {canvas, arm, slots, status, choose, save: saveButton,
-                             file, fileName, align: alignBox, frame,
+                             file, fileName, importButton, align: alignBox, frame,
                              takeStatus, takeFbx, presets: presetChoose, presetAdd,
                              presetSave,
                              presetImage, presetDelete, removeButton,

@@ -174,7 +174,8 @@ VPN before exposing it.
 | `POST /api/projects/<id>/{open,copy,trim,workspace}` | workspace selection, project copy, take trimming, served workspace files |
 | `POST /api/projects/<id>/{person,take}` | follow a different actor; select or create a take |
 | `GET/POST /api/projects/<id>/{contacts,correction,hands,options}` | timeline contacts, correction settings, the HaMeR switch, FlowHMR options — each reads and writes the same resource |
-| `GET/POST/DELETE /api/projects/<id>/characters[/<name>…]` | upload a rig, list the project's characters, read and write a character's slot map, build its take, retire it |
+| `GET/POST /api/characters[/<name>…]` | the shared character library — import a rig, list it, read and write its slot map, build a GLB, retire it; every project uses the same copy |
+| `GET/POST /api/projects/<id>/characters/<name>/take` | retarget this project's motion onto a library character (its take lives in the project; `take.fbx` included) |
 | `POST /api/projects/<id>/{export,vmd,preview}` | BVH/FBX export; VMD motion (and morph keys); preview video encode |
 | `GET /api/projects/<id>/{log,people/<n>/thumbnail.png,blend.zip}` | run log, person stills, the portable Blender bundle |
 | `GET /api/jobs`, `POST /api/jobs`, `DELETE /api/jobs/<id>` | start a chain (optionally from a stage), poll, cancel |
@@ -289,7 +290,11 @@ collapsible console at the bottom.
   VRM/GLB/GLTF, or a `.zip` of
   the character's folder — a PMX points at its textures by a path beside the model,
   so a one-file upload cannot carry them and the archive is unpacked before the
-  import. The import runs inside Blender with the vendored MMD Tools add-on; it
+  import. Characters live in a library shared by every project (`characters/` at
+  the root, adopted from per-project folders by a one-time migration at start-up),
+  so a rig is imported, mapped and assembled once and every project then selects
+  and plays it without importing again; a re-import of the same name replaces it
+  for all projects and asks first. The import runs inside Blender with the vendored MMD Tools add-on; it
   reads the file's own unit record (a file can label itself centimetres and hold
   metre-sized numbers), normalises a character that arrives outside 5 cm..20 m to
   metres, measures bone lengths from the joints when a joint-only FBX hands every
@@ -304,9 +309,9 @@ collapsible console at the bottom.
   flat column — hips carry the spine and the legs, the spine carries the neck and
   the arms, hands have their own pages — fills in what geometry can prove and
   leaves the rest to the operator, who can click a bone, type its name or walk the
-  list in order. An edit is written back to the project quietly; a finished map
-  can be saved as a preset card (rig, slot map and a picture) and reused in
-  another project.
+  list in order. An edit is written back to the library quietly; a finished map
+  can be saved as a preset card (rig, slot map and a picture), so the character
+  can be added again after it is retired or re-imported on another machine.
 - Retarget: a take is built where it is watched — when the character is selected
   or played — and only when it is missing or stale. Fingers come from the hand a
   name claimed, not from the end of a chain that stops on twist bones; the ankle
@@ -675,7 +680,7 @@ The engine runs FlowHMR end to end and retargets a take onto an imported PMX,
 FBX or VRM/GLB rig. It exports BVH, FBX, a Blender project, a preview video, an
 MMD motion
 (VMD, with the camera and the expression track), a neutral pose archive (NPZ), a
-VRM Animation (VRMA) and a skinned glTF of the character (`POST .../characters/<name>/glb`,
+VRM Animation (VRMA) and a skinned glTF of the character (`POST /api/characters/<name>/glb`,
 with its materials and base-colour textures embedded). The workspace keeps the
 original controls for everything the native engine cannot serve in place,
 disabled, with a translated note:

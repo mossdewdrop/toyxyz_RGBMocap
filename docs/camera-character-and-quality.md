@@ -269,9 +269,12 @@ the UI or the mapping model.
 
 ### B.1 Data model
 
-Two files per character, one schema for presets.
+Two files per character, one schema for presets. Both live in the character
+library `<root>/characters/<char-id>/` — shared by every project since
+2026-12-05 (a start-up migration adopts per-project copies); a project keeps
+only its own take under `projects/<pid>/characters/<char-id>/`.
 
-`<project>/characters/<char-id>/rig.json` — produced by import, never edited by
+`<root>/characters/<char-id>/rig.json` — produced by import, never edited by
 the UI:
 
 ```json
@@ -292,7 +295,7 @@ enough; inverse-bind, weights, bone rest matrices) so JSON stays readable.
 Textures are copied or hard-linked under `textures/`, the way the bundle tool
 copies `video.mp4`.
 
-`<project>/characters/<char-id>/map.json` — the assembly, edited by the UI:
+`<root>/characters/<char-id>/map.json` — the assembly, edited by the UI:
 
 ```json
 {
@@ -367,7 +370,7 @@ The 52-joint Mixamo path becomes the special case `map = builtin_mixamo`, so
 | FBX on the user's rig | new `tools/rig_export` stage (Blender) or C++ node writer for a plain armature; prefer Blender, which already rebuilds the user's hierarchy | Optional skin (`mesh`), reference pose at frame −1, per-person placement preserved |
 | VMD on a user PMX | existing Blender MMD path (`mocap/retarget/vmd_export.py` semantics), 30 fps, CP932 names | IK/FK switch per B2 |
 | **VRMA** | `src/glb.{h,cpp}` + `src/vrma.{h,cpp}` | GLB with `VRMC_vrm_animation`: one node per VRM 1.0 humanoid bone (52 mapped from the take's 52 joints), a rotation channel per bone, translation from the hips, node offsets from the take's rest, specVersion 1.0. **Built 2026-12-02**: `tools/vrma_export.cpp`, gated by `check_vrma_cpp.py` — bone set (spelled per `io_scene_vrm`'s `HumanBoneName`), the VRM tree, unit quaternions equal to the prediction's own 6D rotations to 3e-8, hips equal to `trans`, and the rest offsets. `POST/GET /api/projects/<id>/vrma` reaches it with a receipt (`inputs.prediction`, stale on a re-decoded take), `motion.vrma` is served, and the dialog offers it as a format |
-| **Skinned GLB** | `src/glb.{h,cpp}` + `tools/character_glb.cpp` from `rig.bin` | glTF 2.0 `skins` (joints, inverseBindMatrices), POSITION/TEXCOORD_0/JOINTS_0/WEIGHTS_0, four influences per vertex, indices as UNSIGNED_INT, one wrapper node carrying Z-up → Y-up. **Built 2026-12-02**: measured on the 杏山カズサ import — 187 bones, 39,144 vertices, 68,058 triangles into a 2.58 MB file; `check_character_glb_cpp.py` holds the wrapper, the rest translations, the inverse binds against the rest chain (1.6e-08) and the weights. Materials and textures are not embedded yet (the importer lists them; the files sit in `characters/<id>/textures`), and the mesh is the rest pose — no animation.. **Wired 2026-12-02**: `POST /api/projects/<id>/characters/<name>/glb` writes `characters/<name>/character.glb` with a receipt (`inputs`: rig.json, rig.bin, the tool), `character.glb` is served from the character file list, and the assembly panel's button generates and downloads it; `check_vmd_character_cpp.py` exercises the route on a real PMX import (187 joints, 2.58 MB, served back).. **Materials 2026-12-02**: the importer now also records one material index per triangle (`mesh_<n>_materials`), so the export splits the mesh into one primitive per material, each with its own glTF material and base-colour texture; the images are embedded in the binary chunk (looked up in `characters/<id>/textures` first, then at the material's recorded source, and skipped when neither is readable). A rig imported before this change has no material index and comes out as one untextured primitive — re-import to get the split. Measured on the 杏山カズサ import: 13 materials, 4 embedded PNGs, 6.5 MB. |
+| **Skinned GLB** | `src/glb.{h,cpp}` + `tools/character_glb.cpp` from `rig.bin` | glTF 2.0 `skins` (joints, inverseBindMatrices), POSITION/TEXCOORD_0/JOINTS_0/WEIGHTS_0, four influences per vertex, indices as UNSIGNED_INT, one wrapper node carrying Z-up → Y-up. **Built 2026-12-02**: measured on the 杏山カズサ import — 187 bones, 39,144 vertices, 68,058 triangles into a 2.58 MB file; `check_character_glb_cpp.py` holds the wrapper, the rest translations, the inverse binds against the rest chain (1.6e-08) and the weights. Materials and textures are not embedded yet (the importer lists them; the files sit in `characters/<id>/textures`), and the mesh is the rest pose — no animation.. **Wired 2026-12-02**: `POST /api/characters/<name>/glb` writes `characters/<name>/character.glb` with a receipt (`inputs`: rig.json, rig.bin, the tool), `character.glb` is served from the character file list, and the assembly panel's button generates and downloads it; `check_vmd_character_cpp.py` exercises the route on a real PMX import (187 joints, 2.58 MB, served back).. **Materials 2026-12-02**: the importer now also records one material index per triangle (`mesh_<n>_materials`), so the export splits the mesh into one primitive per material, each with its own glTF material and base-colour texture; the images are embedded in the binary chunk (looked up in `characters/<id>/textures` first, then at the material's recorded source, and skipped when neither is readable). A rig imported before this change has no material index and comes out as one untextured primitive — re-import to get the split. Measured on the 杏山カズサ import: 13 materials, 4 embedded PNGs, 6.5 MB. |
 | **NPZ** | `artifacts::save_npz` | `poses (T,52,3)` axis-angle, `trans (T,3)`, `betas (1,16)`, `mocap_framerate 30`, `fps`; root-space, no character offsets. **Built 2026-12-02**: `tools/npz_export.cpp` writes it from the prediction the take is decoded from, `POST /api/projects/<id>/npz` reaches it with a receipt (`inputs.prediction`, so a re-decoded take marks the file stale), and the dialog offers it as a format |
 
 `glb_writer` is deliberately a *writer only* (JSON chunk + BIN chunk + accessor
@@ -406,12 +409,15 @@ Assignment is per person: `project.json → chars: {"person_0000": "<char-id>"}`
 persisted so the next take reuses the same character, and multi-person projects
 pick the person first.
 
-Endpoints, as built: `GET/POST /api/projects/<id>/characters` (a `preset` may replace the
-`source` path), `GET /api/projects/<id>/characters/<char-id>/skeleton`, `GET/POST
-/api/projects/<id>/characters/<char-id>/map`, `GET/POST
-/api/projects/<id>/characters/<char-id>/take` (and `take.bvh`), `GET/POST /api/presets`,
+Endpoints, as built (2026-12-05: the rig itself moved into a shared library, so its routes
+are global): `GET/POST /api/characters` (a `preset` may replace the
+`source` path), `GET /api/characters/<char-id>/skeleton`, `GET/POST
+/api/characters/<char-id>/map`, `GET/POST /api/characters/<char-id>/glb` (and
+`character.glb`), `DELETE /api/characters/<char-id>`; the take stays per project —
+`GET/POST /api/projects/<id>/characters/<char-id>/take` (and `take.bvh`) —
+and so do the MMD deliverable and the cards: `GET/POST /api/presets`,
 `GET/DELETE /api/presets/<preset-id>`, `GET/POST /api/presets/<preset-id>/thumbnail` (and
-`thumbnail.png`), and `GET/POST /api/projects/<id>/vmd` for the MMD deliverable.
+`thumbnail.png`), and `GET/POST /api/projects/<id>/vmd`.
 
 The thumbnail hangs on the *card* rather than on the character, which is the planning note this
 paragraph used to disagree with: a picture belongs to the reusable thing — the card keeps its one

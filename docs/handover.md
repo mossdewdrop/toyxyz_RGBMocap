@@ -284,12 +284,12 @@ cannot pass it vacuously.
 `retarget_rig --align-hands` existed and nothing called it: the app could import a character and
 edit its slot map, but never retargeted a take onto it, so B3's subject could not be looked at in
 the product at all. There is now `POST /api/projects/<id>/characters/<name>/take`, which retargets
-the project's delivered `motion.bvh` onto the character and writes `characters/<name>/take.bvh`
+the project's delivered `motion.bvh` onto the character and writes `projects/<id>/characters/<name>/take.bvh`
 (`take.fbx` on request) with a receipt naming the mode that produced it; `GET .../take` reads the
 receipt back and `GET .../take.bvh` serves the file. In the assembly panel that is one button and
 one checkbox — "Bake take" and "Align finger rest directions" — plus a frame slider, and the panel
-draws the character *posed* from the take instead of at rest, so turning the checkbox changes the
-picture immediately (it re-targets on change once a take exists).
+draws the character *posed* from the take instead of at rest, and the checkbox re-targets on change
+(it posts the take again and reloads the receipt), so turning it changes the picture immediately.
 
 Three things went right and one was wrong on the way:
 
@@ -896,7 +896,7 @@ noticed; they also ship in `dist/models`, so removing them is a packaging decisi
 VMD export exists (`vmd_export`, `check_vmd_export_cpp.py`) and is measured against the supplied
 PMX rig — see "VMD export exists" above for what is and is not established. Cards exist too:
 `presets/<id>/card.json` carries the source file, the kind and the assembled slot map;
-`POST .../characters {"preset": ...}` adds a character in one request; the assembly panel saves,
+`POST /api/characters {"preset": ...}` adds a character in one request; the assembly panel saves,
 adds and lists them; `check_character_presets_cpp.py` proves a card-added character retargets to
 the same bytes as one assembled by hand.
 
@@ -965,8 +965,10 @@ the checks that promise them.
 ## Environment facts worth knowing
 
 - **Nothing is deleted, it is retired.** `DELETE /api/projects/<id>` moves a project to
-  `projects/.trash/<id>-<stamp>` and `DELETE .../characters/<name>` moves a character to
-  `characters/.trash/<name>-<stamp>`, so a mis-click is recoverable. **Nothing prunes those
+  `projects/.trash/<id>-<stamp>` and `DELETE /api/characters/<name>` moves the character (the
+  library copy every project shares) to `characters/.trash/<name>-<stamp>`, and each project's
+  take folder for it to that project's own `characters/.trash` under the same stamp, so a
+  mis-click is recoverable. **Nothing prunes those
   folders** — they grow, and clearing them is a decision for whoever owns the projects. Every
   destructive action in the page asks twice (project, character, card) instead of once. The card's
   removal is driven by the assembly selftest (`removed=`), and project retirement by

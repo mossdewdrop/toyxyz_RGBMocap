@@ -848,12 +848,13 @@ fs::path project_folder(const fs::path& root, const std::string& ref) {
 // An uploaded character file, by name: the upload itself, or the model of that name inside a
 // zipped character folder the importer unpacked beside it. A zip is how one upload carries a PMX
 // and the textures beside it, so the model inside has to stay addressable by its own name.
-fs::path uploaded_model(const fs::path& folder, const std::string& name, std::error_code& code) {
-    const fs::path direct = folder / "characters" / ".incoming" / name;
+// Uploads land in the shared library's `.incoming`, so this takes the root, not a project.
+fs::path uploaded_model(const fs::path& root, const std::string& name, std::error_code& code) {
+    const fs::path direct = root / "characters" / ".incoming" / name;
     if (fs::is_regular_file(direct, code)) return direct;
     std::error_code walk;
     for (const auto& entry :
-         fs::recursive_directory_iterator(folder / "characters" / ".incoming", walk)) {
+         fs::recursive_directory_iterator(root / "characters" / ".incoming", walk)) {
         if (walk) break;
         if (!entry.is_regular_file(walk)) continue;
         if (entry.path().filename().generic_string() == name) return entry.path();
@@ -866,8 +867,9 @@ fs::path uploaded_model(const fs::path& folder, const std::string& name, std::er
 // (`source`, which for a zip is not a model at all). The export route, the VMD route and the
 // blend job all resolve a character this way, because an assembled character need not be an
 // upload — a folder on the server is a valid origin, and `.incoming` never sees it.
-fs::path character_model(const fs::path& folder, const std::string& id, std::string& error) {
-    const fs::path home = folder / "characters" / id;
+// characters live in the shared library, not per project, so these take the root.
+fs::path character_model(const fs::path& root, const std::string& id, std::string& error) {
+    const fs::path home = root / "characters" / id;
     std::error_code code;
     if (id.empty() || id.find('/') != std::string::npos ||
         id.find('\\') != std::string::npos || id.find("..") != std::string::npos ||
@@ -912,11 +914,11 @@ fs::path character_model(const fs::path& folder, const std::string& id, std::str
 // shape-key names against the ARKit vocabulary and the MMD aliases, compared side-aware —
 // a VRM ships ARKit's own names, a PMX Japanese morph names, and both count when they map
 // onto a channel. Zero is a face the stage has nothing to say to.
-int character_face_count(const fs::path& folder, const std::string& id) {
+int character_face_count(const fs::path& root, const std::string& id) {
     bool found = false;
     Value rig;
     std::string ignored;
-    if (!project::read_json((folder / "characters" / id / "rig.json").generic_string(), found,
+    if (!project::read_json((root / "characters" / id / "rig.json").generic_string(), found,
                             rig, ignored) ||
         !found || !rig.is_object())
         return 0;
@@ -940,6 +942,216 @@ int character_face_count(const fs::path& folder, const std::string& id) {
         }
     }
     return count;
+}
+
+// The character id a model's file name becomes: the stem with the bytes a path
+// cannot carry flattened to underscores. Import, lookup and the startup migration
+// all derive it this way, so the same file always lands in the same library folder.
+std::string character_id_for(const std::string& stem) {
+    std::string id;
+    id.reserve(stem.size());
+    for (char c : stem) {
+        const unsigned char b = static_cast<unsigned char>(c);
+        if (b < 0x20 || b == 0x7f || std::strchr("/\\:*?\"<>|", c) != nullptr)
+            id += '_';
+        else
+            id += c;
+    }
+    while (!id.empty() && (id.back() == '.' || id.back() == ' ')) id.pop_back();
+    return id;
+}
+
+// One-time adoption of per-project characters into the shared library. Characters
+// used to be imported into `projects/<pid>/characters/<id>/`; those folders hold the
+// rig, the map and the textures every project should share now, while the take
+// artifacts beside them stay per project. Same-volume renames keep file stats, so
+// take receipts stay valid; anything that fails (a file held open on Windows) is
+// logged and retried on the next start. Runs before the listener comes up, so no
+// request can race it.
+void share_library(const fs::path& root) {
+    std::error_code code;
+    const fs::path library = root / "characters";
+    const fs::path projects = root / "projects";
+    if (!fs::is_directory(projects, code)) return;
+    fs::create_directories(library / ".incoming", code);
+    fs::create_directories(library / ".trash", code);
+    code.clear();
+    for (const auto& project_entry : fs::directory_iterator(projects, code)) {
+        if (code) {
+            code.clear();
+            break;
+        }
+        if (!project_entry.is_directory(code)) {
+            code.clear();
+            continue;
+        }
+        const std::string pid = project_entry.path().filename().generic_string();
+        if (!pid.empty() && pid[0] == '.') continue;
+        const fs::path old_characters = project_entry.path() / "characters";
+        if (!fs::is_directory(old_characters, code)) {
+            code.clear();
+            continue;
+        }
+
+        // Loose uploads and the trash first: the path rewrites below need the new
+        // `.incoming` in place before any import.json is made to point at it.
+        for (const char* slot : {".incoming", ".trash"}) {
+            const fs::path from = old_characters / slot;
+            if (!fs::is_directory(from, code)) {
+                code.clear();
+                continue;
+            }
+            std::vector<fs::path> entries;
+            for (const auto& entry : fs::directory_iterator(from, code)) {
+                if (code) break;
+                entries.push_back(entry.path());
+            }
+            code.clear();
+            for (const fs::path& item : entries) {
+                const std::string name = item.filename().generic_string();
+                fs::path target = library / slot / name;
+                if (std::string(slot) == ".trash")
+                    target = library / ".trash" / (pid + "-" + name);
+                if (fs::exists(target, code)) {
+                    code.clear();
+                    continue;
+                }
+                fs::rename(item, target, code);
+                if (code) {
+                    log_line("character library: cannot move " + item.generic_string() + ": " +
+                             code.message());
+                    code.clear();
+                }
+            }
+        }
+
+        std::vector<fs::path> folders;
+        for (const auto& entry : fs::directory_iterator(old_characters, code)) {
+            if (code) break;
+            if (!entry.is_directory(code)) {
+                code.clear();
+                continue;
+            }
+            const std::string name = entry.path().filename().generic_string();
+            if (!name.empty() && name[0] == '.') continue;
+            folders.push_back(entry.path());
+        }
+        code.clear();
+        for (const fs::path& home : folders) {
+            const std::string id = home.filename().generic_string();
+            if (!fs::is_regular_file(home / "rig.json", code)) {
+                code.clear();
+                continue;
+            }
+            const fs::path into = library / id;
+            if (fs::is_regular_file(into / "rig.json", code)) {
+                code.clear();
+                log_line("character library: " + id + " is already in the library; the copy in "
+                         "project " + pid + " stays in place and is no longer read");
+                continue;
+            }
+            std::error_code make;
+            fs::create_directories(into, make);
+            make.clear();
+            bool moved = true;
+            for (const char* name :
+                 {"rig.json", "rig.bin", "map.json", "import.json", "character.glb", "glb.json"}) {
+                std::error_code one;
+                if (!fs::is_regular_file(home / name, one)) continue;
+                fs::rename(home / name, into / name, one);
+                if (one) {
+                    log_line("character library: cannot move " + (home / name).generic_string() +
+                             ": " + one.message());
+                    moved = false;
+                }
+            }
+            std::error_code tex;
+            if (fs::is_directory(home / "textures", tex)) {
+                std::error_code one;
+                fs::rename(home / "textures", into / "textures", one);
+                if (one) {
+                    log_line("character library: cannot move " +
+                             (home / "textures").generic_string() + ": " + one.message());
+                    moved = false;
+                }
+            }
+            tex.clear();
+            if (moved) log_line("character library: adopted " + id + " from project " + pid);
+        }
+
+        // Paths recorded before the adoption. Rewrite only where the file really sits
+        // now, so a character whose move failed keeps its old, still-correct record.
+        const std::string old_prefix = (old_characters / ".incoming").generic_string() + "/";
+        // Uploads were recorded the way they arrived: absolute, or root-relative with a
+        // leading "./". Try each spelling so a record dangles only when its file truly
+        // did not move.
+        const std::string rel_prefix = (fs::path("projects") / pid / "characters" / ".incoming")
+                                           .generic_string() +
+                                       "/";
+        const std::string dot_prefix = "./" + rel_prefix;
+        auto strip_prefix = [&](const std::string& text) -> std::string {
+            for (const std::string* prefix : {&old_prefix, &dot_prefix, &rel_prefix})
+                if (text.rfind(*prefix, 0) == 0) return text.substr(prefix->size());
+            return {};
+        };
+        auto rewrite = [&](const fs::path& file, const std::vector<const char*>& keys) {
+            bool found = false;
+            Value document;
+            std::string error;
+            if (!project::read_json(file.generic_string(), found, document, error) || !found ||
+                !document.is_object())
+                return;
+            bool changed = false;
+            for (const char* key : keys)
+                if (const Value* field = document.find(key))
+                    if (field->is_string()) {
+                        const std::string rest = strip_prefix(field->text());
+                        if (rest.empty()) continue;
+                        const fs::path moved = library / ".incoming" / rest;
+                        std::error_code probe;
+                        if (fs::is_regular_file(moved, probe)) {
+                            document.set(key, Value(moved.generic_string()));
+                            changed = true;
+                        }
+                    }
+            if (changed) project::atomic_json(file.generic_string(), document, error);
+        };
+        for (const fs::path& home : folders) {
+            const fs::path record = library / home.filename().generic_string() / "import.json";
+            if (fs::is_regular_file(record, code)) rewrite(record, {"source", "model"});
+            code.clear();
+        }
+        // project.json nests its upload paths under "export"; rewrite those in place.
+        const fs::path manifest = project_entry.path() / "project.json";
+        if (fs::is_regular_file(manifest, code)) {
+            bool found = false;
+            Value document;
+            std::string error;
+            if (project::read_json(manifest.generic_string(), found, document, error) && found &&
+                document.is_object()) {
+                bool changed = false;
+                if (const Value* exported = document.find("export"))
+                    if (exported->is_object()) {
+                        Value record = *exported;
+                        for (const char* key : {"pmx", "face_head"})
+                            if (const Value* field = record.find(key))
+                                if (field->is_string()) {
+                                    const std::string rest = strip_prefix(field->text());
+                                    if (rest.empty()) continue;
+                                    const fs::path moved = library / ".incoming" / rest;
+                                    std::error_code probe;
+                                    if (fs::is_regular_file(moved, probe)) {
+                                        record.set(key, Value(moved.generic_string()));
+                                        changed = true;
+                                    }
+                                }
+                        if (changed) document.set("export", std::move(record));
+                    }
+                if (changed) project::atomic_json(manifest.generic_string(), document, error);
+            }
+            code.clear();
+        }
+    }
 }
 
 // What a stage read and the settings it ran with. Equal fingerprints mean the
@@ -2842,7 +3054,8 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                     blend_face =
                         !blend_settings.face_head.empty() ||
                         (blend_settings.mmd && !blend_settings.character.empty() &&
-                         character_face_count(project, blend_settings.character) > 0);
+                         character_face_count(fs::path(root_text),
+                                              blend_settings.character) > 0);
             }
             if (ok && (start == "face" ||
                        (face_wanted && (start == "people" || start == "flowhmr")) ||
@@ -3169,7 +3382,8 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 }
                 if (ok && (!settings.face_head.empty() ||
                            (character_body &&
-                            character_face_count(project, settings.character) > 0))) {
+                            character_face_count(fs::path(root_text),
+                                                 settings.character) > 0))) {
                     // The scene builder keys expressions from the face stage's parameter track;
                     // with neither head nor a face-able character there is nothing to key, but
                     // with either the track has to be there.
@@ -3188,11 +3402,13 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 }
                 if (settings.mesh && !character_body) arguments.push_back("--mesh");
                 if (character_body) {
-                    arguments.insert(arguments.end(),
-                                     {"--character", settings.pmx,
-                                      "--character-dir",
-                                      (project / "characters" / settings.character).generic_string(),
-                                      "--character-name", settings.character});
+                    arguments.insert(
+                        arguments.end(),
+                        {"--character", settings.pmx,
+                         "--character-dir",
+                         (fs::path(root_text) / "characters" / settings.character)
+                             .generic_string(),
+                         "--character-name", settings.character});
                 }
                 // The bundle's body goes through the same export the deliverable does, so it
                 // follows the same origin setting; without it the body and the take's placed
@@ -3611,48 +3827,55 @@ Response route(const fs::path& root, const std::string& method,
         if (running != nullptr) platform::terminate(running, false);
         return json_response(job_json(job, true));
     }
+    // `DELETE /api/characters/<id>` retires one library character. The library is shared
+    // by every project, so the rig goes to the library's `.trash`, and every project's
+    // take artifacts for it to that project's own `.trash`.
+    if (method == "DELETE" && path.rfind("/api/characters/", 0) == 0) {
+        const std::string id = path.substr(std::strlen("/api/characters/"));
+        const auto one_component = [](const std::string& text) {
+            return !text.empty() && text != "." && text != ".." &&
+                   text.find('/') == std::string::npos &&
+                   text.find('\\') == std::string::npos;
+        };
+        if (!one_component(id)) return error_response(403, "forbidden path");
+        std::error_code code;
+        const fs::path home = root / "characters" / id;
+        if (!fs::is_regular_file(home / "rig.json", code))
+            return error_response(404, "no such character");
+        // Retired, not unlinked: a character holds somebody's slot map and every
+        // project's baked take for it.
+        const fs::path trash = root / "characters" / ".trash";
+        fs::create_directories(trash, code);
+        const std::string stamp = std::to_string(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        const fs::path moved = trash / (id + "-" + stamp);
+        fs::rename(home, moved, code);
+        if (code) return error_response(500, "cannot retire the character");
+        log_line("character retired: " + id);
+        std::error_code walk;
+        for (const auto& project_entry : fs::directory_iterator(root / "projects", walk)) {
+            if (walk) break;
+            if (!project_entry.is_directory(walk)) continue;
+            const fs::path one = project_entry.path() / "characters" / id;
+            if (!fs::is_directory(one, walk)) continue;
+            const fs::path take_trash = project_entry.path() / "characters" / ".trash";
+            std::error_code make;
+            fs::create_directories(take_trash, make);
+            std::error_code take_code;
+            fs::rename(one, take_trash / (id + "-" + stamp), take_code);
+            if (take_code)
+                log_line("character take artifacts could not be retired: " +
+                         one.generic_string());
+        }
+        Value body = Value::object();
+        body.set("removed", Value(id));
+        body.set("trash", Value(moved.generic_string()));
+        return json_response(std::move(body));
+    }
     // `DELETE /api/projects/<id>` retires a project; it is moved into `.trash`
     // rather than destroyed, and a running job blocks it.
-    // `DELETE /api/projects/<id>/characters/<name>` retires one character. It is matched before
-    // the project route below, which reads everything after `/api/projects/` as an id and would
-    // refuse any path with a separator in it.
-    if (method == "DELETE" && path.rfind("/api/projects/", 0) == 0) {
-        const std::string marker = "/characters/";
-        const size_t at = path.find(marker, 14);
-        if (at != std::string::npos) {
-            const std::string id = path.substr(14, at - 14);
-            const std::string name = path.substr(at + marker.size());
-            const auto one_component = [](const std::string& text) {
-                return !text.empty() && text != "." && text != ".." &&
-                       text.find('/') == std::string::npos &&
-                       text.find('\\') == std::string::npos;
-            };
-            if (!one_component(id) || !one_component(name))
-                return error_response(403, "forbidden path");
-            const fs::path folder = project_folder(root, id);
-            if (folder.empty()) return error_response(403, "forbidden path");
-            std::error_code code;
-            const fs::path one = folder / "characters" / name;
-            if (!fs::is_regular_file(one / "rig.json", code))
-                return error_response(404, "no such character");
-            // Retired, not unlinked: the project route already does this, and a character holds
-            // somebody's slot map and a baked take.
-            const fs::path trash = folder / "characters" / ".trash";
-            fs::create_directories(trash, code);
-            const std::string stamp = std::to_string(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
-            const fs::path moved = trash / (name + "-" + stamp);
-            fs::rename(one, moved, code);
-            if (code) return error_response(500, "cannot retire the character");
-            log_line("character retired: " + name);
-            Value body = Value::object();
-            body.set("removed", Value(name));
-            body.set("trash", Value(moved.generic_string()));
-            return json_response(std::move(body));
-        }
-    }
     if (method == "DELETE" && path.rfind("/api/projects/", 0) == 0) {
         const std::string id = path.substr(14);
         if (id.empty() || id.find("..") != std::string::npos || id.find('/') != std::string::npos ||
@@ -3682,20 +3905,17 @@ Response route(const fs::path& root, const std::string& method,
         body.set("trash", Value((trash / (id + "-" + stamp)).generic_string()));
         return json_response(std::move(body));
     }
-    // -- imported characters -------------------------------------------------
-    // A project keeps rigs under `characters/<name>/`: the descriptor the import
-    // stage published plus, once the operator has assembled it, `map.json`. The page
-    // lists them, reads a slot map (saved, or inferred on demand) and saves an edited
-    // one. Nothing here starts Blender or touches the reconstruction.
-    if (path.rfind("/api/projects/", 0) == 0 && path.find("/characters") != std::string::npos) {
-        const std::string remainder = path.substr(14);
-        const size_t marker_at = remainder.find("/characters");
-        const fs::path folder = project_folder(root, remainder.substr(0, marker_at));
-        if (folder.empty()) return error_response(403, "forbidden path");
-        const fs::path characters = folder / "characters";
+    // -- the character library ------------------------------------------------
+    // The library lives at `<root>/characters/` and is shared by every project: the
+    // descriptor the import stage published plus, once the operator has assembled it,
+    // `map.json`. The page lists characters, reads a slot map (saved, or inferred on
+    // demand) and saves an edited one. Nothing here starts Blender or touches the
+    // reconstruction; the per-project take routes live in their own block below.
+    if (path.rfind("/api/characters", 0) == 0 && (path.size() == 15 || path[15] == '/')) {
+        const fs::path characters = root / "characters";
         std::string error;
         std::error_code code;
-        std::string tail = remainder.substr(marker_at + std::strlen("/characters"));
+        std::string tail = path.substr(15);
 
         // Apply one slot group: every key has to be a slot name and every value a
         // bone of this rig (or null). `strict` is what a save uses; a saved map
@@ -3789,21 +4009,39 @@ Response route(const fs::path& root, const std::string& method,
                 const fs::path source(source_text);
                 if (!fs::is_regular_file(source, code))
                     return error_response(400, "no such file on the server: " + source_text);
-                std::string id = preset.empty() ? source.stem().generic_string() : preset;
+                std::string id = preset.empty() ? character_id_for(source.stem().generic_string())
+                                                : preset;
                 // The name is the operator's, and on an MMD character it is Japanese:
                 // replacing every byte of UTF-8 with '_' turned "式マーちゃん" into a row
-                // of underscores. Only what a path cannot hold is replaced.
-                for (char& letter : id) {
-                    const unsigned char unit = static_cast<unsigned char>(letter);
-                    if (unit < 0x20 || unit == 0x7f ||
-                        std::strchr("/\\:*?\"<>|", letter) != nullptr)
-                        letter = '_';
-                }
-                while (!id.empty() && (id.back() == '.' || id.back() == ' ')) id.pop_back();
+                // of underscores. `character_id_for` replaces only what a path cannot hold.
                 if (id.empty()) return error_response(400, "the file name gives no character id");
+                // The library is shared, so importing a name that is already there replaces
+                // the character for every project — including each project's slot map. Ask
+                // first (`replace: true` is the page's confirmation), and when the operator
+                // did confirm, keep their map: bones whose names survive the re-import keep
+                // the operator's binding, the rest fall back to the inference.
+                bool replace = false;
+                if (const Value* asked = request.find("replace"))
+                    if (asked->is_bool()) replace = asked->boolean();
+                const bool replacing = fs::is_regular_file(characters / id / "rig.json", code);
+                code.clear();
+                if (replacing && !replace)
+                    return error_response(
+                        409, "a character named " + id +
+                                 " is already in the library; importing again replaces it for "
+                                 "every project");
+                Value kept_map;
+                bool has_kept_map = false;
+                if (replacing && !has_preset_map) {
+                    bool stored = false;
+                    if (project::read_json((characters / id / "map.json").generic_string(), stored,
+                                           kept_map, error) &&
+                        stored && kept_map.is_object())
+                        has_kept_map = true;
+                }
                 fs::create_directories(characters, code);
                 if (code) return error_response(500, "cannot create the characters folder");
-                const fs::path log = folder / "log" / "rig_import.log";
+                const fs::path log = root / "log" / "rig_import.log";
                 fs::create_directories(log.parent_path(), code);
                 void* process = nullptr;
                 const std::vector<std::string> arguments{
@@ -3858,7 +4096,7 @@ Response route(const fs::path& root, const std::string& method,
                             origin.set("kind", *kind);
                         if (const Value* model_file = descriptor.find("source_file")) {
                             origin.set("model_name", *model_file);
-                            origin.set("model", Value(uploaded_model(folder, model_file->text(),
+                            origin.set("model", Value(uploaded_model(root, model_file->text(),
                                                                      code).generic_string()));
                         }
                     }
@@ -3890,6 +4128,18 @@ Response route(const fs::path& root, const std::string& method,
                     if (!why.empty())
                         return error_response(400, "the preset does not fit this rig: " + why);
                 }
+                if (has_kept_map) {
+                    // The operator's own map, leniently: a bone that survived the re-import
+                    // under the same name keeps its binding, one that did not falls back to
+                    // what the inference guessed. Strict would brick the library on any rename.
+                    std::string ignored;
+                    if (const Value* group = kept_map.find("body"))
+                        apply_group(imported, *group, map.body, rig_map::kBodyNames, false,
+                                    ignored);
+                    if (const Value* group = kept_map.find("fingers"))
+                        apply_group(imported, *group, map.fingers, rig_map::kFingerNames, false,
+                                    ignored);
+                }
                 if (!project::atomic_json(
                         (characters / id / "map.json").generic_string(),
                         rig_map::document(map, (characters / id).generic_string()), error))
@@ -3898,16 +4148,23 @@ Response route(const fs::path& root, const std::string& method,
                 answer.set("id", Value(id));
                 answer.set("bones", Value(static_cast<int64_t>(imported.bones.size())));
                 answer.set("height", Value(imported.height));
-                answer.set("mapped", Value(has_preset_map));
+                answer.set("mapped", Value(has_preset_map || has_kept_map));
                 return json_response(std::move(answer));
             }
             if (method != "GET") return error_response(405, "GET or POST");
             std::vector<fs::path> found;
-            if (fs::is_directory(characters, code))
-                for (const auto& entry : fs::directory_iterator(characters, code))
-                    if (!code && entry.is_directory(code) &&
-                        fs::is_regular_file(entry.path() / "rig.json", code))
+            if (fs::is_directory(characters, code)) {
+                // A fresh error_code per probe: `.incoming` and `.trash` sit beside the
+                // characters and have no rig.json, and a probe that failed must not mute
+                // the rest of the walk.
+                for (const auto& entry : fs::directory_iterator(characters, code)) {
+                    std::error_code probe;
+                    if (entry.is_directory(probe) &&
+                        fs::is_regular_file(entry.path() / "rig.json", probe))
                         found.push_back(entry.path());
+                }
+            }
+            code.clear();
             std::sort(found.begin(), found.end());
             Value list = Value::array();
             for (const fs::path& one : found) {
@@ -3969,6 +4226,19 @@ Response route(const fs::path& root, const std::string& method,
                            static_cast<long long>(fs::file_size(stored, code)) == size;
             }
             answer.set("uploaded", Value(uploaded));
+            // The id this file's name would become, when a character of that id is already
+            // in the library: the page confirms with the operator before uploading, so the
+            // upload cannot clobber `.incoming/<name>` (which the old import.json points at)
+            // until they have agreed to the replacement.
+            std::string replacement;
+            if (!wanted.empty() && fs::path(wanted).filename().generic_string() == wanted) {
+                const std::string candidate = character_id_for(fs::path(wanted).stem().generic_string());
+                std::error_code probe;
+                if (!candidate.empty() &&
+                    fs::is_regular_file(characters / candidate / "rig.json", probe))
+                    replacement = candidate;
+            }
+            answer.set("replaces", Value(replacement));
             Value built = Value::array();
             std::error_code walk;
             if (!wanted.empty())
@@ -4059,7 +4329,7 @@ Response route(const fs::path& root, const std::string& method,
                 // How many expressions the dialog can promise: the shape keys this rig shows
                 // against the ARKit/MMD vocabulary. Zero means the model carries no face the
                 // mapping can drive, and the dialog says so instead of promising one.
-                item.set("faces", Value(int64_t{character_face_count(folder, id)}));
+                item.set("faces", Value(int64_t{character_face_count(root, id)}));
                 list.push(std::move(item));
             }
             Value answer = Value::object();
@@ -4100,261 +4370,6 @@ Response route(const fs::path& root, const std::string& method,
             document.set("bones", std::move(list));
             return json_response(std::move(document));
         }
-        // The character's own take: the delivered motion retargeted onto this rig, for whoever
-        // wants to look at or hand off the character rather than the measurement skeleton.
-        // `align_hands` is the one choice that visibly changes how the hands land, so the
-        // request carries it and the receipt records which one produced the file on disk — a
-        // receipt that did not would make the toggle look ignored.
-        if (tail.size() > 5 && tail.compare(tail.size() - 5, 5, "/take") == 0) {
-            tail.resize(tail.size() - 5);
-            if (tail.size() < 2 || tail[0] != '/')
-                return error_response(404, "unknown character route");
-            const std::string id = tail.substr(1);
-            if (id.empty() || id == "." || id == ".." ||
-                fs::path(id).filename().generic_string() != id)
-                return error_response(403, "forbidden path");
-            const fs::path one = characters / id;
-            if (!fs::is_regular_file(one / "rig.json", code))
-                return error_response(404, "no such character");
-            const fs::path receipt_path = one / "take.json";
-            if (method == "GET") {
-                bool stored = false;
-                Value receipt;
-                if (!project::read_json(receipt_path.generic_string(), stored, receipt, error) ||
-                    !stored || !receipt.is_object())
-                    return error_response(404, "no take yet");
-                receipt.set("exists", Value(fs::is_regular_file(one / "take.bvh", code)));
-                // Stale means an input no longer matches what the file was built from: the map
-                // was edited, the motion re-exported, or the rig re-imported. Saying so is the
-                // difference between a receipt and a claim.
-                bool stale = false;
-                if (const Value* inputs = receipt.find("inputs")) {
-                    if (inputs->is_object()) {
-                        for (const auto& entry : inputs->members()) {
-                            fs::path where;
-                            if (entry.first == "motion") where = folder / "motion.bvh";
-                            else if (entry.first == "map") where = one / "map.json";
-                            else if (entry.first == "rig") where = one / "rig.json";
-                            // The solver itself: a rebuilt retargeter answers differently, so
-                            // every take it wrote is stale until it runs again.
-                            else if (entry.first == "tool")
-                                where = root / "engine" / platform::exe("retarget_rig");
-                            // The stances the foot lock was solved against.
-                            else if (entry.first == "contacts") where = contact_plan_path(folder);
-                            else continue;
-                            project::Stat stat;
-                            if (!project::file_stat(where.generic_string(), stat)) {
-                                stale = true;
-                                continue;
-                            }
-                            const auto& items = entry.second.items();
-                            if (items.size() != 2 || !items[0].is_integer() ||
-                                !items[1].is_number() ||
-                                items[0].integer64() != stat.size ||
-                                items[1].number() != stat.modified)
-                                stale = true;
-                        }
-                    }
-                }
-                receipt.set("stale", Value(stale));
-                // The character foot lock is a project setting: a take built under the
-                // other answer is not the take the operator now asks for.
-                const Value* foot_lock = receipt.find("foot_lock");
-                if (foot_lock != nullptr && foot_lock->is_bool()) {
-                    CorrectionSettings settings;
-                    std::string ignore;
-                    if (effective_correction(folder, settings, ignore) &&
-                        settings.character_foot_lock != foot_lock->boolean())
-                        receipt.set("stale", Value(true));
-                }
-                return json_response(std::move(receipt));
-            }
-            if (method != "POST") return error_response(405, "GET or POST");
-            const fs::path source = folder / "motion.bvh";
-            if (!fs::is_regular_file(source, code))
-                return error_response(400, "no delivered motion at " + source.generic_string());
-            Value request;
-            std::string parse_error;
-            if (!Value::parse(body, request, parse_error) || !request.is_object())
-                return error_response(400, "invalid json");
-            // The hand chain is rest-aligned by default; without it a rig whose hand rest
-            // pose differs from the source's comes out 60 degrees off (measured on Dedue).
-            bool align_hands = true;
-            bool fbx = false;
-            // How the root travels: the original's scaled path by default, the source's own
-            // translation for a take meant to line up with it, or no horizontal travel at all.
-            std::string root_motion = "reference";
-            // The character foot lock: asked for here, or else the project's setting under
-            // the correction panel, which is where the operator keeps it.
-            bool foot_lock = false;
-            bool foot_lock_asked = false;
-            for (const auto& member : request.members()) {
-                if (member.first == "root_motion") {
-                    if (!member.second.is_string())
-                        return error_response(400, "root_motion must be a string");
-                    root_motion = member.second.text();
-                    if (root_motion != "reference" && root_motion != "exact" &&
-                        root_motion != "in-place")
-                        return error_response(
-                            400, "root_motion takes reference, exact or in-place");
-                    continue;
-                }
-                if (member.first == "foot_lock") {
-                    if (!member.second.is_bool())
-                        return error_response(400, "foot_lock must be true or false");
-                    foot_lock = member.second.boolean();
-                    foot_lock_asked = true;
-                    continue;
-                }
-                if (member.first != "align_hands" && member.first != "fbx")
-                    return error_response(400, "unknown option " + member.first);
-                if (!member.second.is_bool())
-                    return error_response(400, member.first + " must be true or false");
-                (member.first == "align_hands" ? align_hands : fbx) = member.second.boolean();
-            }
-            CorrectionSettings correction_settings;
-            std::string settings_error;
-            if (!effective_correction(folder, correction_settings, settings_error))
-                return error_response(500, settings_error);
-            if (!foot_lock_asked) foot_lock = correction_settings.character_foot_lock;
-            // A frozen root keeps the body over its own feet, so a planted foot travels with
-            // it by construction; there is nothing a world lock could hold it to.
-            if (foot_lock && root_motion == "in-place")
-                return error_response(400, "foot_lock needs a travelling root; root_motion "
-                                           "in-place freezes the feet with the body");
-            // The lock reads the correction's stances: timing, and the floor the anchors
-            // are measured from. A rest frame in front of the motion stays as it is.
-            fs::path contacts;
-            double source_floor = 0.0;
-            bool has_source_floor = false;
-            bool prefix_frame = false;
-            if (foot_lock) {
-                contacts = contact_plan_path(folder);
-                if (contacts.empty())
-                    return error_response(409, "foot_lock needs the correction's stances: "
-                                               "apply the correction first");
-                Value report;
-                bool reported = false;
-                if (project::read_json((folder / "corrected_initial_correction.json").generic_string(),
-                                       reported, report, error) &&
-                    reported) {
-                    if (const Value* value = report.find("floor"))
-                        if (value->is_number()) {
-                            source_floor = value->number();
-                            has_source_floor = true;
-                        }
-                }
-                Value state;
-                bool found = false;
-                if (project::read_json((folder / "project.json").generic_string(), found, state, error) &&
-                    found) {
-                    if (const Value* exported = state.find("export"))
-                        if (const Value* tpose = exported->find("tpose"))
-                            prefix_frame = tpose->boolean();
-                }
-            }
-            // A character nobody assembled still has the inferred map the panel opens on;
-            // writing it out is what keeps the two from disagreeing.
-            const fs::path map_path = one / "map.json";
-            if (!fs::is_regular_file(map_path, code)) {
-                rig_map::Rig rig;
-                if (!rig_map::load(one.generic_string(), rig, error))
-                    return error_response(500, error);
-                if (!project::atomic_json(map_path.generic_string(),
-                                          rig_map::document(rig_map::infer(rig),
-                                                            one.generic_string()),
-                                          error))
-                    return error_response(500, error);
-            }
-            const fs::path take = one / "take.bvh";
-            std::vector<std::string> arguments{"--source", source.generic_string(),
-                                               "--rig", one.generic_string(),
-                                               "--map", map_path.generic_string(),
-                                               "--out", take.generic_string()};
-            arguments.push_back(align_hands ? "--align-hands" : "--no-align-hands");
-            if (root_motion != "reference")
-                arguments.insert(arguments.end(), {"--root-motion", root_motion});
-            if (foot_lock) {
-                arguments.push_back("--foot-lock");
-                arguments.insert(arguments.end(), {"--contacts", contacts.generic_string()});
-                if (has_source_floor)
-                    arguments.insert(arguments.end(), {"--source-floor", std::to_string(source_floor)});
-                if (prefix_frame) arguments.insert(arguments.end(), {"--prefix-frames", "1"});
-            }
-            if (fbx)
-                arguments.insert(arguments.end(),
-                                 {"--out-fbx", (one / "take.fbx").generic_string()});
-            const fs::path log = folder / "log" / "retarget_rig.log";
-            fs::create_directories(log.parent_path(), code);
-            void* process = nullptr;
-            if (!spawn_logged((root / "engine" / platform::exe("retarget_rig")).generic_string(),
-                              arguments, log, false, process, error))
-                return error_response(500, error);
-            platform::wait(process, -1);
-            const int status = platform::exit_code(process);
-            platform::close_handle(process);
-            if (status != 0)
-                return error_response(500, "the retarget failed; see " + log.generic_string());
-            // The character's own surface, baked beside the take so the viewport streams it a
-            // frame at a time like the body's. A bake that fails leaves the take usable and
-            // the viewer falls back to skinning in the page, so it is not an error here.
-            {
-                const fs::path mesh_tool =
-                    root / "engine" / platform::exe("export_character_mesh");
-                if (fs::is_regular_file(mesh_tool, code)) {
-                    std::vector<std::string> mesh_arguments = {"--rig", one.generic_string()};
-                    const fs::path mesh_log = folder / "log" / "export_character_mesh.log";
-                    void* mesh_process = nullptr;
-                    std::string mesh_error;
-                    if (spawn_logged(mesh_tool.generic_string(), mesh_arguments, mesh_log,
-                                     false, mesh_process, mesh_error)) {
-                        platform::wait(mesh_process, -1);
-                        platform::close_handle(mesh_process);
-                    } else {
-                        log_line("character mesh skipped: " + mesh_error);
-                    }
-                }
-            }
-            Value receipt = Value::object();
-            receipt.set("align_hands", Value(align_hands));
-            receipt.set("root_motion", Value(root_motion));
-            receipt.set("fbx", Value(fbx));
-            receipt.set("foot_lock", Value(foot_lock));
-            Value written = Value::array();
-            project::Stat stat;
-            if (project::file_stat(take.generic_string(), stat)) {
-                written.push(Value(stat.size));
-                written.push(Value(stat.modified));
-            }
-            receipt.set("take_stat", std::move(written));
-            {
-                // What this take was made from: the delivered motion, the slot map and the rig.
-                // A map edited afterwards makes every number in the file unanswered by the
-                // character it claims to show.
-                Value inputs = Value::object();
-                for (const auto& entry : {std::pair<const char*, fs::path>{
-                                              "motion", source},
-                                          {"map", map_path},
-                                          {"rig", one / "rig.json"},
-                                          {"tool", root / "engine" /
-                                                       platform::exe("retarget_rig")},
-                                          {"contacts", foot_lock ? contacts : fs::path{}}}) {
-                    if (entry.second.empty()) continue;
-                    project::Stat stat;
-                    Value kept = Value::array();
-                    if (project::file_stat(entry.second.generic_string(), stat)) {
-                        kept.push(Value(stat.size));
-                        kept.push(Value(stat.modified));
-                    }
-                    inputs.set(entry.first, std::move(kept));
-                }
-                receipt.set("inputs", std::move(inputs));
-            }
-            if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
-                return error_response(500, error);
-            receipt.set("exists", Value(true));
-            return json_response(std::move(receipt));
-        }
 
         // The character as a skinned glTF: the mesh the importer baked, bound to the rig, in
         // Y-up. Written on request rather than cached — it is a rewrite of rig.bin, and a
@@ -4372,7 +4387,7 @@ Response route(const fs::path& root, const std::string& method,
                 return error_response(404, "no such character");
             if (method != "POST") return error_response(405, "POST");
             const fs::path out = one / "character.glb";
-            const fs::path log = folder / "log" / "character_glb.log";
+            const fs::path log = root / "log" / "character_glb.log";
             fs::create_directories(log.parent_path(), code);
             std::vector<std::string> arguments{"--rig", one.generic_string(),
                                                "--out", out.generic_string()};
@@ -4414,34 +4429,19 @@ Response route(const fs::path& root, const std::string& method,
             return json_response(std::move(receipt));
         }
 
-        // The take as a file: the panel draws the BVH with its own reader, and the FBX is for
-        // handing the character to a DCC. Both are what the take route writes. `rig.json` and
-        // `rig.bin` are the descriptor and its buffers, served so the assembly panel can draw
-        // the character's own mesh under the bones instead of only the sticks.
+        // The character's files: `rig.json` and `rig.bin` are the descriptor and its
+        // buffers, served so the assembly panel can draw the character's own mesh
+        // under the bones instead of only the sticks. The take artifacts are served
+        // from their project folders by the block below.
         struct ServedCharacter {
             const char* suffix;
             const char* file;
             const char* type;
         };
         for (const ServedCharacter served :
-             {ServedCharacter{"/take.bvh", "take.bvh", "application/octet-stream"},
-              ServedCharacter{"/take.fbx", "take.fbx", "application/octet-stream"},
-              ServedCharacter{"/rig.json", "rig.json", "application/json; charset=utf-8"},
+             {ServedCharacter{"/rig.json", "rig.json", "application/json; charset=utf-8"},
               ServedCharacter{"/rig.bin", "rig.bin", "application/octet-stream"},
-              ServedCharacter{"/character.glb", "character.glb", "model/gltf-binary"},
-              // The character's own surface, baked beside its take: the viewer streams it a
-              // frame at a time with byte ranges, the way it does the body's vertices.
-              ServedCharacter{"/char_mesh.json", "char_mesh.json",
-                              "application/json; charset=utf-8"},
-              ServedCharacter{"/char_vertices.f32", "char_vertices.f32",
-                              "application/octet-stream"},
-              // The surface's texture coordinates and per-triangle material, so the preview can
-              // texture the baked mesh instead of only shading it.
-              ServedCharacter{"/char_uv.f32", "char_uv.f32", "application/octet-stream"},
-              ServedCharacter{"/char_material.u32", "char_material.u32",
-                              "application/octet-stream"},
-              ServedCharacter{"/char_faces.u32", "char_faces.u32",
-                              "application/octet-stream"}}) {
+              ServedCharacter{"/character.glb", "character.glb", "model/gltf-binary"}}) {
             const std::string suffix(served.suffix);
             if (tail.size() <= suffix.size() ||
                 tail.compare(tail.size() - suffix.size(), suffix.size(), suffix) != 0)
@@ -4535,6 +4535,327 @@ Response route(const fs::path& root, const std::string& method,
         Value document = rig_map::document(map, one.generic_string());
         if (!project::atomic_json(map_path, document, error)) return error_response(500, error);
         return json_response(std::move(document));
+    }
+
+    // -- one project's take of a library character ----------------------------
+    // `/api/projects/<pid>/characters/<cid>/…` is what a project holds about a
+    // library character: the delivered motion retargeted onto the shared rig (the
+    // take) and the mesh baked beside it. The rig, the slot map and the textures
+    // live in the library, shared by every project; the take is built from this
+    // project's motion and this project's settings, so it stays here.
+    if (path.rfind("/api/projects/", 0) == 0) {
+        const size_t at_characters = path.find("/characters", 14);
+        if (at_characters != std::string::npos) {
+            const std::string pid = path.substr(14, at_characters - 14);
+            std::string error;
+            std::error_code code;
+            const auto one_component = [](const std::string& text) {
+                return !text.empty() && text != "." && text != ".." &&
+                       text.find('/') == std::string::npos &&
+                       text.find('\\') == std::string::npos;
+            };
+            if (!one_component(pid)) return error_response(403, "forbidden path");
+            const fs::path folder = project_folder(root, pid);
+            if (folder.empty()) return error_response(403, "forbidden path");
+            const std::string tail = path.substr(at_characters + std::strlen("/characters"));
+            if (tail.size() < 2 || tail[0] != '/')
+                return error_response(404, "unknown character route");
+            const size_t slash = tail.find('/', 1);
+            const std::string id =
+                slash == std::string::npos ? tail.substr(1) : tail.substr(1, slash - 1);
+            if (!one_component(id)) return error_response(403, "forbidden path");
+            const std::string suffix =
+                slash == std::string::npos ? std::string() : tail.substr(slash);
+            const fs::path home = root / "characters" / id;
+            const fs::path one = folder / "characters" / id;
+            if (!fs::is_regular_file(home / "rig.json", code))
+                return error_response(404, "no such character");
+            // The character's own take: the delivered motion retargeted onto this rig, for whoever
+            // wants to look at or hand off the character rather than the measurement skeleton.
+            // `align_hands` is the one choice that visibly changes how the hands land, so the
+            // request carries it and the receipt records which one produced the file on disk — a
+            // receipt that did not would make the toggle look ignored.
+            if (suffix == "/take") {
+                const fs::path receipt_path = one / "take.json";
+                if (method == "GET") {
+                    bool stored = false;
+                    Value receipt;
+                    if (!project::read_json(receipt_path.generic_string(), stored, receipt,
+                                            error) ||
+                        !stored || !receipt.is_object())
+                        return error_response(404, "no take yet");
+                    receipt.set("exists", Value(fs::is_regular_file(one / "take.bvh", code)));
+                    // Stale means an input no longer matches what the file was built from: the map
+                    // was edited, the motion re-exported, or the rig re-imported. Saying so is the
+                    // difference between a receipt and a claim.
+                    bool stale = false;
+                    if (const Value* inputs = receipt.find("inputs")) {
+                        if (inputs->is_object()) {
+                            for (const auto& entry : inputs->members()) {
+                                fs::path where;
+                                if (entry.first == "motion") where = folder / "motion.bvh";
+                                else if (entry.first == "map") where = home / "map.json";
+                                else if (entry.first == "rig") where = home / "rig.json";
+                                // The solver itself: a rebuilt retargeter answers differently, so
+                                // every take it wrote is stale until it runs again.
+                                else if (entry.first == "tool")
+                                    where = root / "engine" / platform::exe("retarget_rig");
+                                // The stances the foot lock was solved against.
+                                else if (entry.first == "contacts") where = contact_plan_path(folder);
+                                else continue;
+                                project::Stat stat;
+                                if (!project::file_stat(where.generic_string(), stat)) {
+                                    stale = true;
+                                    continue;
+                                }
+                                const auto& items = entry.second.items();
+                                if (items.size() != 2 || !items[0].is_integer() ||
+                                    !items[1].is_number() ||
+                                    items[0].integer64() != stat.size ||
+                                    items[1].number() != stat.modified)
+                                    stale = true;
+                            }
+                        }
+                    }
+                    receipt.set("stale", Value(stale));
+                    // The character foot lock is a project setting: a take built under the
+                    // other answer is not the take the operator now asks for.
+                    const Value* foot_lock = receipt.find("foot_lock");
+                    if (foot_lock != nullptr && foot_lock->is_bool()) {
+                        CorrectionSettings settings;
+                        std::string ignore;
+                        if (effective_correction(folder, settings, ignore) &&
+                            settings.character_foot_lock != foot_lock->boolean())
+                            receipt.set("stale", Value(true));
+                    }
+                    return json_response(std::move(receipt));
+                }
+                if (method != "POST") return error_response(405, "GET or POST");
+                const fs::path source = folder / "motion.bvh";
+                if (!fs::is_regular_file(source, code))
+                    return error_response(400, "no delivered motion at " + source.generic_string());
+                Value request;
+                std::string parse_error;
+                if (!Value::parse(body, request, parse_error) || !request.is_object())
+                    return error_response(400, "invalid json");
+                // The hand chain is rest-aligned by default; without it a rig whose hand rest
+                // pose differs from the source's comes out 60 degrees off (measured on Dedue).
+                bool align_hands = true;
+                bool fbx = false;
+                // How the root travels: the original's scaled path by default, the source's own
+                // translation for a take meant to line up with it, or no horizontal travel at all.
+                std::string root_motion = "reference";
+                // The character foot lock: asked for here, or else the project's setting under
+                // the correction panel, which is where the operator keeps it.
+                bool foot_lock = false;
+                bool foot_lock_asked = false;
+                for (const auto& member : request.members()) {
+                    if (member.first == "root_motion") {
+                        if (!member.second.is_string())
+                            return error_response(400, "root_motion must be a string");
+                        root_motion = member.second.text();
+                        if (root_motion != "reference" && root_motion != "exact" &&
+                            root_motion != "in-place")
+                            return error_response(
+                                400, "root_motion takes reference, exact or in-place");
+                        continue;
+                    }
+                    if (member.first == "foot_lock") {
+                        if (!member.second.is_bool())
+                            return error_response(400, "foot_lock must be true or false");
+                        foot_lock = member.second.boolean();
+                        foot_lock_asked = true;
+                        continue;
+                    }
+                    if (member.first != "align_hands" && member.first != "fbx")
+                        return error_response(400, "unknown option " + member.first);
+                    if (!member.second.is_bool())
+                        return error_response(400, member.first + " must be true or false");
+                    (member.first == "align_hands" ? align_hands : fbx) = member.second.boolean();
+                }
+                CorrectionSettings correction_settings;
+                std::string settings_error;
+                if (!effective_correction(folder, correction_settings, settings_error))
+                    return error_response(500, settings_error);
+                if (!foot_lock_asked) foot_lock = correction_settings.character_foot_lock;
+                // A frozen root keeps the body over its own feet, so a planted foot travels with
+                // it by construction; there is nothing a world lock could hold it to.
+                if (foot_lock && root_motion == "in-place")
+                    return error_response(400, "foot_lock needs a travelling root; root_motion "
+                                               "in-place freezes the feet with the body");
+                // The lock reads the correction's stances: timing, and the floor the anchors
+                // are measured from. A rest frame in front of the motion stays as it is.
+                fs::path contacts;
+                double source_floor = 0.0;
+                bool has_source_floor = false;
+                bool prefix_frame = false;
+                if (foot_lock) {
+                    contacts = contact_plan_path(folder);
+                    if (contacts.empty())
+                        return error_response(409, "foot_lock needs the correction's stances: "
+                                                   "apply the correction first");
+                    Value report;
+                    bool reported = false;
+                    if (project::read_json(
+                            (folder / "corrected_initial_correction.json").generic_string(),
+                            reported, report, error) &&
+                        reported) {
+                        if (const Value* value = report.find("floor"))
+                            if (value->is_number()) {
+                                source_floor = value->number();
+                                has_source_floor = true;
+                            }
+                    }
+                    Value state;
+                    bool found = false;
+                    if (project::read_json((folder / "project.json").generic_string(), found,
+                                           state, error) &&
+                        found) {
+                        if (const Value* exported = state.find("export"))
+                            if (const Value* tpose = exported->find("tpose"))
+                                prefix_frame = tpose->boolean();
+                    }
+                }
+                // A character nobody assembled still has the inferred map the panel opens on;
+                // writing it out is what keeps the two from disagreeing. The map is the
+                // library's, so the inference lands there, not beside the take.
+                const fs::path map_path = home / "map.json";
+                if (!fs::is_regular_file(map_path, code)) {
+                    rig_map::Rig rig;
+                    if (!rig_map::load(home.generic_string(), rig, error))
+                        return error_response(500, error);
+                    if (!project::atomic_json(map_path.generic_string(),
+                                              rig_map::document(rig_map::infer(rig),
+                                                                home.generic_string()),
+                                              error))
+                        return error_response(500, error);
+                }
+                fs::create_directories(one, code);
+                if (code) return error_response(500, "cannot create the character's take folder");
+                const fs::path take = one / "take.bvh";
+                std::vector<std::string> arguments{"--source", source.generic_string(),
+                                                   "--rig", home.generic_string(),
+                                                   "--map", map_path.generic_string(),
+                                                   "--out", take.generic_string()};
+                arguments.push_back(align_hands ? "--align-hands" : "--no-align-hands");
+                if (root_motion != "reference")
+                    arguments.insert(arguments.end(), {"--root-motion", root_motion});
+                if (foot_lock) {
+                    arguments.push_back("--foot-lock");
+                    arguments.insert(arguments.end(), {"--contacts", contacts.generic_string()});
+                    if (has_source_floor)
+                        arguments.insert(arguments.end(),
+                                         {"--source-floor", std::to_string(source_floor)});
+                    if (prefix_frame) arguments.insert(arguments.end(), {"--prefix-frames", "1"});
+                }
+                if (fbx)
+                    arguments.insert(arguments.end(),
+                                     {"--out-fbx", (one / "take.fbx").generic_string()});
+                const fs::path log = folder / "log" / "retarget_rig.log";
+                fs::create_directories(log.parent_path(), code);
+                void* process = nullptr;
+                if (!spawn_logged((root / "engine" / platform::exe("retarget_rig")).generic_string(),
+                                  arguments, log, false, process, error))
+                    return error_response(500, error);
+                platform::wait(process, -1);
+                const int status = platform::exit_code(process);
+                platform::close_handle(process);
+                if (status != 0)
+                    return error_response(500, "the retarget failed; see " + log.generic_string());
+                // The character's own surface, baked beside the take so the viewport streams it a
+                // frame at a time like the body's. A bake that fails leaves the take usable and
+                // the viewer falls back to skinning in the page, so it is not an error here.
+                {
+                    const fs::path mesh_tool =
+                        root / "engine" / platform::exe("export_character_mesh");
+                    if (fs::is_regular_file(mesh_tool, code)) {
+                        std::vector<std::string> mesh_arguments{
+                            "--rig", home.generic_string(),
+                            "--take", take.generic_string(),
+                            "--out", one.generic_string()};
+                        const fs::path mesh_log = folder / "log" / "export_character_mesh.log";
+                        void* mesh_process = nullptr;
+                        std::string mesh_error;
+                        if (spawn_logged(mesh_tool.generic_string(), mesh_arguments, mesh_log,
+                                         false, mesh_process, mesh_error)) {
+                            platform::wait(mesh_process, -1);
+                            platform::close_handle(mesh_process);
+                        } else {
+                            log_line("character mesh skipped: " + mesh_error);
+                        }
+                    }
+                }
+                Value receipt = Value::object();
+                receipt.set("align_hands", Value(align_hands));
+                receipt.set("root_motion", Value(root_motion));
+                receipt.set("fbx", Value(fbx));
+                receipt.set("foot_lock", Value(foot_lock));
+                Value written = Value::array();
+                project::Stat stat;
+                if (project::file_stat(take.generic_string(), stat)) {
+                    written.push(Value(stat.size));
+                    written.push(Value(stat.modified));
+                }
+                receipt.set("take_stat", std::move(written));
+                {
+                    // What this take was made from: the delivered motion, the slot map and the rig.
+                    // A map edited afterwards makes every number in the file unanswered by the
+                    // character it claims to show.
+                    Value inputs = Value::object();
+                    for (const auto& entry : {std::pair<const char*, fs::path>{
+                                                  "motion", source},
+                                              {"map", map_path},
+                                              {"rig", home / "rig.json"},
+                                              {"tool", root / "engine" /
+                                                           platform::exe("retarget_rig")},
+                                              {"contacts", foot_lock ? contacts : fs::path{}}}) {
+                        if (entry.second.empty()) continue;
+                        project::Stat stat;
+                        Value kept = Value::array();
+                        if (project::file_stat(entry.second.generic_string(), stat)) {
+                            kept.push(Value(stat.size));
+                            kept.push(Value(stat.modified));
+                        }
+                        inputs.set(entry.first, std::move(kept));
+                    }
+                    receipt.set("inputs", std::move(inputs));
+                }
+                if (!project::atomic_json(receipt_path.generic_string(), receipt, error))
+                    return error_response(500, error);
+                receipt.set("exists", Value(true));
+                return json_response(std::move(receipt));
+            }
+            // The take as a file: the panel draws the BVH with its own reader, the FBX is
+            // for handing the character to a DCC, and the `char_*` files are the surface
+            // the bake wrote beside the take.
+            struct ServedTake {
+                const char* suffix;
+                const char* file;
+                const char* type;
+            };
+            for (const ServedTake served :
+                 {ServedTake{"/take.bvh", "take.bvh", "application/octet-stream"},
+                  ServedTake{"/take.fbx", "take.fbx", "application/octet-stream"},
+                  ServedTake{"/char_mesh.json", "char_mesh.json",
+                             "application/json; charset=utf-8"},
+                  ServedTake{"/char_vertices.f32", "char_vertices.f32",
+                             "application/octet-stream"},
+                  // The surface's texture coordinates and per-triangle material, so the preview can
+                  // texture the baked mesh instead of only shading it.
+                  ServedTake{"/char_uv.f32", "char_uv.f32", "application/octet-stream"},
+                  ServedTake{"/char_material.u32", "char_material.u32",
+                             "application/octet-stream"},
+                  ServedTake{"/char_faces.u32", "char_faces.u32",
+                             "application/octet-stream"}}) {
+                const std::string wanted(served.suffix);
+                if (suffix != wanted) continue;
+                const fs::path file = one / served.file;
+                if (!fs::is_regular_file(file, code))
+                    return error_response(404, "no " + std::string(served.file) + " yet");
+                return file_response(file, served.type, asked);
+            }
+            return error_response(404, "unknown character route");
+        }
     }
     // `POST /api/projects/<id>/person` switches which actor the chain follows.
     const std::string take_suffix_probe = "/take";
@@ -4877,7 +5198,7 @@ Response route(const fs::path& root, const std::string& method,
                 // when it came from a server-side path and never entered `.incoming`.
                 std::string model_error;
                 const fs::path resolved =
-                    character_model(folder, character->text(), model_error);
+                    character_model(root, character->text(), model_error);
                 if (resolved.empty()) return error_response(400, model_error);
                 record.set("pmx", Value(resolved.generic_string()));
                 record.set("pmx_name", Value(resolved.filename().generic_string()));
@@ -4892,7 +5213,7 @@ Response route(const fs::path& root, const std::string& method,
                     record.set("face_head", Value(""));
                     record.set("face_head_name", Value(""));
                 } else {
-                    const fs::path head_path = uploaded_model(folder, wanted, code);
+                    const fs::path head_path = uploaded_model(root, wanted, code);
                     if (head_path.empty())
                         return error_response(400, "that head is not uploaded yet: " + wanted);
                     record.set("face_head", Value(head_path.generic_string()));
@@ -4907,7 +5228,7 @@ Response route(const fs::path& root, const std::string& method,
                 const std::string wanted = model->text();
                 if (fs::path(wanted).filename().generic_string() != wanted)
                     return error_response(400, "model must be a file name");
-                const fs::path pmx_path = uploaded_model(folder, wanted, code);
+                const fs::path pmx_path = uploaded_model(root, wanted, code);
                 if (pmx_path.empty())
                     return error_response(400, "that model is not uploaded yet: " + wanted);
                 record.set("pmx", Value(pmx_path.generic_string()));
@@ -4915,8 +5236,10 @@ Response route(const fs::path& root, const std::string& method,
                 // Which assembled character came from this file: its rig.json and map.json are
                 // what retargets the take onto the model.
                 std::string owner;
-                for (const auto& entry : fs::directory_iterator(folder / "characters", code)) {
-                    if (code || !entry.is_directory(code)) continue;
+                for (const auto& entry : fs::directory_iterator(root / "characters", code)) {
+                    std::error_code probe;
+                    if (!entry.is_directory(probe))
+                        continue;
                     Value origin;
                     bool stored = false;
                     if (!project::read_json((entry.path() / "import.json").generic_string(),
@@ -4934,6 +5257,7 @@ Response route(const fs::path& root, const std::string& method,
                     if (came_from == wanted)
                         owner = entry.path().filename().generic_string();
                 }
+                code.clear();
                 if (owner.empty())
                     return error_response(400, "that model has not been assembled: " + wanted);
                 record.set("character", Value(owner));
@@ -5884,7 +6208,7 @@ Response route(const fs::path& root, const std::string& method,
         const std::string uploaded = named->text();
         if (fs::path(uploaded).filename().generic_string() != uploaded)
             return error_response(400, "vrm must be a file name");
-        const fs::path head = uploaded_model(folder, uploaded, code);
+        const fs::path head = uploaded_model(root, uploaded, code);
         if (head.empty())
             return error_response(400, "that head is not uploaded yet: " + uploaded);
         double scale = 0.063;
@@ -6302,7 +6626,7 @@ Response route(const fs::path& root, const std::string& method,
         if (!model_name.empty()) {
             if (fs::path(model_name).filename().generic_string() != model_name)
                 return error_response(400, "model must be a file name");
-            const fs::path resolved = uploaded_model(folder, model_name, code);
+            const fs::path resolved = uploaded_model(root, model_name, code);
             if (resolved.empty())
                 return error_response(400, "that model is not uploaded yet: " + model_name);
             pmx_text = resolved.generic_string();
@@ -6313,7 +6637,7 @@ Response route(const fs::path& root, const std::string& method,
         // is what an assembled character has when it came from a server-side path.
         if (pmx_text.empty() && !character_id.empty()) {
             std::string model_error;
-            const fs::path resolved = character_model(folder, character_id, model_error);
+            const fs::path resolved = character_model(root, character_id, model_error);
             if (resolved.empty()) return error_response(400, model_error);
             pmx_text = resolved.generic_string();
             if (fs::path(pmx_text).extension() != ".pmx")
@@ -6627,14 +6951,10 @@ Response route(const fs::path& root, const std::string& method,
                 std::string id;
                 Value map;
                 bool has_map = false;
-                const Value* project_id = request.find("from_project");
                 const Value* character = request.find("from_character");
-                if (project_id != nullptr && character != nullptr && project_id->is_string() &&
-                    character->is_string()) {
+                if (character != nullptr && character->is_string()) {
                     if (!safe(character->text())) return error_response(403, "forbidden path");
-                    const fs::path folder = project_folder(root, project_id->text());
-                    if (folder.empty()) return error_response(403, "forbidden path");
-                    const fs::path one = folder / "characters" / character->text();
+                    const fs::path one = root / "characters" / character->text();
                     rig_map::Rig rig;
                     if (!rig_map::load(one.generic_string(), rig, error))
                         return error_response(400, error);
@@ -6668,8 +6988,7 @@ Response route(const fs::path& root, const std::string& method,
                     const Value* from = request.find("source");
                     if (from == nullptr || !from->is_string())
                         return error_response(400,
-                                              "source, or from_project and from_character, is "
-                                              "required");
+                                              "source, or from_character, is required");
                     source = from->text();
                     if (const Value* given = request.find("map"))
                         if (given->is_object()) {
@@ -7155,7 +7474,7 @@ void stream_body(SOCKET client, const Stream& stream) {
 }
 
 // A character file chosen in the page's file picker: a browser cannot hand the import stage a path
-// on this machine, so the bytes are streamed into the project's `characters/.incoming/` and the
+// on this machine, so the bytes are streamed into the library's `characters/.incoming/` and the
 // import then runs on that path like any other source. Same shape as `upload_clip` — stream,
 // never buffer, and drain the socket on every refusal so the page can read the answer.
 Response upload_character(const fs::path& root, const std::string& target, SOCKET client,
@@ -7175,15 +7494,10 @@ Response upload_character(const fs::path& root, const std::string& target, SOCKE
     if (content_length > (512ull << 20)) return refuse(413, "the character file is too large");
     const std::string marker = "/characters?";
     const size_t at = target.find(marker);
-    if (target.rfind("/api/projects/", 0) != 0 || at == std::string::npos)
+    if (target.rfind("/api/characters", 0) != 0 || at == std::string::npos)
         return refuse(400, "not a character upload");
-    const fs::path folder = project_folder(root, target.substr(14, at - 14));
-    if (folder.empty()) return refuse(403, "forbidden path");
-    std::error_code code;
-    if (!fs::is_regular_file(folder / "project.json", code))
-        return refuse(404, "no such project");
     const size_t query = target.find("name=");
-    // `at` is the `/characters?` marker, so a `name=` before it belongs to the project id.
+    // `at` is the `/characters?` marker, so a `name=` before it belongs to some other query.
     if (query == std::string::npos || query < at) return refuse(400, "name is missing");
     const size_t begin = query + 5;
     const size_t end = target.find('&', begin);
@@ -7202,7 +7516,8 @@ Response upload_character(const fs::path& root, const std::string& target, SOCKE
         allowed = allowed || extension == candidate;
     if (!allowed)
         return refuse(400, "choose an .fbx, .pmx, .vrm, .glb, .gltf, .blend or .zip file");
-    const fs::path incoming = folder / "characters" / ".incoming" / safe;
+    const fs::path incoming = root / "characters" / ".incoming" / safe;
+    std::error_code code;
     fs::create_directories(incoming.parent_path(), code);
     if (code) return refuse(500, "cannot create the upload folder");
     std::ofstream stream(incoming, std::ios::binary | std::ios::trunc);
@@ -7269,10 +7584,10 @@ void handle_client(SOCKET client, const fs::path& root) {
             const std::string head =
                 split == std::string::npos ? std::string() : request.substr(split + 4);
             response = upload_clip(root, target, client, head, content_length);
-        } else if (method == "POST" && target.rfind("/api/projects/", 0) == 0 &&
-                   target.find("/characters?") != std::string::npos) {
-            // `POST /api/projects/<id>/characters?name=<file>` is the page's file picker: the
-            // bytes stream to `characters/.incoming/` and the JSON import then names that path.
+        } else if (method == "POST" && target.rfind("/api/characters?", 0) == 0) {
+            // `POST /api/characters?name=<file>` is the page's file picker: the
+            // bytes stream to the library's `characters/.incoming/` and the JSON
+            // import then names that path.
             const std::string head =
                 split == std::string::npos ? std::string() : request.substr(split + 4);
             response = upload_character(root, target, client, head, content_length);
@@ -7478,6 +7793,9 @@ int main(int argc, char** argv) {
         log_line("env: " + env_error);
     else if (!env_path.empty())
         log_line("env=" + env_path);
+    // Per-project characters move into the shared library before anything can
+    // request one; idempotent, and failures are logged and retried next start.
+    share_library(root);
     // The API has no authentication, so where it listens is a deployment decision and
     // anything outside loopback has to be allowed explicitly.
     std::string listen_address = dotenv::text("MOCAP_LISTEN", "127.0.0.1");
