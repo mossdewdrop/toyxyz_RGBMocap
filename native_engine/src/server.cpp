@@ -4622,6 +4622,25 @@ Response route(const fs::path& root, const std::string& method,
                             }
                         }
                     }
+                    // A bake that wrote its metadata but lost the vertex file it names
+                    // cannot serve the viewport: the page would fall back to skinning in
+                    // the browser, which draws no textures and anchors by joints, not
+                    // soles. Calling such a take stale is what makes the next play
+                    // rebuild the bake beside the motion.
+                    const fs::path mesh_record = one / "char_mesh.json";
+                    if (fs::is_regular_file(mesh_record, code)) {
+                        Value mesh;
+                        bool parsed = false;
+                        std::string mesh_error;
+                        if (project::read_json(mesh_record.generic_string(), parsed, mesh,
+                                               mesh_error) &&
+                            parsed && mesh.is_object()) {
+                            const Value* vertices = mesh.find("vertices");
+                            if (vertices == nullptr || !vertices->is_string() ||
+                                !fs::is_regular_file(one / vertices->text(), code))
+                                stale = true;
+                        }
+                    }
                     receipt.set("stale", Value(stale));
                     // The character foot lock is a project setting: a take built under the
                     // other answer is not the take the operator now asks for.
@@ -4636,6 +4655,11 @@ Response route(const fs::path& root, const std::string& method,
                     return json_response(std::move(receipt));
                 }
                 if (method != "POST") return error_response(405, "GET or POST");
+                // Every connection runs on its own thread, and two builds of one take must
+                // not overlap: the retarget and the bake replace files beside the take, and
+                // a racing pair can leave the bake missing with no take.json to say why.
+                static std::mutex take_build_mutex;
+                std::lock_guard<std::mutex> take_build_lock(take_build_mutex);
                 const fs::path source = folder / "motion.bvh";
                 if (!fs::is_regular_file(source, code))
                     return error_response(400, "no delivered motion at " + source.generic_string());

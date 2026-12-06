@@ -361,13 +361,15 @@
   async function buildCharacterTake(id) {
     shell.setStatus("viewport.buildingTake", "", {name: id});
     try {
-      await api.post(
+      // The POST answers with the receipt it wrote, take_stat included: the rebuilt
+      // files must be fetched under the new stat, or the browser serves its cached
+      // copy of the previous take over the fresh one.
+      return await api.post(
         `${api.projectPath(state.projectId)}/characters/${encodeURIComponent(id)}/take`,
         {align_hands: true, fbx: true});
-      return true;
     } catch (problem) {
       shell.setStatus("message.error", "bad", {message: problem.message || String(problem)});
-      return false;
+      return null;
     }
   }
 
@@ -386,11 +388,14 @@
     try {
       // The animation the viewport plays is built here, on first selection and again whenever
       // what it was made from has changed — never in the assembly panel, which only edits the map.
-      const receipt = await characterTakeReceipt(id);
-      if (takeMissing(receipt) && !(await buildCharacterTake(id))) {
-        state.renderer.setCharacter(null);
-        if (hideLabel) hideLabel.hidden = true;
-        return;
+      let receipt = await characterTakeReceipt(id);
+      if (takeMissing(receipt)) {
+        receipt = await buildCharacterTake(id);
+        if (!receipt) {
+          state.renderer.setCharacter(null);
+          if (hideLabel) hideLabel.hidden = true;
+          return;
+        }
       }
       // The take was just rebuilt, or the browser remembers the previous one: the stat the
       // receipt keeps becomes the cache key, so a rebuilt take and its bake can never be
@@ -1333,9 +1338,10 @@
       shell.setStatus("footer.jobFailed", "bad", {message: message || state_});
     }
     await refreshProject();
-    // A job that rewrote the motion leaves the on-screen character's take answering the old
-    // one: its pose would drift from the body until the next play. Rebuild it now.
-    if (state_ === "finished") refreshStaleCharacter();
+    // The motion a finished job rewrote makes the on-screen character's take stale.
+    // reloadMotion re-opens the project, and re-selecting the worn character is what
+    // rebuilds a stale take — firing a second build here raced it and could leave the
+    // bake gone, so the rebuild is left to that one path.
     if (options && options.then) options.then(state_);
     else if (state_ === "finished") reloadMotion();
   }

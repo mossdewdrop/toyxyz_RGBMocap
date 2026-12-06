@@ -318,8 +318,16 @@ bool write_bytes(const std::string& path, const void* data, size_t size, std::st
         }
     }
     std::error_code code;
-    std::filesystem::remove(path, code);
     std::filesystem::rename(temporary, path, code);
+    if (code) {
+        // Windows rename refuses an existing target; POSIX replaces atomically. The
+        // old file is dropped only once the replacement bytes are already on disk,
+        // so a failed replace never takes the good file down with it.
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        code.clear();
+        std::filesystem::rename(temporary, path, code);
+    }
     if (code) {
         error = "cannot replace " + path;
         return false;
