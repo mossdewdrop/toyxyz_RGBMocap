@@ -203,7 +203,8 @@ truncated file.
 The page is one project per window, laid out like the desktop original: a File/Help
 menu bar, the **Movie Clip** panel (source video with tracking overlays and the
 People strip), the **3D Viewport** (bone overlay, character takes, face overlay,
-view presets, floor/correction floor/motion path/lock/name/follow toggles), the
+view presets, floor/correction floor/motion path/lock/name/follow and
+texture-display toggles), the
 **Rig Assembly** view (a character's skeleton in an orthographic front view, its
 slots and presets), the **Timeline** (frame ruler, video row with trim grips,
 motion row and four contact rows) and the right sidebar (model, FlowHMR settings,
@@ -290,7 +291,10 @@ collapsible console at the bottom.
   VRM/GLB/GLTF, or a `.zip` of
   the character's folder — a PMX points at its textures by a path beside the model,
   so a one-file upload cannot carry them and the archive is unpacked before the
-  import. Characters live in a library shared by every project (`characters/` at
+  import; the unpacker judges the archive's name code page over the whole member
+  set (Japanese MMD packs write cp932, Chinese repacks cp936), and a texture the
+  page cannot decode — a PMX's `.tga` — is re-encoded as png on the way out.
+  Characters live in a library shared by every project (`characters/` at
   the root, adopted from per-project folders by a one-time migration at start-up),
   so a rig is imported, mapped and assembled once and every project then selects
   and plays it without importing again; a re-import of the same name replaces it
@@ -720,7 +724,12 @@ archives, face rigs, the character's planted feet locked after the retarget — 
 face head delivered with the main blend export, characters assembled from
 VRM/GLB beside PMX/FBX, a non-T rest levelled to a true T-pose before anything
 binds it, and the retarget's mirror, rest-yaw and slot-map fixes the VRM rigs
-exposed.
+exposed. **The shared library round** (2026-12-05..07): the characters moved into
+one library every project reads and writes — adopted from per-project folders by
+a start-up migration, replaced on a confirmed re-import with the operator's map
+kept, retired together with every project's take — beside a texture-display
+toggle in the viewport, repacked-archive names and textures that survive the
+unpack, and the take-build races that a page and a poll could start removed.
 
 What remains — per-layer SAM paging for cards under 5.3 GiB, a worker pool for
 stalled downloads, and the
