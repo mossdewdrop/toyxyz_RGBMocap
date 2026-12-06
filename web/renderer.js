@@ -123,7 +123,9 @@ RGB.StageRenderer = function (canvas, options) {
       vec3 n = normalize(vNormal);
       float key = max(0.0, dot(n, normalize(vec3(-0.4, 0.8, -0.6))));
       float fill = max(0.0, dot(n, normalize(vec3(0.6, 0.3, 0.7))));
-      vec4 tex = texture2D(uTexture, vUv);
+      // ImageBitmap uploads ignore UNPACK_FLIP_Y_WEBGL, so the rig's bottom-origin uvs sample
+    // the image top-down unless the flip happens here.
+    vec4 tex = texture2D(uTexture, vec2(vUv.x, 1.0 - vUv.y));
       vec3 shaded = tex.rgb * uTint * (0.55 + 0.50 * key + 0.20 * fill);
       gl_FragColor = vec4(shaded, 1.0);
     }`;
@@ -205,13 +207,12 @@ RGB.StageRenderer = function (canvas, options) {
   }
 
   // A decoded image the page handed over, as a texture. The page owns the decoding (it has
-  // `createImageBitmap`); the renderer owns the GL object.
+  // `createImageBitmap`); the renderer owns the GL object. ImageBitmap uploads ignore
+  // UNPACK_FLIP_Y_WEBGL, so the textured pass flips v in its shader instead.
   function uploadTexture(bitmap) {
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
