@@ -632,6 +632,17 @@
     // The clip, the people strip, the sidebar and the timeline describe the
     // project, so they are set up whether or not a motion has been exported yet;
     // only the 3D viewport needs one.
+    // Playback from the previous project has to end with its Motion: its loop
+    // would otherwise keep advancing frames while the transport button only
+    // toggles the instance below — pause would look dead and the view would
+    // keep flickering.
+    if (state.motion && state.motion.stop) state.motion.stop();
+    if (clipDriver) {
+      cancelAnimationFrame(clipDriver);
+      clipDriver = 0;
+    }
+    if (elements.clip && !elements.clip.paused) elements.clip.pause();
+    elements.play.textContent = t("timeline.play");
     state.motion = RGB.Motion({projectId: id});
     state.motion.on("frame", (index) => showFrame((state.takeBegin || 0) + index));
     state.motion.on("contacts", (document_) => state.renderer.setContacts(document_));

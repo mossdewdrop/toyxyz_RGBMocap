@@ -26,6 +26,7 @@ RGB.Motion = function (options) {
   let accumulated = 0;
   let lastTime = 0;
   let raf = 0;
+  let stopped = false;
 
   function on(event, handler) {
     if (!listeners[event]) return () => {};
@@ -97,6 +98,17 @@ RGB.Motion = function (options) {
     accumulated = 0;
   }
 
+  // Ends the playback loop for good: a Motion the page replaced must not keep
+  // ticking, or its frames keep arriving after the project switched.
+  function stop() {
+    pause();
+    stopped = true;
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+  }
+
   function toggle() {
     if (state.playing) pause();
     else play();
@@ -131,6 +143,7 @@ RGB.Motion = function (options) {
       throw problem;
     }
     state.parsed = view.parseBvh(await response.text());
+    if (stopped) return;
     state.frame = 0;
   }
 
@@ -148,20 +161,23 @@ RGB.Motion = function (options) {
   async function load() {
     if (!projectId) throw new Error("no project");
     await loadBvh();
+    if (stopped) return state;
     state.clipUrl = base() + "/input.mp4";
     emit("loaded", state.parsed);
     state.surface = await loadSurface();
+    if (stopped) return state;
     state.contacts = await fetchOptional("/contacts", (reply) => reply.json());
     if (state.contacts) emit("contacts", state.contacts);
     state.tracking = await fetchOptional("/tracking.json", (reply) => reply.json());
     state.cameras = await fetchOptional("/cameras.json", (reply) => reply.json());
+    if (stopped) return state;
     if (state.cameras) emit("cameras", state.cameras);
     return state;
   }
 
   async function reloadContacts() {
     const contacts = await fetchOptional("/contacts", (reply) => reply.json());
-    if (!contacts) return null;
+    if (!contacts || stopped) return null;
     state.contacts = contacts;
     emit("contacts", contacts);
     return contacts;
@@ -173,6 +189,7 @@ RGB.Motion = function (options) {
     on,
     load,
     reloadContacts,
+    stop,
     play,
     pause,
     toggle,
