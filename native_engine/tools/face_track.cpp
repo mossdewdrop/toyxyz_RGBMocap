@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,39 @@ void crop_square(const uint8_t* bgr, int width, int height, double left, double 
                 out[(static_cast<size_t>(row) * kCrop + column) * 3 + channel] =
                     static_cast<float>(
                         ((top_value * (1.0 - fy) + bottom_value * fy) - centre) / normalise);
+            }
+        }
+    }
+}
+
+// The SMIRK crop: a bilinear square into SMIRK's 224x224 input, BGR source to planar
+// RGB in 0..1 (SMIRK's own preprocessing — cv2 BGR->RGB, resize, /255, channel-major).
+// `side`/`left`/`top` are the crop SMIRK's demo derives from the MediaPipe landmark
+// bbox: the box centre and 1.4x its mean of width and height.
+void crop_smirk(const uint8_t* bgr, int width, int height, double left, double top,
+                double side, float* out) {
+    constexpr int kSmirk = 224;
+    const double step = side / kSmirk;
+    for (int row = 0; row < kSmirk; ++row) {
+        const double source_y = std::clamp(top + (row + 0.5) * step - 0.5, 0.0, height - 1.0);
+        const int y0 = static_cast<int>(source_y);
+        const int y1 = std::min(y0 + 1, height - 1);
+        const double fy = source_y - y0;
+        for (int column = 0; column < kSmirk; ++column) {
+            const double source_x = std::clamp(left + (column + 0.5) * step - 0.5, 0.0, width - 1.0);
+            const int x0 = static_cast<int>(source_x);
+            const int x1 = std::min(x0 + 1, width - 1);
+            const double fx = source_x - x0;
+            for (int channel = 0; channel < 3; ++channel) {
+                const int source_channel = 2 - channel;   // BGR in, RGB out
+                const auto at = [&](int x, int y) {
+                    return static_cast<double>(
+                        bgr[(static_cast<size_t>(y) * width + x) * 3 + source_channel]);
+                };
+                const double top_value = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                const double bottom_value = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                out[(static_cast<size_t>(channel) * kSmirk + row) * kSmirk + column] =
+                    static_cast<float>((top_value * (1.0 - fy) + bottom_value * fy) / 255.0);
             }
         }
     }
@@ -315,7 +349,12 @@ int main(int argc, char** argv) {
                      "    --landmarks-out <npy>   the cloud in image space, per frame\n"
                      "    --squares-out <npy>     the square the landmarker saw, and the score\n"
                      "    --detector-raw <npy>    the winning anchor, its score and 4 regressors\n"
-                     "    --presence-out <npy>    every one-element output, per frame\n");
+                     "    --presence-out <npy>    every one-element output, per frame\n"
+                     "  the regression backend (default mediapipe):\n"
+                     "    --backend mediapipe|smirk|auto   auto = smirk, per-frame fall back to mediapipe\n"
+                     "    --smirk-model <onnx>    SMIRK graph (default <root>/models/face/smirk/smirk.onnx)\n"
+                     "    --smirk-lmk-json <json> index sidecar (default <smirk-model>.lmk.json)\n"
+                     "    --iris-gate 0.3         iris hold, as a fraction of eye width (0 disables)\n");
         return 2;
     }
     const fs::path project(project_text);
@@ -354,6 +393,28 @@ int main(int argc, char** argv) {
     const double face_margin = option(argc, argv, "--face-margin").empty()
                                    ? 1.5
                                    : std::stod(option(argc, argv, "--face-margin"));
+    // Which regression backend the landmarks come from. `mediapipe` is the stage's own
+    // landmarker (unchanged). `smirk`/`auto` still run MediaPipe for the crop box, the iris
+    // (SMIRK predicts no gaze) and — under `auto` — as a per-frame fallback, then replace
+    // the 109 points SMIRK's FLAME surface covers with its own, projected into image space.
+    const std::string backend_text = option(argc, argv, "--backend");
+    if (!backend_text.empty() && backend_text != "mediapipe" && backend_text != "smirk" &&
+        backend_text != "auto") {
+        std::fprintf(stderr, "error: --backend must be mediapipe, smirk or auto (got %s)\n",
+                     backend_text.c_str());
+        return 2;
+    }
+    const bool backend_smirk = backend_text == "smirk";
+    const bool backend_auto = backend_text == "auto";
+    const bool want_smirk = backend_smirk || backend_auto;
+    const std::string smirk_model_default =
+        (root / "models" / "face" / "smirk" / "smirk.onnx").generic_string();
+    const std::string smirk_model = option(argc, argv, "--smirk-model").empty()
+                                        ? smirk_model_default
+                                        : option(argc, argv, "--smirk-model");
+    const std::string smirk_json = option(argc, argv, "--smirk-lmk-json").empty()
+                                       ? (smirk_model + ".lmk.json")
+                                       : option(argc, argv, "--smirk-lmk-json");
     // Which anchor layout the detector graph encodes. `fixed` is MediaPipe's own setting;
     // `scaled` is the SSD-style per-layer size the code shipped with. Measured on the
     // supplied close-up, see the C1c note.
@@ -449,6 +510,59 @@ int main(int argc, char** argv) {
     std::vector<const char*> detector_ptrs;
     for (const std::string& name : detector_names) detector_ptrs.push_back(name.c_str());
 
+    // The SMIRK backend: its own 224x224 graph plus the sidecar that says which of its 109
+    // landmarks is which MediaPipe vertex. Loaded only when asked for; a missing file under
+    // `auto` degrades to MediaPipe, under `smirk` it is an error.
+    std::unique_ptr<Ort::Session> smirk;
+    std::string smirk_input;
+    std::vector<std::string> smirk_out_names;
+    std::vector<const char*> smirk_out_ptrs;
+    std::vector<int> smirk_index;
+    std::vector<float> smirk_crop(static_cast<size_t>(224) * 224 * 3, 0.0f);
+    const std::array<int64_t, 4> smirk_shape{1, 3, 224, 224};
+    int smirk_lmk_out = -1;
+    int smirk_cam_out = -1;
+    bool smirk_ready = false;
+    if (want_smirk) {
+        Value sidecar;
+        std::string smirk_error;
+        const bool have_json =
+            Value::parse(read_text(smirk_json), sidecar, smirk_error) && sidecar.find("indices");
+        if (!fs::is_regular_file(smirk_model) || !have_json) {
+            if (backend_smirk) {
+                std::fprintf(stderr, "error: smirk backend needs %s and %s (%s)\n",
+                             smirk_model.c_str(), smirk_json.c_str(),
+                             smirk_error.empty() ? "missing" : smirk_error.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "warning: smirk model/sidecar missing, falling back to "
+                                 "mediapipe for every frame\n");
+        } else {
+            for (const Value& item : sidecar.find("indices")->items())
+                if (item.is_number())
+                    smirk_index.push_back(static_cast<int>(item.integer64()));
+            smirk.reset(new Ort::Session(environment, platform::ort_path(smirk_model).c_str(),
+                                         options));
+            smirk_input = smirk->GetInputNameAllocated(0, allocator).get();
+            for (size_t index = 0; index < smirk->GetOutputCount(); ++index) {
+                smirk_out_names.push_back(smirk->GetOutputNameAllocated(index, allocator).get());
+                if (smirk_out_names.back() == "lmk") smirk_lmk_out = static_cast<int>(index);
+                if (smirk_out_names.back() == "cam") smirk_cam_out = static_cast<int>(index);
+            }
+            for (const std::string& name : smirk_out_names) smirk_out_ptrs.push_back(name.c_str());
+            smirk_ready = smirk_index.size() == 109 && smirk_lmk_out >= 0 && smirk_cam_out >= 0;
+            if (!smirk_ready) {
+                if (backend_smirk) {
+                    std::fprintf(stderr, "error: smirk graph/sidecar malformed "
+                                         "(indices %zu, lmk %d, cam %d)\n",
+                                 smirk_index.size(), smirk_lmk_out, smirk_cam_out);
+                    return 1;
+                }
+                std::fprintf(stderr, "warning: smirk graph/sidecar malformed, using mediapipe\n");
+            }
+        }
+    }
+
     video::Reader reader;
     if (!reader.open((project / "input.mp4").generic_string(), error)) {
         std::fprintf(stderr, "error: clip: %s\n", error.c_str());
@@ -464,6 +578,9 @@ int main(int argc, char** argv) {
     const std::vector<std::string>& keys = face::names();
     std::vector<float> values(static_cast<size_t>(frames) * keys.size(), 0.0f);
     std::vector<uint8_t> valid(static_cast<size_t>(frames), 0);
+    // Which backend produced each frame's points: 0 none, 1 MediaPipe, 2 SMIRK. Diagnostics
+    // for the A/B; consumers that do not know it ignore the array.
+    std::vector<uint8_t> source(static_cast<size_t>(frames), 0);
     std::vector<float> head(static_cast<size_t>(frames) * 9, 0.0f);
     // Image-space landmarks, written only when asked for: they are what a wrong
     // index or a wrong output layout shows up in first.
@@ -487,10 +604,27 @@ int main(int argc, char** argv) {
     int tracked = 0;
     int held = 0;
     int detected = 0;
+    int smirk_frames = 0;
     double best_detection = 0.0;
     float best_presence = -1e30f;
     std::array<double, 24> last{};
     bool have_last = false;
+    // The iris (468-477) is MediaPipe's even under SMIRK — FLAME has none — and on an
+    // occluded or closed eye it regresses far off the face: the server A/B measured it up to 8
+    // eye-radii from the eye centre and ~1.2 inter-ocular distances between adjacent frames,
+    // against <0.07 IOD for every other landmark. Since both backends keep the iris, both drag
+    // the eye contour across the face. The eye's own corner-to-corner width is a stable scale
+    // (real gaze keeps the iris within ~0.15 of it of the corner midpoint), so an iris farther
+    // than `iris_gate` of its eye width is pinned to its last accepted offset and rides the
+    // eye — an absolute bound, because the fail is often a slow ramp a per-frame test would
+    // wave through. It releases as soon as MediaPipe's iris returns inside the bound.
+    static const std::array<int, 10> kIris = {468, 469, 470, 471, 472, 473,
+                                              474, 475, 476, 477};
+    const double iris_gate = option(argc, argv, "--iris-gate").empty()
+                                 ? 0.3
+                                 : std::stod(option(argc, argv, "--iris-gate"));
+    std::array<float, 10 * 2> last_offset{};
+    bool have_offset = false;
     for (int frame = 0; frame < frames; ++frame) {
         if (!reader.read(frame, 1, pixels, error)) {
             std::fprintf(stderr, "error: frame %d: %s\n", frame, error.c_str());
@@ -621,6 +755,118 @@ int main(int argc, char** argv) {
                 points[static_cast<size_t>(index) * 3 + 2] =
                     static_cast<float>(-source[2] * scale);
             }
+            // MediaPipe produced these points; that is the frame's source unless SMIRK takes
+            // over below. SMIRK then overwrites the 109 points its FLAME surface covers —
+            // x and y only: its set has no iris (gaze stays MediaPipe's 468/473) and the
+            // depth stays MediaPipe's, which the head frame is built from.
+            source[static_cast<size_t>(frame)] = 1;
+            if (smirk_ready) {
+                double lx = 1e30, rx = -1e30, top_min = 1e30, bottom = -1e30;
+                for (int index = 0; index < face::kLandmarks; ++index) {
+                    const float x = points[static_cast<size_t>(index) * 3];
+                    const float y = points[static_cast<size_t>(index) * 3 + 1];
+                    lx = std::min(lx, static_cast<double>(x));
+                    rx = std::max(rx, static_cast<double>(x));
+                    top_min = std::min(top_min, static_cast<double>(y));
+                    bottom = std::max(bottom, static_cast<double>(y));
+                }
+                // SMIRK's crop: the MediaPipe landmark bbox centre, 1.4x its mean of the two
+                // spans (demo.py:crop_face), so the face fills the 224 graph as it was trained.
+                const double old_size = ((rx - lx) + (bottom - top_min)) * 0.5;
+                const double centre_x = rx - (rx - lx) * 0.5;
+                const double centre_y = bottom - (bottom - top_min) * 0.5;
+                const double smirk_side = std::max(8.0, old_size * 1.4);
+                const double smirk_left = centre_x - smirk_side * 0.5;
+                const double smirk_top = centre_y - smirk_side * 0.5;
+                crop_smirk(pixels.data(), width, height, smirk_left, smirk_top, smirk_side,
+                           smirk_crop.data());
+                Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                Ort::Value input = Ort::Value::CreateTensor<float>(
+                    memory, smirk_crop.data(), smirk_crop.size(),
+                    smirk_shape.data(), smirk_shape.size());
+                const char* smirk_in = smirk_input.c_str();
+                std::vector<Ort::Value> outputs = smirk->Run(
+                    Ort::RunOptions{nullptr}, &smirk_in, &input, 1,
+                    smirk_out_ptrs.data(), smirk_out_ptrs.size());
+                const float* lmk = outputs[smirk_lmk_out].GetTensorData<float>();
+                const float* cam = outputs[smirk_cam_out].GetTensorData<float>();
+                const bool shaped =
+                    outputs[smirk_lmk_out].GetTensorTypeAndShapeInfo().GetElementCount() ==
+                        static_cast<size_t>(109) * 3 &&
+                    outputs[smirk_cam_out].GetTensorTypeAndShapeInfo().GetElementCount() == 3;
+                if (shaped) {
+                    const double sm_scale = cam[0], sm_tx = cam[1], sm_ty = cam[2];
+                    // The overlay the page draws is MediaPipe's 468-point tessellation, so a
+                    // FLAME landmark that disagrees with MediaPipe at the face's edge shears
+                    // the triangles joining the two. Measured on the server A/B, the points
+                    // SMIRK covers that lie on MediaPipe's face oval (chin 152, ear-lines
+                    // 234/454, forehead 10 — the four the export approaches by projection)
+                    // carry 7–18% of an inter-ocular distance of error, while the interior
+                    // points sit within 2–3%. So the silhouette is left to MediaPipe — the
+                    // same reliable source as a mediapipe-only run — and SMIRK supplies the
+                    // interior expression, which its shipped embedding tracks well.
+                    static const std::array<int, 36> kFaceOval = {
+                        10,  21,  54,  58,  67,  93,  103, 109, 127, 132, 136, 148,
+                        149, 150, 152, 162, 172, 176, 234, 251, 284, 288, 297, 323,
+                        332, 338, 356, 361, 365, 377, 378, 379, 389, 397, 400, 454};
+                    const auto on_face_oval = [](int slot) {
+                        return std::binary_search(kFaceOval.begin(), kFaceOval.end(), slot);
+                    };
+                    // Renderer projection (renderer/util.py:batch_orth_proj + the y flip):
+                    // proj = scale*(x+tx, -(y+ty)) in SMIRK's 224-normalised space, where
+                    // pixel = norm*112 + 112, i.e. norm in [-1,1] spans the crop side.
+                    for (size_t j = 0; j < smirk_index.size(); ++j) {
+                        const int slot = smirk_index[j];
+                        if (slot < 0 || slot >= face::kLandmarks) continue;
+                        if (on_face_oval(slot)) continue;
+                        const double u = sm_scale * (lmk[j * 3] + sm_tx);
+                        const double v = -sm_scale * (lmk[j * 3 + 1] + sm_ty);
+                        points[static_cast<size_t>(slot) * 3] =
+                            static_cast<float>(smirk_left + (u + 1.0) * 0.5 * smirk_side);
+                        points[static_cast<size_t>(slot) * 3 + 1] =
+                            static_cast<float>(smirk_top + (v + 1.0) * 0.5 * smirk_side);
+                    }
+                    source[static_cast<size_t>(frame)] = 2;
+                    ++smirk_frames;
+                }
+            }
+            // Iris gate (rationale at `kIris` above): the eye's corner-to-corner width is the
+            // scale, and its corner midpoint the origin; an iris whose offset from that midpoint
+            // exceeds `iris_gate` of the width has flown, so it is held at its last accepted
+            // offset (riding the eye) until MediaPipe's iris returns inside the bound. Runs
+            // before `face::compute`, so gaze, which reads the iris, is cleaned too. `<= 0`
+            // disables. Left iris 468-472 pairs with corners 33/133, right 473-477 with 362/263.
+            const auto corner_pair = [&](int a, int b, double& x, double& y, double& scale) {
+                const double ax = points[static_cast<size_t>(a) * 3];
+                const double ay = points[static_cast<size_t>(a) * 3 + 1];
+                const double bx = points[static_cast<size_t>(b) * 3];
+                const double by = points[static_cast<size_t>(b) * 3 + 1];
+                x = (ax + bx) * 0.5;
+                y = (ay + by) * 0.5;
+                scale = std::hypot(ax - bx, ay - by);
+            };
+            double left_x = 0.0, left_y = 0.0, left_scale = 0.0;
+            double right_x = 0.0, right_y = 0.0, right_scale = 0.0;
+            corner_pair(33, 133, left_x, left_y, left_scale);
+            corner_pair(362, 263, right_x, right_y, right_scale);
+            for (size_t slot = 0; slot < kIris.size(); ++slot) {
+                const size_t base = static_cast<size_t>(kIris[slot]) * 3;
+                const bool left = slot < 5;
+                const double eye_x = left ? left_x : right_x;
+                const double eye_y = left ? left_y : right_y;
+                const double scale = left ? left_scale : right_scale;
+                const double dx = points[base] - eye_x;
+                const double dy = points[base + 1] - eye_y;
+                if (iris_gate > 0.0 && have_offset && scale > 1e-3 &&
+                    std::hypot(dx, dy) > iris_gate * scale) {
+                    points[base] = static_cast<float>(eye_x + last_offset[slot * 2]);
+                    points[base + 1] = static_cast<float>(eye_y + last_offset[slot * 2 + 1]);
+                } else {
+                    last_offset[slot * 2] = static_cast<float>(dx);
+                    last_offset[slot * 2 + 1] = static_cast<float>(dy);
+                }
+            }
+            have_offset = true;
             std::copy(points.begin(), points.end(),
                       landmark_store.begin() +
                           static_cast<size_t>(frame) * face::kLandmarks * 3);
@@ -734,6 +980,11 @@ int main(int argc, char** argv) {
         archive.add(std::move(mask));
     }
     {
+        artifacts::Array from = artifacts::Array::make_u8("source", {frames});
+        std::memcpy(from.bytes.data(), source.data(), source.size());
+        archive.add(std::move(from));
+    }
+    {
         artifacts::Array basis = artifacts::Array::make_f32("head", {frames, 3, 3});
         std::memcpy(basis.bytes.data(), head.data(), head.size() * sizeof(float));
         archive.add(std::move(basis));
@@ -791,8 +1042,11 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("face: %d frames, %d tracked, %d held, %d found by the detector, "
-                "best detection %.2f, best presence %.1f, %zu parameters, %s\n",
+                "best detection %.2f, best presence %.1f, %zu parameters, backend %s, "
+                "%d smirk frames, %s\n",
                 frames, tracked, held, detected, best_detection,
-                static_cast<double>(best_presence), keys.size(), out_text.c_str());
+                static_cast<double>(best_presence), keys.size(),
+                backend_text.empty() ? "mediapipe" : backend_text.c_str(),
+                smirk_frames, out_text.c_str());
     return 0;
 }

@@ -2635,6 +2635,11 @@ struct FlowOptions {
     // The face stage in the chain: on by default, and switchable, because a clip with no
     // visible face pays a landmarker pass per frame for nothing.
     bool face = true;
+    // Which landmarker the face stage runs: "mediapipe" (the default), "auto" (SMIRK,
+    // with a per-frame MediaPipe fallback) or "smirk" (SMIRK only). A missing smirk model
+    // under "auto" degrades to MediaPipe; under "smirk" the stage fails, which is what an
+    // explicit request should do. Kept as a string so the value round-trips through the UI.
+    std::string face_backend = "mediapipe";
     // -1 static camera, 0 automatic sampling, N every Nth frame (camera only).
     int camera_interval = 0;
     // The reference's Fast SAM switches. The native service is one fused, batched,
@@ -2681,6 +2686,12 @@ bool read_flow_options(const fs::path& project, FlowOptions& out, std::string& e
         read_switch("sam_hand_stride4", out.sam_hand_stride4);
         read_switch("background", out.background);
         read_switch("face", out.face);
+        if (const Value* backend = options->find("face_backend"))
+            if (backend->is_string()) {
+                const std::string text = backend->text();
+                if (text == "mediapipe" || text == "smirk" || text == "auto")
+                    out.face_backend = text;
+            }
     }
     // HaMeR refines hands every frame off Fast SAM, so it forces both on.
     if (out.hamer) {
@@ -3036,11 +3047,14 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             // (`from: face`, the sidebar's "re-run face") runs it whatever the switch says,
             // because that is the caller asking for it directly.
             bool face_wanted = true;
+            std::string face_backend = "mediapipe";
             {
                 FlowOptions face_options;
                 std::string option_error;
-                if (read_flow_options(project, face_options, option_error))
+                if (read_flow_options(project, face_options, option_error)) {
                     face_wanted = face_options.face;
+                    face_backend = face_options.face_backend;
+                }
             }
             // A blend job with a face deliverable runs it too: a head model, or a character
             // whose morphs the ARKit/MMD vocabulary can drive, needs the parameter track the
@@ -3060,10 +3074,15 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             if (ok && (start == "face" ||
                        (face_wanted && (start == "people" || start == "flowhmr")) ||
                        (blend_face && start == "blend"))) {
-                ok = run_stage("face", tools + platform::exe("face_track"),
-                               {"--project", project_text, "--root", root_text,
-                                "--person", std::to_string(slot),
-                                "--out", out_text + "/face_params.npz"},
+                std::vector<std::string> face_arguments = {
+                    "--project", project_text, "--root", root_text,
+                    "--person", std::to_string(slot),
+                    "--out", out_text + "/face_params.npz"};
+                // The backend is the project's run option: only pass it when it differs
+                // from the default, so a MediaPipe project's command line is unchanged.
+                if (face_backend != "mediapipe")
+                    face_arguments.insert(face_arguments.end(), {"--backend", face_backend});
+                ok = run_stage("face", tools + platform::exe("face_track"), face_arguments,
                                true);
             }
             // A face-only job is this stage and nothing else: it reads the tracking table
@@ -5401,6 +5420,14 @@ Response route(const fs::path& root, const std::string& method,
                                                                      " must be true or false");
                 flow.set(key, *value);
             }
+            if (const Value* backend = request.find("face_backend")) {
+                if (!backend->is_string())
+                    return error_response(400, "face_backend must be a string");
+                const std::string value = backend->text();
+                if (value != "mediapipe" && value != "smirk" && value != "auto")
+                    return error_response(400, "face_backend must be mediapipe, smirk or auto");
+                flow.set("face_backend", Value(value));
+            }
             if (const Value* interval = request.find("camera_interval")) {
                 if (!interval->is_number())
                     return error_response(400, "camera_interval must be a number");
@@ -5435,6 +5462,7 @@ Response route(const fs::path& root, const std::string& method,
         document.set("sam_hand_stride4", Value(options.sam_hand_stride4));
         document.set("background", Value(options.background));
         document.set("face", Value(options.face));
+        document.set("face_backend", Value(options.face_backend));
         return json_response(std::move(document));
     }
     // The preview video is posted one composed frame at a time: the page draws the

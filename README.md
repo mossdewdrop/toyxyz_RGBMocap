@@ -104,6 +104,8 @@ full notice file; the components that matter for this tree are:
 | [OpenCC](https://github.com/BYVoid/OpenCC) | `third_party/character_import/opencc/` | Apache-2.0 ([OPENCC_LICENSE.txt](third_party/character_import/OPENCC_LICENSE.txt)); the pure-Python build MMD Tools imports for name conversion |
 | [MediaPipe](https://github.com/google-ai-edge/mediapipe) | `web/face_mesh.js` | Apache-2.0; only the 468-point face-mesh topology is carried |
 | SMPL / SMPL-X / SMPL-H / MANO | not bundled | registered body models; obtain under your own agreement, no public redistribution |
+| [SMIRK](https://github.com/georgeretsi/smirk) | `native_engine/tools/smirk_export.py` | MIT source; the checkpoint, and the exported `smirk.onnx` that bakes in its FLAME linear model, keep FLAME's terms and are never bundled |
+| [FLAME](https://flame.is.tue.mpg.de) | optional face backend, not bundled | the licence you accept at registration governs use; the 2023 open model is CC-BY-4.0, the earlier FLAME2020 release keeps the original research terms |
 
 **Weights are not in this repository, and a release is not automatically
 distributable.** Redistributing a build means satisfying each of the terms above
@@ -467,6 +469,8 @@ redistributed here:
 | HaMeR checkpoint + MANO mean parameters | the HaMeR release | the finger pass |
 | YOLOv8x, OSNet x0.25 | the Ultralytics / deep-person-reid releases | detection and re-identification |
 | SMPL-H neutral, MANO right | registration at the provider's site | body surface and finger model |
+| SMIRK `smirk_em1` checkpoint | the SMIRK project release (FLAME access required) | optional face-expression backend |
+| FLAME 2020 `generic_model.pkl` | registration at [flame.is.tue.mpg.de](https://flame.is.tue.mpg.de) | SMIRK's FLAME linear model |
 
 Each of those keeps its own licence; check the terms before you rely on a
 converted store (see [Licensing](#licensing) and
@@ -495,6 +499,58 @@ Two practical notes: conversion needs `torch`, `onnx`, `onnxconverter-common`,
 itself ever needs; and the converted store is larger than the checkpoints it came
 from (see [Footprint](#footprint)), so budget disk on the conversion machine, not
 on the serving machine.
+
+### Optional face backend: SMIRK and FLAME
+
+`face_track --backend smirk|auto` drives the 24 face channels from
+[SMIRK](https://github.com/georgeretsi/smirk) (CVPR 2024) instead of MediaPipe's
+478-point mesh. MediaPipe stays the default and the per-frame fallback, so the
+engine runs without any of the assets below. Two files are needed, and **neither
+is bundled or installed**:
+
+- **FLAME 2020 linear model** — create a free account at
+  [flame.is.tue.mpg.de](https://flame.is.tue.mpg.de), log in, accept the licence
+  shown there, and download the FLAME model archive (`FLAME2020.zip`); it contains
+  `generic_model.pkl`. Place it at `models/face/smirk/FLAME2020/generic_model.pkl`.
+  The licence you accept at registration governs your use: the FLAME 2023 open
+  model is released under CC-BY-4.0 (commercial use allowed), while the earlier
+  FLAME2020 release keeps the original research terms — confirm which you hold
+  before commercial use. The SMPL/FLAME family is never redistributable from this
+  repository.
+- **SMIRK `smirk_em1` checkpoint** — download `SMIRK_em1.pt` from the SMIRK
+  project's release (through the Hugging Face mirror, as project policy requires:
+  `HF_ENDPOINT=https://hf-mirror.com`), to `models/face/smirk/SMIRK_em1.pt`. The
+  checkpoint is trained on FLAME and its terms follow the FLAME access you hold.
+  The SMIRK code itself is MIT.
+
+Convert them into one graph with the offline script (torch is needed only here,
+never at run time; the graph bakes FLAME, the eyelid directions and the
+MediaPipe-topology embedding in as constants):
+
+```sh
+python native_engine/tools/smirk_export.py \
+    --smirk-src <SMIRK checkout> \
+    --checkpoint models/face/smirk/SMIRK_em1.pt \
+    --flame models/face/smirk/FLAME2020/generic_model.pkl \
+    --out models/face/smirk/smirk.onnx
+```
+
+It writes `smirk.onnx` (the graph `face_track` loads) and `smirk.onnx.lmk.json`
+(the 109-point index sidecar) beside each other, and prints a landmark-parity
+check against `FLAME.forward` before exporting. Creating the reference checkout
+is a `git clone https://github.com/georgeretsi/smirk` plus a CPU `torch`, `timm`,
+`onnx` and `onnxruntime` environment; loading `generic_model.pkl` goes through
+`chumpy`, whose 0.70 release fails to import on numpy≥1.24 — either pin numpy
+below 1.24 or patch `chumpy/__init__.py` to import `bool/int/float/…` from
+`builtins` and `nan/inf` from numpy.
+
+**Why these cannot ship.** `smirk.onnx` is not a thin wrapper: it carries FLAME's
+shape/pose bases and joint regressor as constant tensors, so distributing it
+redistributes FLAME-derived data and inherits FLAME's terms, not the MIT grant
+here. That is the same reason the converted body-model store is not bundled (see
+[Models are not shipped](#models-are-not-shipped)). Do not commit `smirk.onnx`,
+`FLAME2020/` or the checkpoint; `models/` is git-ignored and absent from the
+installed layout (`MOCAP_MODEL_DIRS` links only `graphs body_models reid yolo`).
 
 ## Performance
 
