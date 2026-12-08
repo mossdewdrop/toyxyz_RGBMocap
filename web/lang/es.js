@@ -24,6 +24,8 @@ window.RGB.I18n.register("es", {
   "movie.overlays": "Superposiciones",
 
   "movie.faceMesh": "Malla facial",
+  "clip.center": "Centrar",
+  "clip.zoomHint": "Rueda para zoom · arrastrar con botón central",
   "people.title": "Personas",
   "people.find": "Buscar persona",
   "people.none": "Aún no hay personas.",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("es", {
   "sidebar.hamer": "Refinado de dedos HaMeR",
 
   "sidebar.faceTrack": "Seguimiento facial",
+  "sidebar.faceBackend": "Motor del rostro",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK (respaldo automático)",
+  "backend.smirk": "Solo SMIRK",
   "sampling.auto": "En movimiento / desconocida - Auto",
   "sampling.static": "Cámara fija",
   "sampling.every1": "Cada fotograma",

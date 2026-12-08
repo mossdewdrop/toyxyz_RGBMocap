@@ -24,6 +24,8 @@ window.RGB.I18n.register("ja", {
   "movie.overlays": "オーバーレイ",
 
   "movie.faceMesh": "顔メッシュ",
+  "clip.center": "中央",
+  "clip.zoomHint": "スクロールでズーム・中ボタンで移動",
   "people.title": "人物",
   "people.find": "人物を検出",
   "people.none": "まだ人物がいません。",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("ja", {
   "sidebar.hamer": "HaMeR 手指調整",
 
   "sidebar.faceTrack": "顔トラッキング",
+  "sidebar.faceBackend": "顔バックエンド",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK（自動フォールバック）",
+  "backend.smirk": "SMIRK のみ",
   "sampling.auto": "移動／不明 - 自動",
   "sampling.static": "固定カメラ",
   "sampling.every1": "毎フレーム",

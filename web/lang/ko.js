@@ -24,6 +24,8 @@ window.RGB.I18n.register("ko", {
   "movie.overlays": "오버레이",
 
   "movie.faceMesh": "얼굴 메시",
+  "clip.center": "중앙",
+  "clip.zoomHint": "스크롤로 확대 · 가운데 버튼으로 이동",
   "people.title": "인물",
   "people.find": "인물 찾기",
   "people.none": "아직 인물이 없습니다.",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("ko", {
   "sidebar.hamer": "HaMeR 손가락 정밀화",
 
   "sidebar.faceTrack": "얼굴 추적",
+  "sidebar.faceBackend": "얼굴 백엔드",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK (자동 대체)",
+  "backend.smirk": "SMIRK 전용",
   "sampling.auto": "이동/알 수 없음 - 자동",
   "sampling.static": "고정 카메라",
   "sampling.every1": "매 프레임",

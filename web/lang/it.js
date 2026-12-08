@@ -24,6 +24,8 @@ window.RGB.I18n.register("it", {
   "movie.overlays": "Sovrapposizioni",
 
   "movie.faceMesh": "Mesh del volto",
+  "clip.center": "Centra",
+  "clip.zoomHint": "Scorri per zoom · trascina con tasto centrale",
   "people.title": "Persone",
   "people.find": "Trova persona",
   "people.none": "Nessuna persona per ora.",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("it", {
   "sidebar.hamer": "Rifinitura dita HaMeR",
 
   "sidebar.faceTrack": "Tracciamento del volto",
+  "sidebar.faceBackend": "Backend del volto",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK (fallback automatico)",
+  "backend.smirk": "Solo SMIRK",
   "sampling.auto": "In movimento / sconosciuta - Auto",
   "sampling.static": "Camera fissa",
   "sampling.every1": "Ogni frame",

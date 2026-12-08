@@ -18,6 +18,7 @@
     health: null,
     frame: 0,
     frames: 0,
+    clipView: { zoom: 1, panX: 0, panY: 0 },
   };
 
   function totalFrames() {
@@ -89,6 +90,9 @@
     if (hamer && body.hamer !== undefined) hamer.checked = Boolean(body.hamer);
     const face = document.getElementById("toggle-face-track");
     if (face && body.face !== undefined) face.checked = Boolean(body.face);
+    const faceBackend = document.getElementById("face-backend");
+    if (faceBackend && body.face_backend !== undefined)
+      faceBackend.value = String(body.face_backend);
   }
 
   // The camera and the overlay switches belong to the project, as in the original:
@@ -581,6 +585,12 @@
           shell.setStatus("message.error", "bad", {message: problem.message});
         }
       });
+    // The face landmarker backend: MediaPipe, SMIRK with a fallback, or SMIRK only.
+    // It saves itself like the face switch, and the next face re-run picks it up.
+    const faceBackend = document.getElementById("face-backend");
+    if (faceBackend)
+      faceBackend.addEventListener("change",
+        () => save(faceBackend, {face_backend: faceBackend.value}));
   }
 
   // The finger pass is one project option; the checkbox only mirrors it.
@@ -652,6 +662,7 @@
     });
     wireTransport();
     wireViewport();
+    wireClipViewport();
     loadClip();
     loadTracking();
     loadFace();
@@ -763,10 +774,10 @@
   // has to repaint both before the user sees a stale frame.
   let layoutObserver = null;
   function watchLayout() {
-    const stage = elements.clip ? elements.clip.parentElement : null;
+    const stage = document.getElementById("clip-stage");
     if (!layoutObserver && typeof ResizeObserver === "function") {
       layoutObserver = new ResizeObserver(() => {
-        redrawOverlays();
+        applyClipView();
         RGB.Timeline.repaint();
       });
     }
@@ -824,18 +835,23 @@
   function loadClip() {
     const clip = elements.clip;
     if (!clip || !state.project) return;
+    resetClipView();
     const show = () => {
       if (clip.readyState < 2) return;
       clip.hidden = false;
       elements.clipEmpty.dataset.i18n = "header.noProject";
       elements.clipEmpty.hidden = true;
       elements.clipOverlay.hidden = !document.getElementById("toggle-overlays").checked;
+      const tools = document.getElementById("clip-tools");
+      if (tools) tools.hidden = false;
       redrawOverlays();
     };
     clip.addEventListener("loadeddata", show, {once: true});
     clip.addEventListener("seeked", show);
     clip.addEventListener("error", () => {
       clip.hidden = true;
+      const tools = document.getElementById("clip-tools");
+      if (tools) tools.hidden = true;
       // A browser without H.264 support cannot show the clip at all; say so in
       // the panel and in the status line instead of "open a video".
       elements.clipEmpty.dataset.i18n = "message.clipUnsupported";
@@ -945,9 +961,18 @@
     const sourceHeight = (state.tracking && state.tracking.height) || clip.videoHeight || height;
     // The clip is drawn with `object-fit: contain`, so it is letterboxed inside the
     // element; the boxes are in clip pixels and belong on the picture itself.
-    const scale = Math.min(width / sourceWidth, height / sourceHeight);
-    const left = (width - sourceWidth * scale) / 2;
-    const top = (height - sourceHeight * scale) / 2;
+    const fit = Math.min(width / sourceWidth, height / sourceHeight);
+    const fitLeft = (width - sourceWidth * fit) / 2;
+    const fitTop = (height - sourceHeight * fit) / 2;
+    // Apply the same zoom/pan the CSS transform gives the video, but inside the draw
+    // transform, so the overlay is rendered at device resolution (sharp strokes) instead
+    // of being a scaled-up bitmap. The video scales about the stage centre, so a point p
+    // on the fit maps to origin + pan + zoom*(p - origin).
+    const view = state.clipView;
+    const originX = width / 2, originY = height / 2;
+    const scale = fit * view.zoom;
+    const left = view.zoom * fitLeft + originX * (1 - view.zoom) + view.panX;
+    const top = view.zoom * fitTop + originY * (1 - view.zoom) + view.panY;
     // A take's tracking is already trimmed to its window, so the boxes are
     // indexed in the same frames the timeline shows.
     const index = Math.round(Number(frame) || 0);
@@ -1014,6 +1039,111 @@
     context.lineWidth = 1.6;
     context.strokeStyle = "rgba(190, 255, 210, 0.9)";
     context.stroke(trace(mesh.contours));
+  }
+
+  // --- clip view (zoom / pan) --------------------------------------------------
+  // The clip is letterboxed by `object-fit: contain`. Zooming scales the whole
+  // stage picture (video and its overlay together) about the pointer, and a
+  // middle-button drag pans it, clamped so the picture always covers the stage.
+  const CLIP_ZOOM_MIN = 1;
+  const CLIP_ZOOM_MAX = 8;
+
+  // Keeps the point under (clientX, clientY) fixed while the zoom changes; with no
+  // point (the slider) it zooms about the stage centre.
+  function setClipZoom(zoom, clientX, clientY) {
+    const stage = document.getElementById("clip-stage");
+    if (!stage) return;
+    const view = state.clipView;
+    const rect = stage.getBoundingClientRect();
+    const ox = rect.width / 2, oy = rect.height / 2;
+    const cx = clientX == null ? ox : clientX - rect.left;
+    const cy = clientY == null ? oy : clientY - rect.top;
+    const z1 = Math.max(CLIP_ZOOM_MIN, Math.min(CLIP_ZOOM_MAX, zoom));
+    const dx = cx - ox, dy = cy - oy;
+    view.panX = dx - (z1 / view.zoom) * (dx - view.panX);
+    view.panY = dy - (z1 / view.zoom) * (dy - view.panY);
+    view.zoom = z1;
+    applyClipView();
+  }
+
+  function applyClipView() {
+    const clip = elements.clip;
+    const stage = document.getElementById("clip-stage");
+    if (!clip || !stage) return;
+    const view = state.clipView;
+    if (view.zoom <= CLIP_ZOOM_MIN + 1e-4) {
+      view.zoom = CLIP_ZOOM_MIN;
+      view.panX = 0;
+      view.panY = 0;
+    }
+    // The scaled picture reaches (zoom-1)/2 of the stage beyond each edge, so a pan
+    // that stays inside that never exposes empty stage behind it.
+    const rect = stage.getBoundingClientRect();
+    const maxX = (view.zoom - 1) * rect.width / 2;
+    const maxY = (view.zoom - 1) * rect.height / 2;
+    view.panX = Math.max(-maxX, Math.min(maxX, view.panX));
+    view.panY = Math.max(-maxY, Math.min(maxY, view.panY));
+    clip.style.transform =
+      `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
+    const slider = document.getElementById("clip-zoom");
+    if (slider && document.activeElement !== slider) slider.value = String(view.zoom);
+    // The overlay carries the zoom/pan in its own draw transform, so it must redraw.
+    redrawOverlays();
+  }
+
+  function resetClipView() {
+    state.clipView.zoom = 1;
+    state.clipView.panX = 0;
+    state.clipView.panY = 0;
+    applyClipView();
+  }
+
+  function wireClipViewport() {
+    if (wireClipViewport.done) return;
+    wireClipViewport.done = true;
+    const stage = document.getElementById("clip-stage");
+    if (!stage) return;
+
+    // Scroll zooms toward the pointer; preventDefault stops the page scrolling.
+    stage.addEventListener("wheel", (event) => {
+      if (elements.clip.hidden) return;
+      event.preventDefault();
+      setClipZoom(state.clipView.zoom * Math.exp(-event.deltaY * 0.0015),
+                  event.clientX, event.clientY);
+    }, {passive: false});
+
+    // Middle-button drag pans. The pointer is captured so the drag survives leaving
+    // the stage, and the auxclick is swallowed so the browser's autoscroll stays off.
+    let drag = null;
+    stage.addEventListener("pointerdown", (event) => {
+      if (event.button !== 1 || elements.clip.hidden) return;
+      event.preventDefault();
+      drag = {id: event.pointerId, x: event.clientX, y: event.clientY,
+              panX: state.clipView.panX, panY: state.clipView.panY};
+      try { stage.setPointerCapture(event.pointerId); } catch (problem) { /* no capture */ }
+    });
+    stage.addEventListener("pointermove", (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      state.clipView.panX = drag.panX + (event.clientX - drag.x);
+      state.clipView.panY = drag.panY + (event.clientY - drag.y);
+      applyClipView();
+    });
+    const endDrag = (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      try { stage.releasePointerCapture(event.pointerId); } catch (problem) { /* gone */ }
+      drag = null;
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("pointercancel", endDrag);
+    stage.addEventListener("auxclick", (event) => {
+      if (event.button === 1) event.preventDefault();
+    });
+
+    const slider = document.getElementById("clip-zoom");
+    if (slider) slider.addEventListener("input",
+      () => setClipZoom(Number(slider.value) || 1, null, null));
+    const center = document.getElementById("action-clip-center");
+    if (center) center.addEventListener("click", resetClipView);
   }
 
   // --- transport ---------------------------------------------------------------

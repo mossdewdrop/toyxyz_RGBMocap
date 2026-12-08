@@ -24,6 +24,8 @@ window.RGB.I18n.register("zh", {
   "movie.overlays": "叠加显示",
 
   "movie.faceMesh": "面部网格",
+  "clip.center": "居中",
+  "clip.zoomHint": "滚轮缩放 · 中键拖动平移",
   "people.title": "人物",
   "people.find": "查找人物",
   "people.none": "还没有人物。",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("zh", {
   "sidebar.hamer": "HaMeR 手指细化",
 
   "sidebar.faceTrack": "面部跟踪",
+  "sidebar.faceBackend": "面部后端",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK（自动回退）",
+  "backend.smirk": "仅 SMIRK",
   "sampling.auto": "移动／未知 - 自动",
   "sampling.static": "固定机位",
   "sampling.every1": "每帧",

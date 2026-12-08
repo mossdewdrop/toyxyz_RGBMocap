@@ -24,6 +24,8 @@ window.RGB.I18n.register("en", {
   "movie.overlays": "Overlays",
 
   "movie.faceMesh": "Face mesh",
+  "clip.center": "Center",
+  "clip.zoomHint": "Scroll to zoom · middle-drag to pan",
   "people.title": "People",
   "people.find": "Find person",
   "people.none": "No people yet.",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("en", {
   "sidebar.hamer": "HaMeR Finger Refinement",
 
   "sidebar.faceTrack": "Face Tracking",
+  "sidebar.faceBackend": "Face Backend",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK (auto fallback)",
+  "backend.smirk": "SMIRK only",
   "sampling.auto": "Moving / Unknown - Auto",
   "sampling.static": "Static Camera",
   "sampling.every1": "Every Frame",

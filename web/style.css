@@ -251,10 +251,39 @@ button, input, select { font: inherit; }
 .person-swatch { width: 8px; height: 22px; border-radius: 3px; }
 .take-combo { margin: 4px; }
 
-.clip-stage { position: relative; flex: 1; min-width: 0; background: #242424; }
-.clip-stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.clip-stage { position: relative; flex: 1; min-width: 0; background: #242424; overflow: hidden; }
+.clip-stage video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  transform-origin: center center;
+  will-change: transform;
+}
 .clip-stage video[hidden] { display: none; }
+/* The overlay is not scaled with the video: it is redrawn at device resolution with the
+   zoom/pan baked into its draw transform, so box and mesh strokes stay crisp and aligned. */
 .clip-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+
+/* Zoom / pan controls, pinned to the clip's top-right corner (not transformed, so the
+   zoom does not scale the controls themselves). */
+.clip-tools {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  background: rgba(20, 23, 28, 0.82);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  z-index: 3;
+}
+.clip-tools[hidden] { display: none; }
+.clip-zoom { width: 88px; height: 4px; accent-color: var(--accent); cursor: pointer; }
 .stage-empty {
   position: absolute;
   inset: 0;

@@ -63,9 +63,13 @@
               <div id="people-list" class="people-list"></div>
               <select id="take-combo" class="take-combo" hidden></select>
             </aside>
-            <div class="clip-stage">
+            <div class="clip-stage" id="clip-stage">
               <video id="clip" muted playsinline preload="auto" hidden></video>
               <canvas id="clip-overlay" class="clip-overlay" hidden></canvas>
+              <div class="clip-tools" id="clip-tools" hidden>
+                <input id="clip-zoom" class="clip-zoom" type="range" min="1" max="8" step="0.01" value="1" data-i18n-title="clip.zoomHint">
+                <button id="action-clip-center" class="button tiny" data-i18n="clip.center">Center</button>
+              </div>
               <div id="clip-empty" class="stage-empty" data-i18n="header.noProject">Open a video or drop it into the workspace</div>
             </div>
           </div>
@@ -177,6 +181,13 @@
         <label class="check disabled" data-i18n-note="note.flowhmr"><input type="checkbox" checked disabled><span data-i18n="sidebar.handStride">4-Frame Hand Sampling</span></label>
         <label class="check"><input type="checkbox" id="toggle-hamer" checked><span data-i18n="sidebar.hamer">HaMeR Finger Refinement</span></label>
         <label class="check" data-i18n-note="note.faceTrack"><input type="checkbox" id="toggle-face-track" checked><span data-i18n="sidebar.faceTrack">Face Tracking</span></label>
+        <label class="side-row"><span data-i18n="sidebar.faceBackend">Face Backend</span>
+          <select id="face-backend" class="wide">
+            <option value="mediapipe" data-i18n="backend.mediapipe">MediaPipe</option>
+            <option value="auto" data-i18n="backend.auto">SMIRK (auto fallback)</option>
+            <option value="smirk" data-i18n="backend.smirk">SMIRK only</option>
+          </select>
+        </label>
         <label class="side-row"><span data-i18n="sidebar.cameraSampling">Camera / Sampling</span>
           <select id="flow-sampling" class="wide">
             <option value="0" data-i18n="sampling.auto">Moving / Unknown - Auto</option>

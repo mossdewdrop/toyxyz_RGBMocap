@@ -24,6 +24,8 @@ window.RGB.I18n.register("fr", {
   "movie.overlays": "Superpositions",
 
   "movie.faceMesh": "Maillage du visage",
+  "clip.center": "Centrer",
+  "clip.zoomHint": "Molette pour zoomer · glisser au clic milieu",
   "people.title": "Personnes",
   "people.find": "Trouver une personne",
   "people.none": "Aucune personne pour l'instant.",
@@ -103,6 +105,10 @@ window.RGB.I18n.register("fr", {
   "sidebar.hamer": "Affinage des doigts HaMeR",
 
   "sidebar.faceTrack": "Suivi du visage",
+  "sidebar.faceBackend": "Moteur du visage",
+  "backend.mediapipe": "MediaPipe",
+  "backend.auto": "SMIRK (repli automatique)",
+  "backend.smirk": "SMIRK uniquement",
   "sampling.auto": "En mouvement / inconnue - Auto",
   "sampling.static": "Caméra fixe",
   "sampling.every1": "Chaque image",
