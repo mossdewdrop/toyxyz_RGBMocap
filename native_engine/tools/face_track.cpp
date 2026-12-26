@@ -439,7 +439,7 @@ int main(int argc, char** argv) {
                      "    --iris-gate 0.3         iris hold, as a fraction of eye width (0 disables)\n"
                      "  the GNM backend (GNM Prediction graphs, see docs/gnm-integration.md):\n"
                      "    --gnm-dir <dir>         graphs dir (default <root>/models/graphs/face/gnm)\n"
-                     "    --gnm-glr small|large|off  landmark refinement model (default small)\n"
+                     "    --gnm-glr small|large|off  landmark model (default large = the reference preset's vit_large)\n"
                      "    --gnm-cpu               run the GNM graphs on the CPU provider\n"
                      "    --gnm-out <npz>         GNM outputs (default beside face_params.npz)\n"
                      "    --gnm-fit <steps>       per-frame refinement steps (default 0 = off)\n"
@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
                                           .generic_string()
                                     : option(argc, argv, "--gnm-dir");
     const std::string gnm_glr_mode = option(argc, argv, "--gnm-glr").empty()
-                                         ? "small"
+                                         ? "large"
                                          : option(argc, argv, "--gnm-glr");
     const bool gnm_cpu = !option(argc, argv, "--gnm-cpu").empty();
     const std::string gnm_out_text =

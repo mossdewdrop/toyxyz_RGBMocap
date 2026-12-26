@@ -154,7 +154,8 @@ inputs, CPU):
 Per frame, after the existing MediaPipe detector found the face box:
 
 1. Undo the detector's `face_margin` to recover the face box.
-2. Optional **GLR refinement** (`--gnm-glr small|large|off`, default `small`):
+2. Optional **GLR refinement** (`--gnm-glr small|large|off`, default `large`,
+   the reference preset's `vit_large`):
    the reference `IterativeDetector` loop — ROI 448×448 with expansion 0.2
    (constant border), run GLR, wrap the 729 landmarks in a tight box, repeat up
    to 3 passes or until IoU ≥ 0.95.
@@ -325,7 +326,8 @@ every array, with `valid == 2` in `face_gnm.npz` too; leaving those rows zero
 made the 3-D head and ARKit track drop to neutral for that one frame.
 
 Options: `--gnm-dir <dir>` (default `<root>/models/graphs/face/gnm`),
-`--gnm-glr small|large|off`, `--gnm-cpu` (force CPU provider), `--gnm-out`.
+`--gnm-glr small|large|off` (default `large`), `--gnm-cpu` (force CPU
+provider), `--gnm-out`.
 GMR/GLR use the ORT CUDA provider when available (falls back to CPU with a
 note); the mapper runs on the CPU.
 
@@ -415,24 +417,30 @@ Known remaining differences (by design or not yet matched):
   `face_margin`) as the initial ROI; the reference tracks the ROI with
   `LandmarkTracker` (`SlidingWindowDetector` on the first frame, then the
   previous frame's landmark ROI with normalized-sigma spike filtering and
-  re-acquisition).
+  re-acquisition). Judged not needed for the result: the iterative GLR ROI
+  loop re-derives the ROI from the landmarks until IoU ≥ 0.95, so a converged
+  frame lands on the same landmark box whatever the initial box was, and the
+  per-frame detector keeps re-acquisition on every frame.
 - GLR ROI refinement: ours runs up to 3 passes stopping at IoU ≥ 0.95
   (`IterativeDetector` defaults, used by the reference tracker); the video
   example's `DenseLandmarksProcessor(refinement_steps=1)` runs the first pass
-  plus one refinement.
-- Default GLR model: ours `--gnm-glr small` (GLR `edge_xxs`, 33 MB); the
-  example's default preset is `vit_large` (`--gnm-glr large` is available).
-- Stage schedule: the reference video preset has no per-frame refine stage and
-  runs 2000 calibration + 2000 temporal steps per chunk; our `--gnm-fit` /
-  `--gnm-calibration` / `--gnm-temporal` are project options with default 0
-  (side bar defaults all 0; ai-harness stores 300/1000/500). Set fit 0,
-  calibration 2000, temporal 2000 for the reference preset exactly.
+  plus one refinement. Ours never refines less than the example does.
+- Default GLR model: now `--gnm-glr large` (the example's `vit_large`), with
+  `--gnm-glr small` (`edge_xxs`, 33 MB) kept as the fast option. Measured on
+  `ai-harness` (GMR+PnP only): small vs large landmarks differ by 1.7 px median
+  (p95 10.8 px), landmark acceleration 2.58 → 2.22 px, GMR pose rotation step
+  0.137 → 0.083.
+- Stage schedule: the server's defaults and the sidebar defaults now follow the
+  reference video preset — `--gnm-fit` 0, calibration 2000 steps, temporal 2000
+  steps per chunk (the sidebar's two step fields default to 2000; a project
+  that stored its own values keeps them, e.g. ai-harness still has 300/1000/500).
 - Calibration keyframes: sampled uniformly among GLR-valid frames (reference:
-  linspace over all frames, truncated to int).
+  linspace over all frames, truncated to int) — kept: an invalid frame cannot
+  serve as a keyframe either way.
 - The reference fitter also optimizes a shared global camera position (no
   prior); we keep the camera at the origin and optimize per-frame translation
   — the temporal prior is difference-only, so the common offset is
-  unconstrained both ways.
+  unconstrained both ways (no effect).
 - Output-side additions that are not in the reference: bilateral 9-tap
   temporal stabilisation, conjugate gaze (shared pitch/yaw, 5-frame median +
   3-tap), eyeBlink rebuilt from the post-trim closure with a local baseline and

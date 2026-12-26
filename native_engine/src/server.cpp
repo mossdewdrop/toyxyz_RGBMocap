@@ -2667,12 +2667,15 @@ struct FlowOptions {
     // explicit request should do. Kept as a string so the value round-trips through the UI.
     std::string face_backend = "mediapipe";
     // GNM refinement (backend gnm): Adam steps against the GLR landmarks, 0 =
-    // off, and whether the identity is refined as well.
+    // off, and whether the identity is refined as well. The defaults follow the
+    // reference video preset (gnm/prediction/fitter/scenarios/presets.py): no
+    // per-frame refinement stage, 2000 calibration steps over the keyframes and
+    // 2000 temporal steps per chunk.
     int face_gnm_fit = 0;
     bool face_gnm_fit_identity = false;
     bool face_gnm_fit_focal = false;
-    int face_gnm_temporal = 0;
-    int face_gnm_calibration = 0;
+    int face_gnm_temporal = 2000;
+    int face_gnm_calibration = 2000;
     // -1 static camera, 0 automatic sampling, N every Nth frame (camera only).
     int camera_interval = 0;
     // The reference's Fast SAM switches. The native service is one fused, batched,
@@ -3123,8 +3126,8 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             int face_gnm_fit = 0;
             bool face_gnm_fit_identity = false;
             bool face_gnm_fit_focal = false;
-            int face_gnm_temporal = 0;
-            int face_gnm_calibration = 0;
+            int face_gnm_temporal = 2000;
+            int face_gnm_calibration = 2000;
             {
                 FlowOptions face_options;
                 std::string option_error;
