@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+namespace artifacts {
+struct Archive;
+}
+
 namespace smpl {
 
 // Rotation helpers, exposed because the pipeline reads 6D rotations from artifacts.
@@ -19,6 +23,9 @@ void matrix_to_rot6d(const double* matrices, int count, std::vector<float>& out)
 class Model {
 public:
     bool load(const std::string& path, std::string& error);
+    // The same load from an archive the caller already read, so a superset model
+    // (FLAME) parses its file once and reads the extra arrays itself.
+    bool load(const artifacts::Archive& archive, std::string& error);
 
     int joints() const { return joints_; }
     int vertex_count() const { return vertices_; }

@@ -50,17 +50,37 @@ One bundle folder per export, inside the project (`blend/`, rebuilt on every run
   actor_00N.npz        surface, weights and bone names, when the surface is included
   video.mp4            hard link to the source clip when the format includes it
   camera.npy           (frames, 4, 4) world-to-camera, Y-up scene, optional
+  face_arkit.json      ARKit-52 weights per frame, when the face stage ran
+  arkit_mapping.json   ARKit weight -> source channels (GNM OpenXR or the 24
+                       face channels) and -> target shape key per character/head;
+                       plus the `rigify` table when rigify_face_map.json is staged
+  arkit_mapping.csv    the same relationship table as one row per weight
+  rigify_face_map.json ARKit-52 -> generated Rigify Human face controls (staged
+                       from models/face/; drives a Rigify face rig in the scene)
+  gnm_head.pc2         GNM Head v4 vertex cache, when the GNM head was asked for
   blend-job.json       everything the scene script may not infer:
                        fps, width, height, frames, prepend_tpose,
                        world_to_camera, K, camera_track, camera_mode, target,
                        scene, mesh, actors[{name, color, fbx, first, end,
-                       geometry}]
+                       geometry}], face_arkit, face_head, gnm_head, rigify_rig
 ```
 
 `blend-job.json` mirrors the reference's job file field for field plus the `actors`
 list a cast needs, so a bundle written by either implementation builds the same
-scene. Only `video.mp4` and the `.blend` ship: the rigs, the surface and the binder
-json are consumed by the builder and deleted.
+scene. The rigs, the surface, the binder json and `gnm_head.npz` (the canonical
+per-frame vertices the PC2 is built from) are consumed by the builder and deleted;
+`video.mp4`, the `.blend`, `face_arkit.json`, `arkit_mapping.*` and
+`gnm_head.pc2` ship in the zip.
+
+**GNM head** (`gnm_head` export option): `blend_bundle --gnm-head --gnm-model
+<gnm_head.npz>` computes the GNM Head v4 mesh per frame (template + identity +
+expression, canonical template orientation — the same vertices the viewer's
+`/gnm/head` serves) into `gnm_head.npz`; the scene builder lays it on the body's
+head the way the viewport does (up from hips to head, front from the shoulder
+line, head size from the body height, shifted right of the head bone by the
+layout offset, `workspace.gnmHead`), writes the world-space vertices to
+`gnm_head.pc2` and gives the mesh a Mesh Cache modifier playing that cache. The
+object is named `GNM head`.
 
 The surface is the model's rest shape with the model's own skin weights, and it is
 deformed by an Armature modifier, one vertex group per bone — a normal skinned

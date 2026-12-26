@@ -262,10 +262,19 @@ RGB.StageRenderer = function (canvas, options) {
     view: "perspective",
     autoFit: true,
     overlays: {grid: true, bones: true, correctionFloor: false, motionPath: true,
-               locks: true, names: true, camera: false, followActor: true, face: false},
+               locks: true, names: true, camera: false, followActor: true, face: false,
+               gnmHead: false, gnmPoints: false},
     // The face stage's tracked mesh, laid over the head when `overlays.face` is on.
     faceTrack: null,
     faceScreen: null,
+    // GNM head preview: mesh topology from the server, posed vertices per frame, and the
+    // projected sample points for the 2-D overlay layer.
+    gnmMesh: null,
+    gnmFrames: new Map(),
+    gnmScreen: null,
+    gnmLitCache: null,
+    gnmHeadOffset: 1.0,
+    gnmHeadScale: 1.0,
     center: [0, 0.9, 0],
     span: 2.2,
     bodyHeight: 1.7,
@@ -749,48 +758,45 @@ RGB.StageRenderer = function (canvas, options) {
   // track, not a reconstruction of the head's surface.
   const FACE_STRIDE = 478 * 3;
 
+  // The skeleton's head frame from the BODY axes only: `up` from hips to head and `front`
+  // from the shoulder line (hips line as fallback). The head joint's own rotation is
+  // deliberately ignored: a head bone that turns with the camera must not drag the face
+  // or head overlay around; the overlay stays aligned with the skeleton's forward.
+  function skeletonHeadFrame(parsed, joints) {
+    const rig = parsed && joints ? avatarRig(parsed) : null;
+    const head = rig && rig.head >= 0 && joints[rig.head] ? joints[rig.head] : null;
+    const hips = rig && rig.hips >= 0 && joints[rig.hips] ? joints[rig.hips] : null;
+    let up = head && hips ? sub(head, hips) : [0, 1, 0];
+    if (lengthOf(up) < 1e-5) up = [0, 1, 0];
+    up = normalize(up);
+    let across = null;
+    if (rig) {
+      if (rig.shoulder[0] >= 0 && rig.shoulder[1] >= 0 &&
+          joints[rig.shoulder[0]] && joints[rig.shoulder[1]])
+        across = sub(joints[rig.shoulder[1]], joints[rig.shoulder[0]]);
+      else if (rig.hip[0] >= 0 && rig.hip[1] >= 0 &&
+               joints[rig.hip[0]] && joints[rig.hip[1]])
+        across = sub(joints[rig.hip[1]], joints[rig.hip[0]]);
+    }
+    if (across && lengthOf(across) > 1e-5) {
+      across = normalize(sub(across, scale(up, dot(across, up))));
+    } else {
+      across = [1, 0, 0];
+    }
+    const front = normalize(cross(up, across));
+    const right = normalize(cross(up, front));
+    return {head, up, front, right, subjectRight: scale(right, -1)};
+  }
+
   function facePointsOnHead(parsed, joints, frame) {
     const track = state.faceTrack;
     if (!track || !track.points) return null;
     const frames = Math.floor(track.points.length / FACE_STRIDE);
     if (frame < 0 || frame >= frames) return null;
-    const rig = avatarRig(parsed);
-    const head = rig.head >= 0 ? joints[rig.head] : null;
-    const hips = rig.hips >= 0 ? joints[rig.hips] : null;
+    const frameAxes = skeletonHeadFrame(parsed, joints);
+    const head = frameAxes.head;
     if (!head) return null;
-    // The head's own axes, from the take's forward kinematics — not the camera. A BVH joint
-    // carries no rest rotation, so its world basis at rest *is* the take's frame; whatever the
-    // joint's rotation does to that basis is the head's turn. The face plane therefore follows
-    // the head, and turns away from the viewer when the actor looks away.
-    const poseFrames = parsed && parsed.frames ? parsed.frames.length : 0;
-    const headMatrix = poseFrames
-      ? view.poseAt(parsed, Math.min(frame, poseFrames - 1))[rig.head] : null;
-    let up;
-    let front;
-    if (headMatrix) {
-      up = [headMatrix[1], headMatrix[5], headMatrix[9]];        // the joint's own Y
-      front = [headMatrix[2], headMatrix[6], headMatrix[10]];    // and its Z, the face's forward
-    } else {
-      up = hips ? sub(head, hips) : [0, 1, 0];
-      front = [0, 0, 1];
-    }
-    if (lengthOf(up) < 1e-5) up = [0, 1, 0];
-    up = normalize(up);
-    // Which side the body faces, from the shoulder line: the take's rest frame may have the
-    // model turned around, and the face must not be painted on backwards.
-    let across = null;
-    if (rig.shoulder[0] >= 0 && rig.shoulder[1] >= 0 &&
-        joints[rig.shoulder[0]] && joints[rig.shoulder[1]])
-      across = sub(joints[rig.shoulder[1]], joints[rig.shoulder[0]]);
-    if (across && lengthOf(across) > 1e-5) {
-      // `across` is the subject's own right (right shoulder minus left). With up that gives
-      // forward as up × right, not right × up — the other order turns the face around.
-      across = normalize(sub(across, scale(up, dot(across, up))));
-      const bodyForward = normalize(cross(up, across));
-      if (dot(front, bodyForward) < 0) front = scale(front, -1);
-    }
-    front = normalize(sub(front, scale(up, dot(front, up))));
-    const right = normalize(cross(up, front));
+    const { up, front, right } = frameAxes;
     const points = track.points;
     const base = frame * FACE_STRIDE;
     let lowX = Infinity, highX = -Infinity, lowY = Infinity, highY = -Infinity;
@@ -824,6 +830,107 @@ RGB.StageRenderer = function (canvas, options) {
                   add(scale(up, -y * k), scale(front, z * k * 0.5)))));
     }
     return out;
+  }
+
+  // --- GNM head preview ------------------------------------------------------
+  // The server computes each frame's posed GNM vertices from the fitted parameters
+  // (face_gnm.npz) with the C++ GNM forward; they arrive in the fitter camera frame
+  // (x right, y down, z away from the viewer). The head is laid on the actor's head
+  // the same way the tracked face is: the head joint gives the centre and the axes.
+  // Reference head box of the GNM Head v4 template (metres): the head vertices sit
+  // above the neck; the mesh also carries a neck/shoulder bust. Scaling the head to
+  // the avatar's head size uses this box, not the whole mesh bounding box.
+  const GNM_HEAD_CENTRE = [0.0, 0.2836, 0.0388];
+  const GNM_HEAD_HEIGHT = 0.2471;
+  const GNM_HEAD_WIDTH = 0.1828;
+
+  function gnmPlacement(parsed, joints) {
+    const headSize = Math.max(0.12, (state.bodyHeight || 1.7) * 0.145);
+    const scaleFactor = state.gnmHeadScale > 0 ? state.gnmHeadScale : 1.0;
+    const offset = Number.isFinite(state.gnmHeadOffset) ? state.gnmHeadOffset : 1.0;
+    const frameAxes = skeletonHeadFrame(parsed, joints);
+    const up = frameAxes.up;
+    const front = frameAxes.front;
+    const subjectRight = frameAxes.subjectRight;
+    const k = (headSize * scaleFactor) / GNM_HEAD_HEIGHT;
+    let centre = [0, 1.0, 0];
+    if (frameAxes.head) centre = add(frameAxes.head, scale(up, 0.42 * headSize));
+    centre = add(centre, scale(subjectRight, offset * GNM_HEAD_WIDTH * k));
+    return {centre, up, front, subjectRight, k};
+  }
+
+  function gnmWorldVertices(vertices, placement) {
+    // The server returns the head in canonical template coordinates (no head-pose
+    // rotation or translation): +x is the subject's left, +y up, +z forward.
+    const k = placement.k;
+    const { centre, up, front, subjectRight } = placement;
+    const cx = GNM_HEAD_CENTRE[0], cy = GNM_HEAD_CENTRE[1], cz = GNM_HEAD_CENTRE[2];
+    const out = new Float32Array(vertices.length);
+    for (let index = 0; index < vertices.length; index += 3) {
+      const rx = (vertices[index] - cx) * k;
+      const ry = (vertices[index + 1] - cy) * k;
+      const rz = (vertices[index + 2] - cz) * k;
+      out[index] = centre[0] - subjectRight[0] * rx + up[0] * ry + front[0] * rz;
+      out[index + 1] = centre[1] - subjectRight[1] * rx + up[1] * ry + front[1] * rz;
+      out[index + 2] = centre[2] - subjectRight[2] * rx + up[2] * ry + front[2] * rz;
+    }
+    return out;
+  }
+
+  function buildGnmLitWorld(world, mesh) {
+    const count = mesh.vertexCount;
+    const faces = mesh.triangles;
+    const normals = new Float32Array(count * 3);
+    for (let triangle = 0; triangle < faces.length; triangle += 3) {
+      const a = faces[triangle] * 3;
+      const b = faces[triangle + 1] * 3;
+      const c = faces[triangle + 2] * 3;
+      const ux = world[b] - world[a], uy = world[b + 1] - world[a + 1],
+            uz = world[b + 2] - world[a + 2];
+      const vx = world[c] - world[a], vy = world[c + 1] - world[a + 1],
+            vz = world[c + 2] - world[a + 2];
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      for (const vertex of [a, b, c]) {
+        normals[vertex] += nx;
+        normals[vertex + 1] += ny;
+        normals[vertex + 2] += nz;
+      }
+    }
+    const data = new Float32Array(faces.length * 6);
+    for (let index = 0; index < faces.length; index += 1) {
+      const vertex = faces[index] * 3;
+      const offset = index * 6;
+      data[offset] = world[vertex];
+      data[offset + 1] = world[vertex + 1];
+      data[offset + 2] = world[vertex + 2];
+      const nx = normals[vertex], ny = normals[vertex + 1], nz = normals[vertex + 2];
+      const length = Math.hypot(nx, ny, nz) || 1;
+      data[offset + 3] = nx / length;
+      data[offset + 4] = ny / length;
+      data[offset + 5] = nz / length;
+    }
+    return data;
+  }
+
+  function drawGnmHeadLit(mvp, data) {
+    if (!data || !data.length) return;
+    gl.useProgram(lit.program);
+    gl.uniformMatrix4fv(lit.un.uMvp, false, new Float32Array(mvp));
+    gl.uniform3fv(lit.un.uColor, new Float32Array([0.87, 0.73, 0.62]));
+    gl.bindBuffer(gl.ARRAY_BUFFER, litBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(lit.at.aPosition);
+    gl.vertexAttribPointer(lit.at.aPosition, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(lit.at.aNormal);
+    gl.vertexAttribPointer(lit.at.aNormal, 3, gl.FLOAT, false, 24, 12);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+    gl.drawArrays(gl.TRIANGLES, 0, data.length / 6);
   }
 
   function pushAvatarBox(from, to, width, depth) {
@@ -1377,6 +1484,56 @@ RGB.StageRenderer = function (canvas, options) {
     return turn;
   }
 
+  // A frame of the character's baked surface with its ARKit-driven shape keys applied.
+  // The baked vertices are the neutral skin; each key's bind-space displacement is carried
+  // by the head bone's own world rotation and the take's yaw — the same R · C · Z(turn)
+  // the skinned path uses — and added to the face mesh's vertices.
+  function characterFrameVertices(character, baked) {
+    const expression = character.expression;
+    if (!expression || !expression.bindings.length) return baked.data;
+    const cache = character.morphCache;
+    if (cache && cache.frame === baked.frame && cache.source === baked.data &&
+        cache.expression === expression) return cache.vertices;
+    const vertices = new Float32Array(baked.data);
+    const parsed = character.parsed;
+    if (!parsed || !parsed.frames || !parsed.frames.length) return vertices;
+    const frame = Math.max(0, Math.min(baked.frame, expression.frames - 1));
+    const base = frame * expression.stride;
+    const world = view.poseAt(parsed, Math.min(baked.frame, parsed.frames.length - 1));
+    const head = world[character.headJoint >= 0 ? character.headJoint : 0] || world[0];
+    const yaw = characterYawTurn(character);
+    const yawC = Math.cos(yaw);
+    const yawS = Math.sin(yaw);
+    const m00 = yawC * head[0] - yawS * head[2];
+    const m01 = -yawS * head[0] - yawC * head[2];
+    const m02 = head[1];
+    const m10 = yawC * head[4] - yawS * head[6];
+    const m11 = -yawS * head[4] - yawC * head[6];
+    const m12 = head[5];
+    const m20 = yawC * head[8] - yawS * head[10];
+    const m21 = -yawS * head[8] - yawC * head[10];
+    const m22 = head[9];
+    for (const binding of expression.bindings) {
+      const weight = expression.weights[base + binding.column];
+      if (!weight) continue;
+      const deltas = binding.deltas;
+      const start = binding.keyOffset;
+      const count = binding.vertexCount;
+      for (let vertex = 0; vertex < count; vertex += 1) {
+        const dx = deltas[start + vertex * 3] * weight;
+        const dy = deltas[start + vertex * 3 + 1] * weight;
+        const dz = deltas[start + vertex * 3 + 2] * weight;
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const at = (binding.vertexBase + vertex) * 3;
+        vertices[at] += m00 * dx + m01 * dy + m02 * dz;
+        vertices[at + 1] += m10 * dx + m11 * dy + m12 * dz;
+        vertices[at + 2] += m20 * dx + m21 * dy + m22 * dz;
+      }
+    }
+    character.morphCache = {frame: baked.frame, source: baked.data, expression, vertices};
+    return vertices;
+  }
+
   function buildCharacterSurface(character, frame, shift) {
     const rig = character.rig;
     if (!rig || !rig.meshes.length) return null;
@@ -1527,7 +1684,7 @@ RGB.StageRenderer = function (canvas, options) {
     const cache = character.litCache || (character.litCache = new Map());
     const cached = cache.get(baked.frame);
     if (cached) return cached;
-    const vertices = baked.data;
+    const vertices = characterFrameVertices(character, baked);
     const faces = character.mesh.faces;
     const normals = new Float32Array(vertices.length);
     for (let face = 0; face + 2 < faces.length; face += 3) {
@@ -1581,7 +1738,7 @@ RGB.StageRenderer = function (canvas, options) {
     const cache = character.texturedCache || (character.texturedCache = new Map());
     const cached = cache.get(baked.frame);
     if (cached) return cached;
-    const vertices = baked.data;
+    const vertices = characterFrameVertices(character, baked);
     const faces = character.mesh.faces;
     // One contiguous run per material, in triangle order: the material stream arrives per
     // triangle and is written in the same order as the faces.
@@ -1883,6 +2040,7 @@ RGB.StageRenderer = function (canvas, options) {
                   badge.joints.slice(0, 22).concat([badge.joints[0]]));
     }
     if (state.faceScreen) drawFaceScreen(context);
+    if (state.overlays.gnmPoints && state.gnmScreen) drawGnmPointsScreen(context);
     drawGizmo(context);
   }
 
@@ -1909,6 +2067,17 @@ RGB.StageRenderer = function (canvas, options) {
       const point = screen[index];
       if (!point || point[2] <= 0) continue;
       context.fillRect(point[0] - 1, point[1] - 1, 2, 2);
+    }
+  }
+
+  // GNM sample points projected from the head (the 729 GLR landmark vertices).
+  function drawGnmPointsScreen(context) {
+    const screen = state.gnmScreen;
+    context.fillStyle = "rgba(255, 196, 92, 0.95)";
+    for (let index = 0; index < screen.length; index += 1) {
+      const point = screen[index];
+      if (!point || point[2] <= 0) continue;
+      context.fillRect(point[0] - 1.5, point[1] - 1.5, 3, 3);
     }
   }
 
@@ -2074,6 +2243,57 @@ RGB.StageRenderer = function (canvas, options) {
       drawCharacterSurface(mvp, state.character, state.frame,
                            state.characterShift || [0, 0, 0]);
       state.meshPresented = true;
+    }
+    // GNM head preview (mesh) and its sample points (projected for the 2-D layer).
+    state.gnmScreen = null;
+    {
+      const gnmMesh = state.gnmMesh;
+      let gnmFrame = state.frame;
+      let gnmVertices = gnmMesh ? state.gnmFrames.get(gnmFrame) : null;
+      // During playback the exact frame's vertices may still be on their way from the
+      // server: hold the nearest cached frame instead of dropping the head for a frame.
+      if (gnmMesh && !gnmVertices && state.gnmFrames.size) {
+        let bestFrame = -1;
+        let bestDistance = 17;
+        for (const key of state.gnmFrames.keys()) {
+          const distance = Math.abs(key - gnmFrame);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            bestFrame = key;
+          }
+        }
+        if (bestFrame >= 0) {
+          gnmFrame = bestFrame;
+          gnmVertices = state.gnmFrames.get(bestFrame);
+        }
+      }
+      if (gnmMesh && gnmVertices &&
+          (state.overlays.gnmHead || state.overlays.gnmPoints)) {
+        const placement = gnmPlacement(parsed, joints);
+        let world = null;
+        if (state.overlays.gnmHead) {
+          const cached = state.gnmLitCache;
+          const fresh = cached && cached.frame === gnmFrame && cached.mesh === gnmMesh &&
+                        cached.source === gnmVertices;
+          if (!fresh) {
+            world = gnmWorldVertices(gnmVertices, placement);
+            state.gnmLitCache = {frame: gnmFrame, mesh: gnmMesh,
+                                 source: gnmVertices,
+                                 data: buildGnmLitWorld(world, gnmMesh)};
+          }
+          drawGnmHeadLit(mvp, state.gnmLitCache.data);
+          state.stats.gnm = state.gnmLitCache.data.length / 6;
+        }
+        if (state.overlays.gnmPoints) {
+          if (!world) world = gnmWorldVertices(gnmVertices, placement);
+          const marks = [];
+          for (let index = 0; index < gnmMesh.landmarks.length; index += 1) {
+            const vertex = gnmMesh.landmarks[index] * 3;
+            marks.push([world[vertex], world[vertex + 1], world[vertex + 2]]);
+          }
+          state.gnmScreen = project(marks);
+        }
+      }
     }
     // Every visible actor keeps its name above the mesh, like the reference.
     state.actorBadges = actors.map((actor) => ({
@@ -2383,6 +2603,34 @@ RGB.StageRenderer = function (canvas, options) {
       requestDraw();
     },
     hasFace() { return Boolean(state.faceTrack); },
+    // GNM head preview: mesh {vertexCount, triangles, landmarks} and per-frame vertices.
+    setGnmMesh(mesh) {
+      state.gnmMesh = mesh || null;
+      state.gnmFrames = new Map();
+      state.gnmLitCache = null;
+      state.gnmScreen = null;
+      requestDraw();
+    },
+    setGnmFrame(frame, vertices) {
+      if (!state.gnmMesh) return;
+      state.gnmFrames.set(frame, vertices);
+      while (state.gnmFrames.size > 64) {
+        const oldest = state.gnmFrames.keys().next().value;
+        if (oldest === frame) break;
+        state.gnmFrames.delete(oldest);
+      }
+      state.gnmLitCache = null;
+      requestDraw();
+    },
+    // GNM head overlay layout: right offset in head widths (default 1 = one head to the
+    // right of the head bone) and a scale multiplier on the auto-matched head size.
+    setGnmHeadLayout(layout) {
+      if (!layout) return;
+      if (Number.isFinite(layout.offset)) state.gnmHeadOffset = layout.offset;
+      if (Number.isFinite(layout.scale) && layout.scale > 0) state.gnmHeadScale = layout.scale;
+      state.gnmLitCache = null;
+      requestDraw();
+    },
     setContacts(doc) {
       state.contacts = doc || null;
       requestDraw();

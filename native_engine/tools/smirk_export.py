@@ -244,7 +244,10 @@ def build_graph(encoder, flame, embedding_path):
             tris = torch.index_select(self.flame_faces_tensor, 0, self.lmk_face_idx)
             sampled = vertices[:, tris, :]                      # B x L x 3 x 3
             lmk = torch.einsum("blfi,lf->bli", sampled, self.lmk_bary)
-            return lmk, eyelid, outputs["jaw_params"], outputs["pose_params"], outputs["cam"]
+            # betas and the full 15-DOF pose are the raw FLAME coefficients the native
+            # head forward consumes; exposing them lets the C++ stage write flame_coeff.npz.
+            return (lmk, eyelid, outputs["jaw_params"], outputs["pose_params"],
+                    outputs["cam"], betas, full_pose)
 
     return Graph().eval()
 
@@ -314,7 +317,7 @@ def main():
     if not (diff < 1e-5):
         raise SystemExit("landmark parity failed")
 
-    names = ["lmk", "eyelid", "jaw", "pose", "cam"]
+    names = ["lmk", "eyelid", "jaw", "pose", "cam", "betas", "flame_pose"]
     torch.onnx.export(
         graph, (sample,), str(out),
         input_names=["image"], output_names=names,

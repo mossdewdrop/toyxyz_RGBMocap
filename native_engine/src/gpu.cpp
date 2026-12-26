@@ -9,6 +9,9 @@
 #endif
 
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
 
 namespace gpu {
 namespace {
@@ -57,63 +60,97 @@ constexpr const char* kMissingEntries = "libnvidia-ml.so.1 is missing required e
 
 }  // namespace
 
+struct NvmlApi {
+    Library library = nullptr;
+    InitFn init = nullptr;
+    ShutdownFn shutdown = nullptr;
+    CountFn count_devices = nullptr;
+    HandleFn device_handle = nullptr;
+    NameFn device_name = nullptr;
+    MemoryFn device_memory = nullptr;
+    CapabilityFn device_cc = nullptr;
+    DriverFn driver_version = nullptr;
+    bool tried = false;
+    bool ready = false;
+    std::string error;
+};
+
+// Opening and initialising NVML once per process: every dlopen + nvmlInit leaks
+// an eventfd on Linux, and the stage poller calls query() every 400 ms, which
+// exhausts the process file-descriptor limit on a long stage.
+NvmlApi& nvml_api() {
+    static std::mutex mutex;
+    static NvmlApi api;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (api.tried) return api;
+    api.tried = true;
+    api.library = open_library();
+    if (api.library == nullptr) {
+        api.error = kMissingLibrary;
+        return api;
+    }
+    api.init = resolve<InitFn>(api.library, "nvmlInit_v2");
+    api.shutdown = resolve<ShutdownFn>(api.library, "nvmlShutdown");
+    api.count_devices = resolve<CountFn>(api.library, "nvmlDeviceGetCount_v2");
+    api.device_handle = resolve<HandleFn>(api.library, "nvmlDeviceGetHandleByIndex_v2");
+    api.device_name = resolve<NameFn>(api.library, "nvmlDeviceGetName");
+    api.device_memory = resolve<MemoryFn>(api.library, "nvmlDeviceGetMemoryInfo");
+    api.device_cc = resolve<CapabilityFn>(api.library, "nvmlDeviceGetCudaComputeCapability");
+    api.driver_version = resolve<DriverFn>(api.library, "nvmlSystemGetDriverVersion");
+    if (api.init == nullptr || api.shutdown == nullptr || api.count_devices == nullptr ||
+        api.device_handle == nullptr || api.device_name == nullptr ||
+        api.device_memory == nullptr || api.device_cc == nullptr) {
+        close_library(api.library);
+        api.library = nullptr;
+        api.error = kMissingEntries;
+        return api;
+    }
+    if (api.init() != kNvmlSuccess) {
+        close_library(api.library);
+        api.library = nullptr;
+        api.error = "nvmlInit failed";
+        return api;
+    }
+    api.ready = true;
+    return api;
+}
+
 Info query() {
     Info info;
-    const Library library = open_library();
-    if (library == nullptr) {
-        info.error = kMissingLibrary;
-        return info;
-    }
-    const InitFn init = resolve<InitFn>(library, "nvmlInit_v2");
-    const ShutdownFn shutdown = resolve<ShutdownFn>(library, "nvmlShutdown");
-    const CountFn count_devices = resolve<CountFn>(library, "nvmlDeviceGetCount_v2");
-    const HandleFn device_handle = resolve<HandleFn>(library, "nvmlDeviceGetHandleByIndex_v2");
-    const NameFn device_name = resolve<NameFn>(library, "nvmlDeviceGetName");
-    const MemoryFn device_memory = resolve<MemoryFn>(library, "nvmlDeviceGetMemoryInfo");
-    const CapabilityFn device_cc =
-        resolve<CapabilityFn>(library, "nvmlDeviceGetCudaComputeCapability");
-    if (init == nullptr || shutdown == nullptr || count_devices == nullptr ||
-        device_handle == nullptr || device_name == nullptr || device_memory == nullptr ||
-        device_cc == nullptr) {
-        close_library(library);
-        info.error = kMissingEntries;
-        return info;
-    }
-    if (init() != kNvmlSuccess) {
-        close_library(library);
-        info.error = "nvmlInit failed";
+    NvmlApi& api = nvml_api();
+    if (!api.ready) {
+        info.error = api.error;
         return info;
     }
     info.available = true;
-    if (const DriverFn driver_version = resolve<DriverFn>(library, "nvmlSystemGetDriverVersion")) {
+    if (api.driver_version != nullptr) {
         char driver[80] = {0};
-        if (driver_version(driver, sizeof(driver)) == kNvmlSuccess) info.driver = driver;
+        if (api.driver_version(driver, sizeof(driver)) == kNvmlSuccess) info.driver = driver;
     }
     unsigned int count = 0;
-    if (count_devices(&count) != kNvmlSuccess) count = 0;
+    if (api.count_devices(&count) != kNvmlSuccess) count = 0;
     for (unsigned int index = 0; index < count; ++index) {
         nvmlDevice device = nullptr;
-        if (device_handle(index, &device) != kNvmlSuccess) continue;
+        if (api.device_handle(index, &device) != kNvmlSuccess) continue;
         Device record;
         char name[96] = {0};
-        if (device_name(device, name, sizeof(name)) != kNvmlSuccess) std::strcpy(name, "unknown");
+        if (api.device_name(device, name, sizeof(name)) != kNvmlSuccess)
+            std::strcpy(name, "unknown");
         // Device names are the only user-visible text; keep them on one line.
         for (char* character = name; *character != '\0'; ++character)
             if (*character == '\n' || *character == '\r') *character = ' ';
         record.name = name;
         NvmlMemory memory = {0, 0, 0};
-        if (device_memory(device, &memory) == kNvmlSuccess) {
+        if (api.device_memory(device, &memory) == kNvmlSuccess) {
             record.total_bytes = memory.total;
             record.free_bytes = memory.free;
         }
-        if (device_cc(device, &record.cc_major, &record.cc_minor) != kNvmlSuccess) {
+        if (api.device_cc(device, &record.cc_major, &record.cc_minor) != kNvmlSuccess) {
             record.cc_major = 0;
             record.cc_minor = 0;
         }
         info.devices.push_back(std::move(record));
     }
-    shutdown();
-    close_library(library);
     return info;
 }
 

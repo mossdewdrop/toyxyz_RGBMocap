@@ -1,7 +1,11 @@
 // The face stage's channels as ARKit blendshape weights, for a blendshape head.
 //
-// usage: face_arkit_export --face face_params.npz [--glb head.glb|head.vrm]
-//                          [--names list.json] [--mmd-morphs] [--out face_arkit.json]
+// usage: face_arkit_export (--face face_params.npz | --gnm face_gnm.npz)
+//                          [--glb head.glb|head.vrm] [--names list.json]
+//                          [--mmd-morphs] [--out face_arkit.json]
+// With `--gnm`, the 52 ARKit weights come straight from the GNM backend's
+// face_gnm.npz `arkit` track (GNM expression -> OpenXR mapper -> ARKit-52)
+// instead of the 24-channel -> ARKit table.
 //
 // The document names the whole ARKit vocabulary (a `.vrm` works as the head: it is a GLB), and
 // `--names` replaces it with a target rig's own list — any count, either spelling of a side — so a
@@ -125,6 +129,7 @@ double number_at(const artifacts::Array* array, size_t index) {
 
 int main(int argc, char** argv) {
     const std::string face_path = option(argc, argv, "--face");
+    const std::string gnm_path = option(argc, argv, "--gnm");
     const std::string glb_path = option(argc, argv, "--glb");
     const std::string names_path = option(argc, argv, "--names");
     const std::string coverage_path = option(argc, argv, "--coverage");
@@ -132,34 +137,70 @@ int main(int argc, char** argv) {
     bool mmd_morphs = false;
     for (int index = 1; index < argc; ++index)
         if (std::strcmp(argv[index], "--mmd-morphs") == 0) mmd_morphs = true;
-    if (face_path.empty()) {
+    if (face_path.empty() && gnm_path.empty()) {
         std::fprintf(stderr,
-                     "usage: face_arkit_export --face <face_params.npz> [--glb <head.glb|head.vrm>] "
-                     "[--names <list.json|list.txt>] [--mmd-morphs] [--coverage <coverage.json>] "
-                     "[--out <face_arkit.json>]\n");
+                     "usage: face_arkit_export (--face <face_params.npz> | --gnm <face_gnm.npz>) "
+                     "[--glb <head.glb|head.vrm>] [--names <list.json|list.txt>] [--mmd-morphs] "
+                     "[--coverage <coverage.json>] [--out <face_arkit.json>]\n");
         return 2;
     }
     std::string error;
-    artifacts::Archive face;
-    if (!artifacts::load_any(face_path, face, error)) {
-        std::fprintf(stderr, "face_arkit_export: %s\n", error.c_str());
-        return 1;
-    }
-    const artifacts::Array* values = face.find("values");
-    if (values == nullptr || values->shape.size() != 2 ||
-        values->shape[1] != static_cast<int64_t>(face::names().size())) {
-        std::fprintf(stderr, "face_arkit_export: values must be frames x %zu\n",
-                     face::names().size());
-        return 1;
-    }
-    const int64_t frames = values->shape[0];
-    std::vector<float> channels(static_cast<size_t>(frames) * face::names().size(), 0.0f);
-    for (size_t index = 0; index < channels.size(); ++index)
-        channels[index] = static_cast<float>(number_at(values, index));
-
+    const bool use_gnm = !gnm_path.empty();
+    int64_t frames = 0;
     double fps = 30.0;
-    if (const artifacts::Array* rate = face.find("fps"))
-        if (rate->count() > 0) fps = number_at(rate, 0);
+    size_t table_columns = 0;
+    std::vector<std::string> table_names;
+    std::vector<float> weights;
+    if (use_gnm) {
+        artifacts::Archive gnm;
+        if (!artifacts::load_any(gnm_path, gnm, error)) {
+            std::fprintf(stderr, "face_arkit_export: %s\n", error.c_str());
+            return 1;
+        }
+        const artifacts::Array* arkit = gnm.find("arkit");
+        const size_t canonical_count = face_arkit::canonical().size();
+        if (arkit == nullptr || canonical_count == 0 ||
+            arkit->count() % static_cast<int64_t>(canonical_count) != 0) {
+            std::fprintf(stderr,
+                         "face_arkit_export: --gnm needs an arkit track (frames x %zu)\n",
+                         canonical_count);
+            return 1;
+        }
+        frames = arkit->count() / static_cast<int64_t>(canonical_count);
+        table_columns = canonical_count;
+        table_names = face_arkit::canonical();
+        weights.resize(static_cast<size_t>(frames) * canonical_count);
+        for (size_t index = 0; index < weights.size(); ++index) {
+            const double value = number_at(arkit, index);
+            weights[index] = static_cast<float>(std::min(1.0, std::max(0.0, value)));
+        }
+        if (const artifacts::Array* rate = gnm.find("fps"))
+            if (rate->count() > 0) fps = number_at(rate, 0);
+    } else {
+        artifacts::Archive face;
+        if (!artifacts::load_any(face_path, face, error)) {
+            std::fprintf(stderr, "face_arkit_export: %s\n", error.c_str());
+            return 1;
+        }
+        const artifacts::Array* values = face.find("values");
+        if (values == nullptr || values->shape.size() != 2 ||
+            values->shape[1] != static_cast<int64_t>(face::names().size())) {
+            std::fprintf(stderr, "face_arkit_export: values must be frames x %zu\n",
+                         face::names().size());
+            return 1;
+        }
+        frames = values->shape[0];
+        std::vector<float> channels(static_cast<size_t>(frames) * face::names().size(), 0.0f);
+        for (size_t index = 0; index < channels.size(); ++index)
+            channels[index] = static_cast<float>(number_at(values, index));
+        if (const artifacts::Array* rate = face.find("fps"))
+            if (rate->count() > 0) fps = number_at(rate, 0);
+        table_columns = face_arkit::weights().size();
+        table_names.reserve(table_columns);
+        for (const face_arkit::Weight& weight : face_arkit::weights())
+            table_names.push_back(weight.name);
+        weights = face_arkit::compute(channels, frames);
+    }
 
     // The document speaks the whole ARKit set, not just the 28 names this stage drives: a consumer
     // reads a fixed vocabulary and finds a zero where the mapping has nothing to say. `--names`
@@ -186,7 +227,14 @@ int main(int argc, char** argv) {
         for (const std::string& name : output_names)
             if (shown.count(face_arkit::key(name)) != 0) kept.push_back(name);
         output_names.swap(kept);
-        absent = face_arkit::missing(model_names);
+        if (use_gnm) {
+            std::set<std::string> shown_keys;
+            for (const std::string& name : model_names) shown_keys.insert(face_arkit::key(name));
+            for (const std::string& name : face_arkit::canonical())
+                if (shown_keys.count(face_arkit::key(name)) == 0) absent.push_back(name);
+        } else {
+            absent = face_arkit::missing(model_names);
+        }
         std::printf("head: %zu blendshapes, %zu names asked for, %zu the head cannot show; "
                     "%zu written\n",
                     model_names.size(), asked, absent.size(), output_names.size());
@@ -217,9 +265,8 @@ int main(int argc, char** argv) {
     // Which driven weight fills each output name; -1 is a name this stage leaves at zero.
     std::vector<int> source(output_names.size(), -1);
     for (size_t slot = 0; slot < output_names.size(); ++slot)
-        for (size_t index = 0; index < face_arkit::weights().size(); ++index)
-            if (face_arkit::key(output_names[slot]) ==
-                face_arkit::key(face_arkit::weights()[index].name)) {
+        for (size_t index = 0; index < table_names.size(); ++index)
+            if (face_arkit::key(output_names[slot]) == face_arkit::key(table_names[index])) {
                 source[slot] = static_cast<int>(index);
                 break;
             }
@@ -234,8 +281,8 @@ int main(int argc, char** argv) {
             const std::string wanted = face_arkit::key(output_names[slot]);
             for (const face_arkit::MmdMorph& morph : face_arkit::mmd_morphs()) {
                 if (face_arkit::key(morph.morph) != wanted) continue;
-                for (size_t index = 0; index < face_arkit::weights().size(); ++index) {
-                    const char* name = face_arkit::weights()[index].name;
+                for (size_t index = 0; index < table_names.size(); ++index) {
+                    const char* name = table_names[index].c_str();
                     if (std::strcmp(name, morph.first) == 0 && mmd_first[slot] < 0)
                         mmd_first[slot] = static_cast<int>(index);
                     if (morph.second != nullptr && std::strcmp(name, morph.second) == 0 &&
@@ -247,7 +294,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    const std::vector<float> weights = face_arkit::compute(channels, frames);
     const size_t driven = static_cast<size_t>(std::count_if(
         source.begin(), source.end(), [](int index) { return index >= 0; }));
     const size_t aliased = static_cast<size_t>(std::count_if(
@@ -268,7 +314,7 @@ int main(int argc, char** argv) {
     for (const std::string& name : face_arkit::pose_channels()) pose.push(Value(name));
     document.set("pose", std::move(pose));
     Value rows = Value::array();
-    const size_t table = face_arkit::weights().size();
+    const size_t table = table_columns;
     for (int64_t frame = 0; frame < frames; ++frame) {
         Value row = Value::array();
         for (size_t slot = 0; slot < output_names.size(); ++slot) {

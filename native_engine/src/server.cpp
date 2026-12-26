@@ -53,6 +53,7 @@ inline int closesocket(SOCKET socket) { return ::close(socket); }
 #include <vector>
 
 #include "artifacts.h"
+#include "gnm.h"
 #include "blender.h"
 #include "dotenv.h"
 #include "foot_records.h"
@@ -1578,6 +1579,10 @@ Value describe_project(const fs::path& root, const fs::path& directory) {
                 fs::is_regular_file(directory / "flow_hamer_hands.npz", code));
     // The face stage's mesh, so the page knows whether there is a track to draw.
     project.set("has_face", fs::is_regular_file(directory / "face_landmarks.npy", code));
+    // The GNM backend's full output: parameters and sample landmarks for the viewer.
+    project.set("has_gnm", fs::is_regular_file(directory / "face_gnm.npz", code));
+    // The native FLAME head baked over this take, if the sidebar action has run.
+    project.set("has_flame", fs::is_regular_file(directory / "flame.npz", code));
 
     // A delivered BVH is current only while the receipt still matches it. Older
     // projects have no receipt at all, which is unknown rather than stale.
@@ -1726,6 +1731,18 @@ std::vector<ModelAsset> model_assets(const fs::path& root) {
         {"yolo_model", root / "models" / "yolo" / "yolov8x.pt"},
         {"reid_model", root / "models" / "reid" / "osnet_x0_25_msmt17.pth"},
         {"smplh_model", root / "models" / "body_models" / "smplh" / "neutral" / "model.npz"},
+        // GNM Head face backend: GMR (camera + image-only), GLR, mapper, shape model
+        // and the GLR landmark metadata.
+        {"gnm_gmr_graph", graphs / "face" / "gnm" / "gmr_head_camera.onnx"},
+        {"gnm_gmr_plain_graph", graphs / "face" / "gnm" / "gmr_head.onnx"},
+        {"gnm_glr_small_graph", graphs / "face" / "gnm" / "glr_head_small.onnx"},
+        {"gnm_glr_large_graph", graphs / "face" / "gnm" / "glr_head_large.onnx"},
+        {"gnm_mapper_graph", graphs / "face" / "gnm" / "gnm_openxr_mapper.onnx"},
+        {"gnm_shape_model", graphs / "face" / "gnm" / "gnm_head.npz"},
+        {"gnm_glr_meta", graphs / "face" / "gnm" / "glr_meta.json"},
+        {"gnm_expression_gram", graphs / "face" / "gnm" / "gnm_expression_gram.npz"},
+        {"gnm_convex_hull_tests",
+         graphs / "face" / "gnm" / "vertex_groups" / "convex_hull_tests.npz"},
     };
 }
 
@@ -2338,6 +2355,11 @@ struct ExportSettings {
     // (under `.incoming`) and `face_head_name` the name the dialog showed.
     std::string face_head;
     std::string face_head_name;
+    // The GNM head (GNM Head v4 mesh with the face stage's per-frame expression) in a blend
+    // project: the scene builder mounts it on the body's head like the viewport does.
+    bool gnm_head = false;
+    // Temporary test option: a generated Rigify Human rig (bones only) in the scene.
+    bool rigify_rig = false;
     // What was last exported: the file format the dialog was set to and the download
     // name the user typed. `name` empty means "never exported", so the UI falls back to
     // the take's own name instead of remembering a stale one.
@@ -2389,6 +2411,10 @@ bool read_export_settings(const fs::path& project, ExportSettings& out, std::str
             if (value->is_string()) out.face_head = value->text();
         if (const Value* value = record->find("face_head_name"))
             if (value->is_string()) out.face_head_name = value->text();
+        if (const Value* value = record->find("gnm_head"))
+            if (value->is_bool()) out.gnm_head = value->boolean();
+        if (const Value* value = record->find("rigify_rig"))
+            if (value->is_bool()) out.rigify_rig = value->boolean();
         if (const Value* value = record->find("format"))
             if (value->is_string()) out.format = value->text();
         if (const Value* value = record->find("name"))
@@ -2640,6 +2666,13 @@ struct FlowOptions {
     // under "auto" degrades to MediaPipe; under "smirk" the stage fails, which is what an
     // explicit request should do. Kept as a string so the value round-trips through the UI.
     std::string face_backend = "mediapipe";
+    // GNM refinement (backend gnm): Adam steps against the GLR landmarks, 0 =
+    // off, and whether the identity is refined as well.
+    int face_gnm_fit = 0;
+    bool face_gnm_fit_identity = false;
+    bool face_gnm_fit_focal = false;
+    int face_gnm_temporal = 0;
+    int face_gnm_calibration = 0;
     // -1 static camera, 0 automatic sampling, N every Nth frame (camera only).
     int camera_interval = 0;
     // The reference's Fast SAM switches. The native service is one fused, batched,
@@ -2689,9 +2722,20 @@ bool read_flow_options(const fs::path& project, FlowOptions& out, std::string& e
         if (const Value* backend = options->find("face_backend"))
             if (backend->is_string()) {
                 const std::string text = backend->text();
-                if (text == "mediapipe" || text == "smirk" || text == "auto")
+                if (text == "mediapipe" || text == "smirk" || text == "auto" ||
+                    text == "gnm")
                     out.face_backend = text;
             }
+        if (const Value* steps = options->find("face_gnm_fit"))
+            if (steps->is_number()) out.face_gnm_fit = static_cast<int>(steps->integer64());
+        if (const Value* identity = options->find("face_gnm_fit_identity"))
+            if (identity->is_bool()) out.face_gnm_fit_identity = identity->boolean();
+        if (const Value* focal = options->find("face_gnm_fit_focal"))
+            if (focal->is_bool()) out.face_gnm_fit_focal = focal->boolean();
+        if (const Value* temporal = options->find("face_gnm_temporal"))
+            if (temporal->is_number()) out.face_gnm_temporal = static_cast<int>(temporal->integer64());
+        if (const Value* calibration = options->find("face_gnm_calibration"))
+            if (calibration->is_number()) out.face_gnm_calibration = static_cast<int>(calibration->integer64());
     }
     // HaMeR refines hands every frame off Fast SAM, so it forces both on.
     if (out.hamer) {
@@ -2747,6 +2791,34 @@ fs::path person_results(const fs::path& project, int slot, const std::string& fo
     }
     if (root_owner > 0 && slot == root_owner) return project;
     return own;
+}
+
+// True when the project carries a GNM face output with its 52-channel ARKit
+// track (face_gnm.npz: arkit, frames x 52, canonical order).
+bool has_gnm_arkit(const fs::path& folder) {
+    std::error_code code;
+    const fs::path file = folder / "face_gnm.npz";
+    if (!fs::is_regular_file(file, code)) return false;
+    artifacts::Archive archive;
+    std::string error;
+    if (!artifacts::load_npz(file.generic_string(), archive, error)) return false;
+    const artifacts::Array* arkit = archive.find("arkit");
+    return arkit != nullptr && arkit->count() > 0 && arkit->count() % 52 == 0;
+}
+
+// The GNM track is the current face solve when it is at least as new as the
+// 24-channel face_params track beside it: a later MediaPipe/SMIRK run rewrites
+// face_params and leaves the older face_gnm.npz behind.
+bool gnm_arkit_current(const fs::path& folder) {
+    if (!has_gnm_arkit(folder)) return false;
+    std::error_code code;
+    const fs::path params = folder / "face_params.npz";
+    if (!fs::is_regular_file(params, code)) return true;
+    const auto gnm_time = fs::last_write_time(folder / "face_gnm.npz", code);
+    if (code) return true;
+    const auto params_time = fs::last_write_time(params, code);
+    if (code) return true;
+    return gnm_time >= params_time;
 }
 
 // One run: people first, then the motion chain, with every stage appending to the
@@ -3048,12 +3120,22 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
             // because that is the caller asking for it directly.
             bool face_wanted = true;
             std::string face_backend = "mediapipe";
+            int face_gnm_fit = 0;
+            bool face_gnm_fit_identity = false;
+            bool face_gnm_fit_focal = false;
+            int face_gnm_temporal = 0;
+            int face_gnm_calibration = 0;
             {
                 FlowOptions face_options;
                 std::string option_error;
                 if (read_flow_options(project, face_options, option_error)) {
                     face_wanted = face_options.face;
                     face_backend = face_options.face_backend;
+                    face_gnm_fit = face_options.face_gnm_fit;
+                    face_gnm_fit_identity = face_options.face_gnm_fit_identity;
+                    face_gnm_fit_focal = face_options.face_gnm_fit_focal;
+                    face_gnm_temporal = face_options.face_gnm_temporal;
+                    face_gnm_calibration = face_options.face_gnm_calibration;
                 }
             }
             // A blend job with a face deliverable runs it too: a head model, or a character
@@ -3082,8 +3164,41 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                 // from the default, so a MediaPipe project's command line is unchanged.
                 if (face_backend != "mediapipe")
                     face_arguments.insert(face_arguments.end(), {"--backend", face_backend});
+                if (face_backend == "gnm") {
+                    if (face_gnm_fit > 0)
+                        face_arguments.insert(face_arguments.end(),
+                                              {"--gnm-fit", std::to_string(face_gnm_fit)});
+                    if (face_gnm_fit_identity)
+                        face_arguments.insert(face_arguments.end(), {"--gnm-fit-identity"});
+                    if (face_gnm_fit_focal)
+                        face_arguments.insert(face_arguments.end(), {"--gnm-fit-focal"});
+                    if (face_gnm_temporal > 0)
+                        face_arguments.insert(face_arguments.end(),
+                                              {"--gnm-temporal", std::to_string(face_gnm_temporal)});
+                    if (face_gnm_calibration > 0)
+                        face_arguments.insert(face_arguments.end(),
+                                              {"--gnm-calibration", std::to_string(face_gnm_calibration)});
+                }
                 ok = run_stage("face", tools + platform::exe("face_track"), face_arguments,
                                true);
+                // A GNM face run carries its own 52-channel ARKit weights: map them
+                // into the project's standard ARKit track automatically, so a model
+                // with ARKit-52 shape keys picks it up on the next export.
+                if (ok && face_backend == "gnm" && has_gnm_arkit(fs::path(out_text))) {
+                    const fs::path gnm_out = fs::path(out_text) / "face_gnm.npz";
+                    const fs::path arkit_out = fs::path(out_text) / "face_arkit.json";
+                    std::vector<std::string> auto_args{
+                        "--gnm", gnm_out.generic_string(), "--out", arkit_out.generic_string()};
+                    void* auto_process = nullptr;
+                    std::string auto_error;
+                    if (spawn_logged(tools + platform::exe("face_arkit_export"), auto_args,
+                                     job->log, true, auto_process, auto_error)) {
+                        platform::wait(auto_process, 120000);
+                        platform::close_handle(auto_process);
+                    } else {
+                        log_line("face arkit auto: " + auto_error);
+                    }
+                }
             }
             // A face-only job is this stage and nothing else: it reads the tracking table
             // and writes `face_params.npz`, which no later stage consumes until an export
@@ -3420,6 +3535,27 @@ bool run_chain(const std::shared_ptr<Job>& job, const std::string& root_text,
                     }
                 }
                 if (settings.mesh && !character_body) arguments.push_back("--mesh");
+                if (settings.gnm_head) {
+                    // The GNM head is the fitted GNM Head v4 mesh; it needs the project's face
+                    // output and the shape model the server already serves the viewer from.
+                    const fs::path gnm_model =
+                        fs::path(services::graph_dir(root_text)) / "face" / "gnm" / "gnm_head.npz";
+                    if (fs::is_regular_file(project / "face_gnm.npz", model_code) &&
+                        fs::is_regular_file(gnm_model, model_code))
+                        arguments.insert(arguments.end(),
+                                         {"--gnm-head", "--gnm-model",
+                                          gnm_model.generic_string()});
+                }
+                {
+                    // The ARKit-52 -> Rigify Human face control table rides beside the face
+                    // track so a Rigify character in the project is keyed as well.
+                    const fs::path rigify_map =
+                        fs::path(root_text) / "models" / "face" / "rigify_face_map.json";
+                    if (fs::is_regular_file(rigify_map, model_code))
+                        arguments.insert(arguments.end(),
+                                         {"--rigify-map", rigify_map.generic_string()});
+                }
+                if (settings.rigify_rig) arguments.push_back("--rigify-rig");
                 if (character_body) {
                     arguments.insert(
                         arguments.end(),
@@ -4620,6 +4756,7 @@ Response route(const fs::path& root, const std::string& method,
                                 if (entry.first == "motion") where = folder / "motion.bvh";
                                 else if (entry.first == "map") where = home / "map.json";
                                 else if (entry.first == "rig") where = home / "rig.json";
+                                else if (entry.first == "face") where = folder / "face_gnm.npz";
                                 // The solver itself: a rebuilt retargeter answers differently, so
                                 // every take it wrote is stale until it runs again.
                                 else if (entry.first == "tool")
@@ -4785,6 +4922,17 @@ Response route(const fs::path& root, const std::string& method,
                                                    "--rig", home.generic_string(),
                                                    "--map", map_path.generic_string(),
                                                    "--out", take.generic_string()};
+                // The face stage's head pose corrects the body tracker's biased head pitch
+                // when both the face output and its camera track are there.
+                {
+                    const fs::path face_head = folder / "face_gnm.npz";
+                    const fs::path camera_track = folder / "flow_camera.npz";
+                    if (fs::is_regular_file(face_head, code) &&
+                        fs::is_regular_file(camera_track, code))
+                        arguments.insert(arguments.end(),
+                                         {"--face-head", face_head.generic_string(), "--camera",
+                                          camera_track.generic_string()});
+                }
                 arguments.push_back(align_hands ? "--align-hands" : "--no-align-hands");
                 if (root_motion != "reference")
                     arguments.insert(arguments.end(), {"--root-motion", root_motion});
@@ -4854,6 +5002,10 @@ Response route(const fs::path& root, const std::string& method,
                                                   "motion", source},
                                               {"map", map_path},
                                               {"rig", home / "rig.json"},
+                                              {"face", fs::is_regular_file(folder / "face_gnm.npz",
+                                                                           code)
+                                                           ? folder / "face_gnm.npz"
+                                                           : fs::path{}},
                                               {"tool", root / "engine" /
                                                            platform::exe("retarget_rig")},
                                               {"contacts", foot_lock ? contacts : fs::path{}}}) {
@@ -4967,6 +5119,15 @@ Response route(const fs::path& root, const std::string& method,
         return path.size() > suffix.size() &&
                path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
     };
+    // GNM viewer data: the head mesh topology, the posed vertices of one frame
+    // (computed from face_gnm.npz with the C++ GNM forward) and the 729 2-D
+    // sample landmarks the fitter uses.
+    const bool gnm_mesh_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/gnm/mesh");
+    const bool gnm_head_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/gnm/head");
+    const bool gnm_landmarks_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/gnm/landmarks2d");
     const bool copy_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/copy");
     const bool open_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/open");
     const bool trim_route = path.rfind("/api/projects/", 0) == 0 && ends_with("/trim");
@@ -4982,6 +5143,15 @@ Response route(const fs::path& root, const std::string& method,
     // vocabulary, with the project's own expression track keyed on it.
     const bool face_blend_route =
         path.rfind("/api/projects/", 0) == 0 && ends_with("/face/blend");
+    // The native FLAME head: run the forward as a stage over the take, then build the
+    // animated head into a portable `.blend`. Coefficients are external (a project
+    // `flame_coeff.npz`), or a neutral template when none was supplied.
+    const bool face_flame_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/face/flame");
+    // One unified face track: the ARKit weights, the head pose values and a FLAME reference
+    // in a single document, so a rig, an ARKit head and the FLAME head read one source.
+    const bool face_track_route =
+        path.rfind("/api/projects/", 0) == 0 && ends_with("/face/track");
     if (method == "POST" && path != "/api/jobs" && path != "/api/models" &&
         path != "/api/presets" && path.rfind("/api/presets/", 0) != 0 &&
         path != "/api/settings" && path != "/api/shutdown" &&
@@ -4989,7 +5159,8 @@ Response route(const fs::path& root, const std::string& method,
         !vrma_route &&
         !correction_route && !export_route && !copy_route && !open_route && !hands_route &&
         !preview_route && !trim_route && !options_route && !workspace_route &&
-        !face_arkit_route && !face_rig_route && !face_blend_route)
+        !face_arkit_route && !face_rig_route && !face_blend_route && !face_flame_route &&
+        !face_track_route)
         return error_response(405, "method not allowed");
     // `GET /api/projects/<id>/blend.zip` packs the portable Blender bundle: the
     // project it was built for, the clip beside it and the camera report.
@@ -5061,12 +5232,22 @@ Response route(const fs::path& root, const std::string& method,
         // The face stage's tracked 478-point mesh, in image pixels: the page draws it over the
         // clip, so a tracked take can be checked by eye.
         {"face_landmarks.npy", "application/octet-stream", false},
+        // The GNM backend's raw outputs: identity / expression / openxr / arkit.
+        {"face_gnm.npz", "application/octet-stream", true},
         // The face deliverables: ARKit weights, the rig binding and the points a rig binds.
         {"face_arkit.json", "application/json; charset=utf-8", true},
+        // The unified face track: ARKit weights, head pose values and a FLAME reference in one.
+        {"face_track.json", "application/json; charset=utf-8", true},
         {"face_rig.json", "application/json; charset=utf-8", true},
         {"face_points.json", "application/json; charset=utf-8", true},
         // The face Blender project: the submitted head with this project's expressions keyed on it.
         {"face.blend", "application/octet-stream", true},
+        // The native FLAME head: its baked mesh for download, and the animated Blender project.
+        {"flame.npz", "application/octet-stream", true},
+        {"flame.blend", "application/octet-stream", true},
+        {"flame_coeff.npz", "application/octet-stream", false},
+        // The ARKit->FLAME mapped coefficients, written when the head is driven from ARKit.
+        {"flame_arkit_coeff.npz", "application/octet-stream", false},
         // The composed clip + viewport preview written by the encoder.
         {"preview.mp4", "video/mp4", true},
     };
@@ -5167,11 +5348,14 @@ Response route(const fs::path& root, const std::string& method,
             const Value* model = request.find("model");
             const Value* character = request.find("character");
             const Value* face_head = request.find("face_head");
+            const Value* gnm_head = request.find("gnm_head");
+            const Value* rigify_rig = request.find("rigify_rig");
             if (profile == nullptr && tpose == nullptr && origin == nullptr &&
                 symmetric == nullptr && fbx == nullptr && mesh == nullptr &&
                 scene == nullptr && camera == nullptr && camera_source == nullptr &&
                 camera_move == nullptr && mmd == nullptr && model == nullptr &&
-                character == nullptr && face_head == nullptr &&
+                character == nullptr && face_head == nullptr && gnm_head == nullptr &&
+                rigify_rig == nullptr &&
                 format == nullptr && name == nullptr)
                 return error_response(400, "send profile, tpose, origin, symmetric and/or fbx");
             if (profile != nullptr && (!profile->is_string() ||
@@ -5213,6 +5397,10 @@ Response route(const fs::path& root, const std::string& method,
                 return error_response(400, "character must be a character id");
             if (face_head != nullptr && !face_head->is_string())
                 return error_response(400, "face_head must be a file name");
+            if (gnm_head != nullptr && !gnm_head->is_bool())
+                return error_response(400, "gnm_head must be true or false");
+            if (rigify_rig != nullptr && !rigify_rig->is_bool())
+                return error_response(400, "rigify_rig must be true or false");
             if (name != nullptr) {
                 // The name becomes a download filename, so it may not carry a directory.
                 if (!name->is_string() || name->text().empty() || name->text().size() > 128 ||
@@ -5268,6 +5456,8 @@ Response route(const fs::path& root, const std::string& method,
                     record.set("face_head_name", Value(wanted));
                 }
             }
+            if (gnm_head != nullptr) record.set("gnm_head", *gnm_head);
+            if (rigify_rig != nullptr) record.set("rigify_rig", *rigify_rig);
             if (model != nullptr && !model->text().empty() &&
                 !(character != nullptr && !character->text().empty())) {
                 // The page names the model; the server resolves it to the uploaded PMX and the
@@ -5331,6 +5521,8 @@ Response route(const fs::path& root, const std::string& method,
         if (!settings.pmx_name.empty()) document.set("pmx_name", Value(settings.pmx_name));
         if (!settings.face_head_name.empty())
             document.set("face_head_name", Value(settings.face_head_name));
+        document.set("gnm_head", Value(settings.gnm_head));
+        document.set("rigify_rig", Value(settings.rigify_rig));
         {
             std::error_code track_code;
             document.set("camera_available",
@@ -5424,9 +5616,44 @@ Response route(const fs::path& root, const std::string& method,
                 if (!backend->is_string())
                     return error_response(400, "face_backend must be a string");
                 const std::string value = backend->text();
-                if (value != "mediapipe" && value != "smirk" && value != "auto")
-                    return error_response(400, "face_backend must be mediapipe, smirk or auto");
+                if (value != "mediapipe" && value != "smirk" && value != "auto" &&
+                    value != "gnm")
+                    return error_response(400, "face_backend must be mediapipe, smirk, auto or gnm");
                 flow.set("face_backend", Value(value));
+            }
+            if (const Value* steps = request.find("face_gnm_fit")) {
+                if (!steps->is_number())
+                    return error_response(400, "face_gnm_fit must be a number");
+                const int64_t value = steps->integer64();
+                if (value < 0 || value > 20000)
+                    return error_response(400, "face_gnm_fit must be 0..20000");
+                flow.set("face_gnm_fit", Value(value));
+            }
+            if (const Value* identity = request.find("face_gnm_fit_identity")) {
+                if (!identity->is_bool())
+                    return error_response(400, "face_gnm_fit_identity must be a bool");
+                flow.set("face_gnm_fit_identity", *identity);
+            }
+            if (const Value* focal = request.find("face_gnm_fit_focal")) {
+                if (!focal->is_bool())
+                    return error_response(400, "face_gnm_fit_focal must be a bool");
+                flow.set("face_gnm_fit_focal", *focal);
+            }
+            if (const Value* temporal = request.find("face_gnm_temporal")) {
+                if (!temporal->is_number())
+                    return error_response(400, "face_gnm_temporal must be a number");
+                const int64_t value = temporal->integer64();
+                if (value < 0 || value > 20000)
+                    return error_response(400, "face_gnm_temporal must be 0..20000");
+                flow.set("face_gnm_temporal", Value(value));
+            }
+            if (const Value* calibration = request.find("face_gnm_calibration")) {
+                if (!calibration->is_number())
+                    return error_response(400, "face_gnm_calibration must be a number");
+                const int64_t value = calibration->integer64();
+                if (value < 0 || value > 20000)
+                    return error_response(400, "face_gnm_calibration must be 0..20000");
+                flow.set("face_gnm_calibration", Value(value));
             }
             if (const Value* interval = request.find("camera_interval")) {
                 if (!interval->is_number())
@@ -5463,10 +5690,172 @@ Response route(const fs::path& root, const std::string& method,
         document.set("background", Value(options.background));
         document.set("face", Value(options.face));
         document.set("face_backend", Value(options.face_backend));
+        document.set("face_gnm_fit", Value(static_cast<int64_t>(options.face_gnm_fit)));
+        document.set("face_gnm_fit_identity", Value(options.face_gnm_fit_identity));
+        document.set("face_gnm_fit_focal", Value(options.face_gnm_fit_focal));
+        document.set("face_gnm_temporal", Value(static_cast<int64_t>(options.face_gnm_temporal)));
+        document.set("face_gnm_calibration", Value(static_cast<int64_t>(options.face_gnm_calibration)));
         return json_response(std::move(document));
     }
     // The preview video is posted one composed frame at a time: the page draws the
     // clip and the viewport, and a whole clip would never fit in one request.
+    if (gnm_mesh_route || gnm_head_route || gnm_landmarks_route) {
+        const std::string suffix = gnm_mesh_route ? "/gnm/mesh"
+                                   : gnm_head_route ? "/gnm/head" : "/gnm/landmarks2d";
+        const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        const fs::path gnm_file = folder / "face_gnm.npz";
+        std::error_code code;
+        if (!fs::is_regular_file(gnm_file, code))
+            return error_response(404, "no GNM face output");
+        artifacts::Archive archive;
+        std::string read_error;
+        if (!artifacts::load_npz(gnm_file.generic_string(), archive, read_error))
+            return error_response(500, "cannot read face_gnm.npz: " + read_error);
+        if (gnm_landmarks_route) {
+            const artifacts::Array* marks = archive.find("landmarks");
+            if (marks == nullptr || marks->dtype != artifacts::Dtype::F32)
+                return error_response(404, "face_gnm.npz has no landmarks");
+            Response response;
+            response.content_type = "application/octet-stream";
+            response.body.assign(reinterpret_cast<const char*>(marks->bytes.data()),
+                                 marks->bytes.size());
+            return response;
+        }
+        struct GnmView {
+            std::mutex mutex;
+            bool tried = false;
+            std::shared_ptr<gnm::Model> model;
+            std::vector<int32_t> triangles;
+            std::vector<int32_t> landmarks;
+            std::string error;
+        };
+        static GnmView view;
+        {
+            std::lock_guard<std::mutex> lock(view.mutex);
+            if (!view.tried) {
+                view.tried = true;
+                const fs::path graphs =
+                    fs::path(services::graph_dir(root.generic_string())) / "face" / "gnm";
+                std::shared_ptr<gnm::Model> model(new gnm::Model());
+                std::string model_error;
+                if (!model->load((graphs / "gnm_head.npz").generic_string(), model_error)) {
+                    view.error = "cannot load GNM model: " + model_error;
+                } else {
+                    std::vector<int32_t> marks;
+                    Value meta;
+                    bool found = false;
+                    std::string meta_error;
+                    if (project::read_json((graphs / "glr_meta.json").generic_string(), found,
+                                           meta, meta_error) && found) {
+                        const Value* signatures = meta.find("signatures");
+                        const Value* tasks = signatures && !signatures->items().empty()
+                                                 ? signatures->items()[0].find("tasks") : nullptr;
+                        const Value* landmarks = tasks && !tasks->items().empty()
+                                                     ? tasks->items()[0].find("landmarks") : nullptr;
+                        const Value* indices = landmarks ? landmarks->find("landmark_indices")
+                                                         : nullptr;
+                        if (indices != nullptr)
+                            for (const Value& item : indices->items())
+                                if (item.is_number())
+                                    marks.push_back(static_cast<int32_t>(item.integer64()));
+                    }
+                    if (marks.size() != 729) {
+                        view.error = "glr_meta.json has no 729 landmark_indices";
+                    } else {
+                        view.model = model;
+                        view.triangles = model->triangles();
+                        view.landmarks = marks;
+                    }
+                }
+            }
+        }
+        std::shared_ptr<gnm::Model> model;
+        std::vector<int32_t> triangles;
+        std::vector<int32_t> landmarks;
+        {
+            std::lock_guard<std::mutex> lock(view.mutex);
+            if (!view.model) {
+                return error_response(500, view.error.empty() ? "GNM model unavailable"
+                                                              : view.error);
+            }
+            model = view.model;
+            triangles = view.triangles;
+            landmarks = view.landmarks;
+        }
+        const artifacts::Array* identity = archive.find("identity");
+        const artifacts::Array* expression = archive.find("expression");
+        const artifacts::Array* rotations = archive.find("rotations");
+        const artifacts::Array* translation = archive.find("translation");
+        if (identity == nullptr || expression == nullptr || rotations == nullptr ||
+            translation == nullptr || identity->dtype != artifacts::Dtype::F32 ||
+            expression->dtype != artifacts::Dtype::F32 ||
+            rotations->dtype != artifacts::Dtype::F32 ||
+            translation->dtype != artifacts::Dtype::F32)
+            return error_response(500, "face_gnm.npz is missing its parameter arrays");
+        const int64_t identity_dim = model->identity_dim();
+        const int64_t expression_dim = model->expression_dim();
+        const int64_t rotation_count = static_cast<int64_t>(model->joints()) * 3;
+        if (identity_dim <= 0 || identity->count() % identity_dim != 0)
+            return error_response(500, "face_gnm.npz identity shape is wrong");
+        const int64_t frames = identity->count() / identity_dim;
+        if (expression->count() != frames * expression_dim ||
+            rotations->count() != frames * rotation_count ||
+            translation->count() != frames * 3)
+            return error_response(500, "face_gnm.npz parameter shapes disagree");
+        if (gnm_mesh_route) {
+            std::string out;
+            out.reserve(16 + triangles.size() * 4 + landmarks.size() * 4);
+            const auto append_u32 = [&out](uint32_t value) {
+                const char bytes[4] = {static_cast<char>(value & 0xff),
+                                       static_cast<char>((value >> 8) & 0xff),
+                                       static_cast<char>((value >> 16) & 0xff),
+                                       static_cast<char>((value >> 24) & 0xff)};
+                out.append(bytes, 4);
+            };
+            append_u32(static_cast<uint32_t>(model->vertices()));
+            append_u32(static_cast<uint32_t>(triangles.size() / 3));
+            append_u32(static_cast<uint32_t>(landmarks.size()));
+            append_u32(static_cast<uint32_t>(frames));
+            for (const int32_t value : triangles) append_u32(static_cast<uint32_t>(value));
+            for (const int32_t value : landmarks) append_u32(static_cast<uint32_t>(value));
+            Response response;
+            response.content_type = "application/octet-stream";
+            response.body = std::move(out);
+            return response;
+        }
+        const long long requested = query_number(target, "frame", -1);
+        if (requested < 0 || requested >= frames) return error_response(400, "invalid frame");
+        const size_t frame_index = static_cast<size_t>(requested);
+        std::vector<float> identity_row(static_cast<size_t>(identity_dim));
+        std::vector<float> expression_row(static_cast<size_t>(expression_dim));
+        std::vector<float> rotation_row(static_cast<size_t>(rotation_count));
+        std::vector<float> translation_row(3);
+        auto copy_row = [](const artifacts::Array* array, size_t frame, size_t stride,
+                           std::vector<float>& out) {
+            const char* base = reinterpret_cast<const char*>(array->bytes.data()) +
+                               frame * stride * sizeof(float);
+            std::memcpy(out.data(), base, stride * sizeof(float));
+        };
+        copy_row(identity, frame_index, identity_row.size(), identity_row);
+        copy_row(expression, frame_index, expression_row.size(), expression_row);
+        // Viewer head in canonical template orientation: no head-pose rotation or
+        // translation; the client aligns it with the skeleton's forward axis.
+        std::fill(rotation_row.begin(), rotation_row.end(), 0.0f);
+        std::fill(translation_row.begin(), translation_row.end(), 0.0f);
+        std::vector<float> vertices;
+        std::string forward_error;
+        if (!model->forward(identity_row.data(), expression_row.data(), rotation_row.data(),
+                            translation_row.data(), vertices, forward_error))
+            return error_response(500, forward_error);
+        Response response;
+        response.content_type = "application/octet-stream";
+        response.body.assign(reinterpret_cast<const char*>(vertices.data()),
+                             vertices.size() * sizeof(float));
+        return response;
+    }
+
     if (preview_route) {
         const std::string id =
             path.substr(14, path.size() - 14 - preview_suffix.size());
@@ -5896,6 +6285,16 @@ Response route(const fs::path& root, const std::string& method,
                         return error_response(400, "settings must be booleans");
                 workspace.set("settings", *settings);
             }
+            if (const Value* head = request.find("gnmHead")) {
+                if (!head->is_object())
+                    return error_response(400, "gnmHead must be an object");
+                for (const char* key : {"offset", "scale"}) {
+                    const Value* value = head->find(key);
+                    if (value != nullptr && (!value->is_number() || !std::isfinite(value->number())))
+                        return error_response(400, "invalid gnmHead");
+                }
+                workspace.set("gnmHead", *head);
+            }
             manifest.set("workspace", std::move(workspace));
             if (!project::atomic_json((folder / "project.json").generic_string(), manifest,
                                       parse_error))
@@ -6173,7 +6572,11 @@ Response route(const fs::path& root, const std::string& method,
             folder / (face_arkit_route ? "face_arkit.json" : "face_rig.json");
         std::vector<std::string> arguments;
         if (face_arkit_route) {
-            arguments = {"--face", params.generic_string(), "--out", out.generic_string()};
+            if (gnm_arkit_current(folder))
+                arguments = {"--gnm", (folder / "face_gnm.npz").generic_string(),
+                             "--out", out.generic_string()};
+            else
+                arguments = {"--face", params.generic_string(), "--out", out.generic_string()};
             // A head to check the weights against, when the project remembers one: a weight the
             // model does not have is reported rather than written as if it existed.
             bool found = false;
@@ -6239,6 +6642,50 @@ Response route(const fs::path& root, const std::string& method,
         return json_response(std::move(receipt));
     }
 
+    // -- the unified face track ----------------------------------------------------------
+    // One document from the face stage's artifact: the ARKit-52 weights (as face_arkit.json
+    // writes them), the head pose values (which that file only names) and a reference to the
+    // FLAME coefficients. A rig, an ARKit blendshape head and the native FLAME head all read
+    // this one file, all from the one capture.
+    if (face_track_route) {
+        std::string error;
+        const std::string suffix = "/face/track";
+        const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (method != "POST") return error_response(405, "POST");
+        std::error_code code;
+        const fs::path params = folder / "face_params.npz";
+        if (!fs::is_regular_file(params, code))
+            return error_response(400, "no face parameters; run the face stage first");
+        const fs::path log = folder / "log" / "face_track.log";
+        fs::create_directories(log.parent_path(), code);
+        const fs::path out = folder / "face_track.json";
+        void* process = nullptr;
+        if (!spawn_logged((root / "engine" / platform::exe("face_track_export")).generic_string(),
+                          {"--face", params.generic_string(), "--out", out.generic_string()},
+                          log, false, process, error))
+            return error_response(500, error);
+        platform::wait(process, -1);
+        const int status = platform::exit_code(process);
+        platform::close_handle(process);
+        if (status != 0)
+            return error_response(500, "the face track export failed; see " + log.generic_string());
+        Value receipt = Value::object();
+        receipt.set("schema", Value(std::string("rgbmocap.facetrack/1")));
+        Value written = Value::array();
+        project::Stat stat;
+        if (project::file_stat(out.generic_string(), stat)) {
+            written.push(Value(stat.size));
+            written.push(Value(stat.modified));
+        }
+        receipt.set("file", Value(fs::path(out).filename().generic_string()));
+        receipt.set("size", std::move(written));
+        receipt.set("exists", Value(true));
+        log_line("face track: " + out.generic_string());
+        return json_response(std::move(receipt));
+    }
+
     // -- the face Blender project --------------------------------------------------------
     // One submission that produces a `.blend`: the operator names the head they uploaded, and the
     // project's own expression track is keyed on it. The head is judged first — a model without
@@ -6290,10 +6737,17 @@ Response route(const fs::path& root, const std::string& method,
             platform::close_handle(process);
             return status;
         };
-        // 1. The ARKit track and the verdict on the head, in one pass.
-        if (run_stage("face_arkit_export",
-                      {"--face", params.generic_string(), "--glb", head.generic_string(),
-                       "--coverage", coverage.generic_string(), "--out", arkit.generic_string()}) != 0)
+        // 1. The ARKit track and the verdict on the head, in one pass. A GNM face
+        // output carries its own 52-channel track; otherwise the 24-channel map.
+        std::vector<std::string> arkit_args;
+        if (gnm_arkit_current(folder))
+            arkit_args = {"--gnm", (folder / "face_gnm.npz").generic_string()};
+        else
+            arkit_args = {"--face", params.generic_string()};
+        arkit_args.insert(arkit_args.end(), {"--glb", head.generic_string(), "--coverage",
+                                             coverage.generic_string(), "--out",
+                                             arkit.generic_string()});
+        if (run_stage("face_arkit_export", arkit_args) != 0)
             return error_response(500, "the face export failed; see " + log.generic_string());
         Value verdict;
         bool read = false;
@@ -6349,6 +6803,133 @@ Response route(const fs::path& root, const std::string& method,
         receipt.set("size", std::move(stat_value));
         receipt.set("exists", Value(true));
         log_line("face blend: " + blend.generic_string());
+        return json_response(std::move(receipt));
+    }
+
+    // -- the native FLAME head ------------------------------------------------------------
+    // Run the FLAME forward as a stage over the take (coefficients from a project
+    // `flame_coeff.npz`, else a neutral template), then build the animated head into a
+    // portable `.blend`. The FLAME model is a build-time asset (flame_to_npz.py), not shipped.
+    if (face_flame_route) {
+        std::string error;
+        const std::string suffix = "/face/flame";
+        const std::string id = path.substr(14, path.size() - 14 - suffix.size());
+        const fs::path folder = project_folder(root, id);
+        if (folder.empty()) return error_response(403, "forbidden path");
+        if (method != "POST") return error_response(405, "POST");
+        std::error_code code;
+
+        const fs::path model = root / "models" / "face" / "smirk" / "flame2020.npz";
+        if (!fs::is_regular_file(model, code))
+            return error_response(400,
+                                  "the FLAME model is not provisioned; run flame_to_npz.py to "
+                                  "build models/face/smirk/flame2020.npz");
+
+        Value request;
+        std::string parse_error;
+        if (!body.empty() &&
+            (!Value::parse(body, request, parse_error) || !request.is_object()))
+            return error_response(400, "the request must be a JSON object");
+        double scale = 0.063;
+        if (const Value* given = request.find("scale"))
+            if (given->is_number() && given->number() > 0.0) scale = given->number();
+        // `from:"arkit"` drives the head from the ARKit-52 weights through the fitted map,
+        // instead of the SMIRK coefficients. The default reads flame_coeff.npz / template.
+        bool from_arkit = false;
+        if (const Value* given = request.find("from"))
+            if (given->is_string() && given->text() == "arkit") from_arkit = true;
+
+        const fs::path log = folder / "log" / "face_flame.log";
+        fs::create_directories(log.parent_path(), code);
+        const fs::path coeff = folder / "flame_coeff.npz";
+        const fs::path npz = folder / "flame.npz";
+        const fs::path blend = folder / "flame.blend";
+
+        const auto run_stage = [&](const char* stage, const std::vector<std::string>& arguments) {
+            void* process = nullptr;
+            if (!spawn_logged((root / "engine" / platform::exe(stage)).generic_string(),
+                              arguments, log, true, process, error))
+                return -1;
+            platform::wait(process, -1);
+            const int status = platform::exit_code(process);
+            platform::close_handle(process);
+            return status;
+        };
+
+        fs::path effective_coeff = coeff;
+        if (from_arkit) {
+            const fs::path map = root / "models" / "face" / "arkit_flame_map.npz";
+            if (!fs::is_regular_file(map, code))
+                return error_response(400,
+                                      "the ARKit->FLAME map is not provisioned; run "
+                                      "face_map_fit.py to build models/face/arkit_flame_map.npz");
+            const fs::path params = folder / "face_params.npz";
+            const fs::path arkit_json = folder / "face_arkit.json";
+            if (!fs::is_regular_file(arkit_json, code)) {
+                if (!fs::is_regular_file(params, code))
+                    return error_response(400, "no face parameters; run the face stage first");
+                std::vector<std::string> arkit_export_args;
+                if (gnm_arkit_current(folder))
+                    arkit_export_args = {"--gnm", (folder / "face_gnm.npz").generic_string(),
+                                         "--out", arkit_json.generic_string()};
+                else
+                    arkit_export_args = {"--face", params.generic_string(), "--out",
+                                         arkit_json.generic_string()};
+                if (run_stage("face_arkit_export", arkit_export_args) != 0)
+                    return error_response(500, "the ARKit export failed; see " +
+                                                   log.generic_string());
+            }
+            effective_coeff = folder / "flame_arkit_coeff.npz";
+            std::vector<std::string> apply_args{
+                "--map", map.generic_string(), "--direction", "arkit_to_flame",
+                "--arkit", arkit_json.generic_string(), "--out", effective_coeff.generic_string()};
+            if (fs::is_regular_file(coeff, code))
+                apply_args.insert(apply_args.end(), {"--shape", coeff.generic_string()});
+            if (run_stage("face_map_apply", apply_args) != 0)
+                return error_response(500, "the ARKit->FLAME map apply failed; see " +
+                                               log.generic_string());
+        }
+
+        const bool have_coeff = fs::is_regular_file(effective_coeff, code);
+        std::vector<std::string> forward_args{"--model", model.generic_string(), "--out",
+                                              npz.generic_string()};
+        if (have_coeff)
+            forward_args.insert(forward_args.end(),
+                                {"--coeff", effective_coeff.generic_string()});
+        if (run_stage("flame_forward", forward_args) != 0)
+            return error_response(500, "the FLAME forward failed; see " + log.generic_string());
+
+        // The head into a portable `.blend`; a missing Blender is reported, not fatal.
+        std::string blend_status;
+        char scale_text[32] = {0};
+        std::snprintf(scale_text, sizeof(scale_text), "%.6f", scale);
+        const fs::path engine = root / "engine";
+        if (blender::locate(engine.generic_string()).empty()) {
+            blend_status = "no Blender is provisioned; flame.blend was not written";
+        } else if (run_stage("face_blend",
+                             {"--flame-mesh", npz.generic_string(), "--scale", scale_text,
+                              "--engine", engine.generic_string(),
+                              "--out", blend.generic_string()}) != 0) {
+            blend_status = "the Blender project failed; see " + log.generic_string();
+        }
+
+        Value receipt = Value::object();
+        receipt.set("schema", Value(std::string("rgbmocap.flame/1")));
+        receipt.set("npz", Value("flame.npz"));
+        receipt.set("source", Value(std::string(from_arkit ? "arkit_map"
+                                                           : (have_coeff ? "coeff" : "template"))));
+        receipt.set("scale", Value(scale));
+        Value stat_value = Value::array();
+        project::Stat stat;
+        if (project::file_stat(npz.generic_string(), stat)) {
+            stat_value.push(Value(stat.size));
+            stat_value.push(Value(stat.modified));
+        }
+        receipt.set("npz_size", std::move(stat_value));
+        const bool have_blend = blend_status.empty() && fs::is_regular_file(blend, code);
+        receipt.set("blend", Value(have_blend ? "flame.blend" : ""));
+        if (!blend_status.empty()) receipt.set("blend_error", Value(blend_status));
+        log_line("face flame: " + npz.generic_string());
         return json_response(std::move(receipt));
     }
 

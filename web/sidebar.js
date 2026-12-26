@@ -114,6 +114,15 @@ RGB.Sidebar = (function () {
     document.getElementById("action-face").addEventListener("click", () => {
       if (state.callbacks.runFace) state.callbacks.runFace();
     });
+    document.getElementById("action-flame").addEventListener("click", () => {
+      if (state.callbacks.runFlame) state.callbacks.runFlame();
+    });
+    document.getElementById("action-flame-arkit").addEventListener("click", () => {
+      if (state.callbacks.runFlameArkit) state.callbacks.runFlameArkit();
+    });
+    document.getElementById("action-facetrack").addEventListener("click", () => {
+      if (state.callbacks.runFaceTrack) state.callbacks.runFaceTrack();
+    });
     document.getElementById("action-hands").addEventListener("click", () => {
       if (state.callbacks.runHands) state.callbacks.runHands();
     });

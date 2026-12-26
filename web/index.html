@@ -53,6 +53,7 @@
             <span id="clip-fps" class="panel-note" data-i18n="movie.fpsNone">No clip loaded</span>
             <label class="check"><input id="toggle-overlays" type="checkbox" checked><span data-i18n="movie.overlays">Overlays</span></label>
             <label class="check" id="label-face" hidden><input id="toggle-face" type="checkbox" checked><span data-i18n="movie.faceMesh">Face mesh</span></label>
+            <label class="check" id="label-gnm-sample" hidden><input id="toggle-gnm-sample" type="checkbox"><span data-i18n="movie.gnmSample">GNM points</span></label>
           </header>
           <div class="clip-body">
             <aside class="people-strip">
@@ -115,6 +116,8 @@
             <label class="check" data-i18n-note="note.viewportFollow"><input id="toggle-follow" type="checkbox" checked><span data-i18n="viewport.follow">Follow Actor</span></label>
             <label class="check" id="label-hide-unmapped" hidden><input id="toggle-hide-unmapped" type="checkbox"><span data-i18n="viewport.hideUnmapped">Only mapped bones</span></label>
             <label class="check"><input id="toggle-character-texture" type="checkbox" checked><span data-i18n="viewport.characterTexture">Textures</span></label>
+            <label class="check" id="label-gnm-head" hidden><input id="toggle-gnm-head" type="checkbox"><span data-i18n="viewport.gnmHead">GNM head</span></label>
+            <label class="check" id="label-gnm-points" hidden><input id="toggle-gnm-points" type="checkbox"><span data-i18n="viewport.gnmPoints">GNM points</span></label>
           </footer>
         </section>
       </div>
@@ -186,7 +189,25 @@
             <option value="mediapipe" data-i18n="backend.mediapipe">MediaPipe</option>
             <option value="auto" data-i18n="backend.auto">SMIRK (auto fallback)</option>
             <option value="smirk" data-i18n="backend.smirk">SMIRK only</option>
+            <option value="gnm" data-i18n="backend.gnm">GNM Head</option>
           </select>
+        </label>
+        <label class="side-row"><span data-i18n="sidebar.gnmFit">GNM Fit Steps</span>
+          <input id="gnm-fit-steps" class="number" type="number" min="0" max="20000" step="50" value="0">
+        </label>
+        <label class="side-row"><span data-i18n="sidebar.gnmTemporal">GNM temporal steps</span>
+          <input id="gnm-temporal-steps" class="number" type="number" min="0" max="20000" step="50" value="0">
+        </label>
+        <label class="side-row"><span data-i18n="sidebar.gnmCalibration">GNM calibration steps</span>
+          <input id="gnm-calibration-steps" class="number" type="number" min="0" max="20000" step="50" value="0">
+        </label>
+        <label class="check"><input type="checkbox" id="toggle-gnm-fit-identity"><span data-i18n="sidebar.gnmFitIdentity">GNM refine identity</span></label>
+        <label class="check"><input type="checkbox" id="toggle-gnm-fit-focal"><span data-i18n="sidebar.gnmFitFocal">GNM refine focal</span></label>
+        <label class="side-row"><span data-i18n="sidebar.gnmHeadOffset">GNM head offset (heads)</span>
+          <input id="gnm-head-offset" class="number" type="number" min="-5" max="5" step="0.1" value="1">
+        </label>
+        <label class="side-row"><span data-i18n="sidebar.gnmHeadScale">GNM head scale</span>
+          <input id="gnm-head-scale" class="number" type="number" min="0.2" max="3" step="0.05" value="1">
         </label>
         <label class="side-row"><span data-i18n="sidebar.cameraSampling">Camera / Sampling</span>
           <select id="flow-sampling" class="wide">
@@ -255,8 +276,13 @@
         <button id="action-reconstruct" class="button primary wide" data-i18n="sidebar.reconstruct">Reconstruct 3D</button>
         <button id="action-prepare-preview" class="button wide" data-i18n="sidebar.preparePreview">Prepare Preview</button>
         <button id="action-face" class="button wide" data-i18n-note="note.faceStage" data-i18n="sidebar.runFace">Re-run Face</button>
+        <button id="action-flame" class="button wide" data-i18n-note="note.flameStage" data-i18n="sidebar.runFlame">FLAME Head</button>
+        <button id="action-flame-arkit" class="button wide" data-i18n-note="note.flameArkitStage" data-i18n="sidebar.runFlameArkit">Head from ARKit</button>
+        <button id="action-facetrack" class="button wide" data-i18n-note="note.faceTrack" data-i18n="sidebar.runFaceTrack">Face Track</button>
         <button id="action-hands" class="button wide" data-i18n-note="note.handsStage" data-i18n="sidebar.runHands">Re-run Hands</button>
         <button id="action-cancel" class="button wide" data-i18n="sidebar.cancelJob" disabled>Cancel Job</button>
+        <div id="flame-downloads" class="side-note" hidden></div>
+        <div id="facetrack-downloads" class="side-note" hidden></div>
       </section>
     </aside>
   </main>

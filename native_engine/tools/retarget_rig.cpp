@@ -1,6 +1,7 @@
 // Retarget a source take onto an imported character, as a BVH for its own rig.
 //
 // usage: retarget_rig --source <motion.bvh> --rig <characters/<name>>
+//                     [--face-head <face_gnm.npz> --camera <flow_camera.npz>]
 //                     [--map <map.json>] [--align-hands] --out <motion.bvh>
 //                     [--foot-lock --contacts <corrected_initial.npz>
 //                      [--source-floor <y>] [--prefix-frames <n>]]
@@ -748,6 +749,11 @@ int main(int argc, char** argv) {
     std::string contacts_path;
     double source_floor = 0.0;
     int prefix_frames = 0;
+    // The face stage's head pose (face_gnm.npz) and the camera it was fitted in
+    // (flow_camera.npz): the face fit's head elevation replaces the body tracker's, which
+    // reads a level-gaze head pitched down by 8-15 degrees.
+    std::string face_head_path;
+    std::string camera_path;
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--debug-offsets") == 0) debug_offsets = true;
         else if (std::strcmp(argv[index], "--align-hands") == 0) align_hands = true;
@@ -761,6 +767,10 @@ int main(int argc, char** argv) {
             prefix_frames = std::atoi(argv[++index]);
         else if (std::strcmp(argv[index], "--root-motion") == 0 && index + 1 < argc)
             root_motion = argv[index + 1];
+        else if (std::strcmp(argv[index], "--face-head") == 0 && index + 1 < argc)
+            face_head_path = argv[++index];
+        else if (std::strcmp(argv[index], "--camera") == 0 && index + 1 < argc)
+            camera_path = argv[++index];
         if (std::strcmp(argv[index], "--no-clavicle-calibration") == 0)
             clavicle_calibration = false;
     }
@@ -1252,6 +1262,14 @@ int main(int argc, char** argv) {
             if (bone == bone_of_slot[7] || bone == bone_of_slot[8] ||
                 bone == bone_of_slot[10] || bone == bone_of_slot[11])
                 continue;
+            // The trunk keeps the untouched transfer. Its rest segments are joint placement,
+            // not a pose: aligning a spine bone to the source's rest spine bends the torso by
+            // the difference of the two skeletons' rest curvature at every frame (VRoid's
+            // chest 29 degrees forward and its neck 31, the MMD neck 41), while the source's
+            // rest spine is a joint-layout curve the source's own mesh does not share.
+            if (bone == bone_of_slot[3] || bone == bone_of_slot[6] || bone == bone_of_slot[9] ||
+                bone == bone_of_slot[12])
+                continue;
             // A palm is five children and no direction of its own, and one aligned finger is
             // not enough to place it: the palm stays rolled and the fingers come out splayed
             // wider than the source's (Dedue measured 35-47 degrees of spread and 23.6 of palm
@@ -1350,6 +1368,91 @@ int main(int argc, char** argv) {
     }
     if (align_hands)
         std::printf("retarget hands: %d bones rest-aligned to the source\n", rest_aligned);
+
+    // Face-tracked head pitch. The body tracker's head joint is biased down against the
+    // face fit (measured -7.5 degrees on a single-camera clip, -15 on a course clip), so the
+    // character's head looks down where the actor looks level. The face rotation is in the
+    // camera frame; only its world elevation is taken (the camera yaw cut of a multi-camera
+    // clip cannot move a pitch), and the body's own yaw and roll are kept.
+    std::vector<double> face_head_pitch;
+    if (!face_head_path.empty() && !camera_path.empty()) {
+        artifacts::Archive face_head;
+        artifacts::Archive camera_track;
+        std::string head_error;
+        if (!artifacts::load_any(face_head_path, face_head, head_error) ||
+            !artifacts::load_any(camera_path, camera_track, head_error)) {
+            std::fprintf(stderr, "error: head pose: %s%c", head_error.c_str(), '\n');
+            return 1;
+        }
+        const artifacts::Array* rotations = face_head.find("rotations");
+        const artifacts::Array* camera = camera_track.find("camera_RT_yup");
+        const auto value_at = [](const artifacts::Array* array, int64_t index) -> double {
+            if (array == nullptr || index < 0 || index >= array->count()) return 0.0;
+            switch (array->dtype) {
+                case artifacts::Dtype::F32: return array->f32()[index];
+                case artifacts::Dtype::F64: return array->f64()[index];
+                case artifacts::Dtype::I64: return static_cast<double>(array->i64()[index]);
+                case artifacts::Dtype::I32: return static_cast<double>(array->i32()[index]);
+                case artifacts::Dtype::U8: return static_cast<double>(array->u8()[index]);
+                default: return 0.0;
+            }
+        };
+        if (rotations != nullptr && camera != nullptr && rotations->count() % 12 == 0 &&
+            camera->count() >= 16) {
+            const int64_t total = rotations->count() / 12;
+            const int64_t cameras = camera->count() / 16;
+            const artifacts::Array* mask = face_head.find("valid");
+            std::vector<uint8_t> usable(static_cast<size_t>(total), 1);
+            face_head_pitch.assign(static_cast<size_t>(total), 0.0);
+            const auto from_rotvec = [&](int64_t at) {
+                const double v[3] = {value_at(rotations, at), value_at(rotations, at + 1),
+                                     value_at(rotations, at + 2)};
+                const double angle = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                if (!(angle > 1e-12)) return kIdentity;
+                return rotation_from_axis_angle(
+                    {v[0] / angle, v[1] / angle, v[2] / angle}, angle);
+            };
+            for (int64_t frame = 0; frame < total; ++frame) {
+                if (mask != nullptr && frame < mask->count()) {
+                    const double flag = value_at(mask, frame);
+                    if (flag == 0.0) usable[static_cast<size_t>(frame)] = 0;
+                }
+                const Mat3 head = multiply(from_rotvec(frame * 12), from_rotvec(frame * 12 + 3));
+                const std::array<double, 3> facing{head[2], head[5], head[8]};
+                const int64_t camera_at = std::min(frame, cameras - 1) * 16;
+                double rotation[9] = {0};
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        rotation[row * 3 + column] = value_at(camera, camera_at + row * 4 + column);
+                // world = camera^T * facing (camera_RT_yup is world-to-camera)
+                const std::array<double, 3> world{
+                    rotation[0] * facing[0] + rotation[3] * facing[1] + rotation[6] * facing[2],
+                    rotation[1] * facing[0] + rotation[4] * facing[1] + rotation[7] * facing[2],
+                    rotation[2] * facing[0] + rotation[5] * facing[1] + rotation[8] * facing[2]};
+                face_head_pitch[static_cast<size_t>(frame)] = elevation(world);
+            }
+            // Hold the nearest usable frame across gaps, then smooth the fit's noise.
+            for (int64_t frame = 1; frame < total; ++frame)
+                if (usable[static_cast<size_t>(frame)] == 0)
+                    face_head_pitch[static_cast<size_t>(frame)] =
+                        face_head_pitch[static_cast<size_t>(frame - 1)];
+            std::vector<double> smoothed(face_head_pitch.size(), 0.0);
+            for (size_t frame = 0; frame < face_head_pitch.size(); ++frame) {
+                double sum = 0.0;
+                int count = 0;
+                for (int offset = -2; offset <= 2; ++offset) {
+                    const int64_t at = static_cast<int64_t>(frame) + offset;
+                    if (at < 0 || at >= static_cast<int64_t>(face_head_pitch.size())) continue;
+                    sum += face_head_pitch[static_cast<size_t>(at)];
+                    ++count;
+                }
+                smoothed[frame] = sum / std::max(1, count);
+            }
+            face_head_pitch = std::move(smoothed);
+            std::printf("retarget: face head pose over %lld frames%c", static_cast<long long>(total),
+                        '\n');
+        }
+    }
 
     std::vector<Mat3> source_world(static_cast<size_t>(source_count), kIdentity);
     std::vector<std::array<double, 3>> root_path(static_cast<size_t>(take.frames));
@@ -1511,6 +1614,39 @@ int main(int argc, char** argv) {
                 entry.parent < 0
                     ? local
                     : multiply(source_world[static_cast<size_t>(entry.parent)], local);
+        }
+        // Face-tracked head pitch: replace the body head's elevation with the face fit's,
+        // keeping its yaw (and roll) so the head still faces where the body turns.
+        if (!face_head_pitch.empty() && frame >= 0 &&
+            frame < static_cast<int>(face_head_pitch.size())) {
+            const int head_bone = bone_of_slot[15];
+            const int head_source =
+                head_bone >= 0 ? source_of_target[static_cast<size_t>(head_bone)] : -1;
+            if (head_source >= 0) {
+                Mat3& rotation = source_world[static_cast<size_t>(head_source)];
+                const std::array<double, 3> facing{rotation[2], rotation[5], rotation[8]};
+                const double body_pitch = elevation(facing);
+                double delta = face_head_pitch[static_cast<size_t>(frame)] - body_pitch;
+                const double limit = 45.0 * 3.14159265358979323846 / 180.0;
+                if (delta > limit) delta = limit;
+                if (delta < -limit) delta = -limit;
+                if (std::fabs(delta) > 1e-5) {
+                    const double yaw = std::atan2(facing[0], facing[2]);
+                    const double pitch = body_pitch + delta;
+                    const double flat = std::cos(pitch);
+                    const std::array<double, 3> wanted{flat * std::sin(yaw), std::sin(pitch),
+                                                       flat * std::cos(yaw)};
+                    const std::array<double, 3> axis = cross(facing, wanted);
+                    const double sine = length(axis);
+                    const double cosine = dot_of(facing, wanted);
+                    if (sine > 1e-9) {
+                        const Mat3 turn = rotation_from_axis_angle(
+                            {axis[0] / sine, axis[1] / sine, axis[2] / sine},
+                            std::atan2(sine, cosine));
+                        rotation = multiply(turn, rotation);
+                    }
+                }
+            }
         }
         for (int bone = 0; bone < target_count; ++bone) {
             const rig_map::Bone& entry = rig.bones[static_cast<size_t>(bone)];

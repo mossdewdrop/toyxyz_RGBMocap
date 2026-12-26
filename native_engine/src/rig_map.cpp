@@ -351,7 +351,6 @@ const NameRule kNameRules[] = {
     {"leg", 4, true},
     {"head", 15, false},    {"頭", 15, false},
     {"neck", 12, false},    {"首", 12, false},
-    {"chest", 9, false},    {"upperchest", 9, false},
     {"spine2", 9, false},   {"spine1", 6, false},   {"spine", 3, false},
     {"上半身2", 6, false},   {"上半身", 3, false},
     {"hips", 0, false},     {"pelvis", 0, false},   {"hip", 0, false},
@@ -407,6 +406,28 @@ Map infer(const Rig& rig) {
     const int count = static_cast<int>(rig.bones.size());
     const double height = rig.height > 0.0 ? rig.height : 1.0;
     // Names first: a bone whose own name claims a slot keeps it, and geometry fills the rest.
+    // A rig that names both a chest and an upper chest (VRM humanoids: Spine, Chest,
+    // UpperChest) has three spine segments for the three torso slots, so the chest takes
+    // Spine1 and the upper chest Spine2. A lone chest claims the top slot instead.
+    {
+        int upper = -1;
+        int chest = -1;
+        for (int index = 0; index < count; ++index) {
+            const std::string name = lowered(rig.bones[static_cast<size_t>(index)].name);
+            const bool is_upper = name.find("upperchest") != std::string::npos ||
+                                  name.find("upper_chest") != std::string::npos ||
+                                  name.find("upper chest") != std::string::npos;
+            if (is_upper) {
+                if (upper < 0) upper = index;
+            } else if (name.find("chest") != std::string::npos && chest < 0) {
+                chest = index;
+            }
+        }
+        if (upper >= 0)
+            map.body[9] = {rig.bones[static_cast<size_t>(upper)].name, 0.95};
+        if (chest >= 0)
+            map.body[upper >= 0 ? 6 : 9] = {rig.bones[static_cast<size_t>(chest)].name, 0.95};
+    }
     for (const Bone& bone : rig.bones) {
         const int slot = slot_from_name(bone.name);
         if (slot < 0) continue;

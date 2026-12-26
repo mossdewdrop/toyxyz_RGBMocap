@@ -110,6 +110,42 @@ add_executable(mhr_test src/mhr_test.cpp)
 add_executable(cuda_probe src/cuda_probe.cpp src/gpu.cpp)
 add_executable(check_artifacts tools/check_artifacts.cpp src/artifacts.cpp)
 add_executable(check_smpl tools/check_smpl.cpp src/artifacts.cpp src/smpl.cpp)
+# The native FLAME head model: same skinning as the body, plus eyelids and the
+# MediaPipe landmark sampling, driven by external coefficients.
+add_executable(flame_forward tools/flame_forward.cpp src/artifacts.cpp src/smpl.cpp
+               src/flame.cpp)
+# The native GNM Head model: linear head model with four joints and linear blend
+# skinning, driven by external coefficients (mirrors `gnm/shape/gnm_common.py`).
+add_executable(gnm_forward tools/gnm_forward.cpp src/artifacts.cpp src/gnm.cpp)
+# GNM's OpenXR-68 channel converters: 68 weights -> ARKit-52 and face::Params.
+add_executable(gnm_openxr_probe tools/gnm_openxr_probe.cpp src/gnm_openxr.cpp
+               src/face_arkit.cpp src/face_params.cpp src/artifacts.cpp)
+# GNM prediction output as the project's face artifacts (face_params.npz + ARKit).
+add_executable(gnm_face_export tools/gnm_face_export.cpp src/gnm_openxr.cpp
+               src/face_arkit.cpp src/face_params.cpp src/artifacts.cpp)
+# GNM prediction geometry: ROI framing/crop and rotation-matrix decode.
+add_executable(gnm_predict_probe tools/gnm_predict_probe.cpp src/gnm_predict.cpp
+               src/artifacts.cpp)
+# GNM OpenXR post-processors (selective smoothing, tongue, eye wink).
+add_executable(gnm_post_probe tools/gnm_post_probe.cpp src/gnm_postprocess.cpp
+               src/artifacts.cpp)
+# Synthetic regression probe for the GNM refinement.
+add_executable(gnm_refine_probe tools/gnm_refine_probe.cpp src/gnm_refine.cpp
+               src/gnm_sticky_lips.cpp src/gnm_eyeball.cpp src/gnm_convex_hull.cpp
+               src/gnm.cpp src/artifacts.cpp)
+# Sticky-lips anatomical term probe.
+add_executable(gnm_sticky_probe tools/gnm_sticky_probe.cpp src/gnm_sticky_lips.cpp
+               src/gnm.cpp src/artifacts.cpp)
+# Eyeball contact / intersection anatomical term probe.
+add_executable(gnm_eyeball_probe tools/gnm_eyeball_probe.cpp src/gnm_eyeball.cpp
+               src/gnm.cpp src/artifacts.cpp)
+# Teeth / tongue convex-hull intersection term probe.
+add_executable(gnm_hull_probe tools/gnm_hull_probe.cpp src/gnm_convex_hull.cpp
+               src/gnm.cpp src/artifacts.cpp)
+# Synthetic regression probe for the chunked temporal fitting.
+add_executable(gnm_temporal_probe tools/gnm_temporal_probe.cpp src/gnm_refine.cpp
+               src/gnm_sticky_lips.cpp src/gnm_eyeball.cpp src/gnm_convex_hull.cpp
+               src/gnm.cpp src/artifacts.cpp)
 
 # --- Pipeline stages --------------------------------------------------------
 # Frame decoding, shared by every stage that reads the clip: Media Foundation on
@@ -153,7 +189,8 @@ add_executable(place_motion tools/place_motion.cpp src/artifacts.cpp src/placeme
 # Portable Blender project: the clip, the animation and the camera, baked into a
 # `.blend` by Blender itself (the builder script installs beside this executable).
 add_executable(blend_bundle tools/blend_bundle.cpp src/artifacts.cpp src/project.cpp
-               src/blender.cpp src/smpl.cpp src/face_arkit.cpp src/face_params.cpp)
+               src/blender.cpp src/smpl.cpp src/face_arkit.cpp src/face_params.cpp
+               src/gnm.cpp src/gnm_openxr.cpp)
 # Identity helpers: colour signatures and the tracker-to-person registry.
 add_executable(identity_probe tools/identity_probe.cpp src/artifacts.cpp src/identity.cpp
                src/image.cpp)
@@ -204,9 +241,19 @@ add_executable(face_bones_probe tools/face_bones_probe.cpp src/face_bones.cpp
 # The face stage: the landmarker graph over each frame's tracked box, the parameters
 # from those landmarks, per-person `face_params.npz`.
 add_executable(face_track tools/face_track.cpp src/face_params.cpp src/one_euro.cpp
-               src/artifacts.cpp src/services.cpp)
+               src/gnm_openxr.cpp src/gnm_predict.cpp src/gnm_postprocess.cpp
+               src/gnm_refine.cpp src/gnm_sticky_lips.cpp src/gnm_eyeball.cpp
+               src/gnm_convex_hull.cpp src/gnm.cpp
+               src/face_arkit.cpp src/artifacts.cpp src/services.cpp)
 # The face stage's channels as ARKit blendshape weights, for a blendshape head.
 add_executable(face_arkit_export tools/face_arkit_export.cpp src/face_arkit.cpp
+               src/face_params.cpp src/artifacts.cpp)
+# One unified face track: the ARKit weights, the head pose values and a FLAME reference
+# in a single document, so a rig, an ARKit head and the FLAME head read one source.
+add_executable(face_track_export tools/face_track_export.cpp src/face_arkit.cpp
+               src/face_params.cpp src/artifacts.cpp)
+# The fitted ARKit-52 <-> FLAME affine map: ARKit weights to FLAME head controls and back.
+add_executable(face_map_apply tools/face_map_apply.cpp src/face_arkit.cpp
                src/face_params.cpp src/artifacts.cpp)
 target_link_libraries(face_track PRIVATE video_reader)
 target_include_directories(face_track PRIVATE "${ORT_DIR}/include")
@@ -340,7 +387,7 @@ add_executable(mocap_server src/server.cpp src/scene_floor.cpp src/project.cpp
                src/foot_records.cpp src/foot_contacts.cpp src/gpu.cpp src/vram.cpp
                src/artifacts.cpp src/services.cpp src/transcode.cpp src/placement.cpp
                src/blender.cpp src/dotenv.cpp src/rig_map.cpp src/face_arkit.cpp
-               src/face_params.cpp)
+               src/face_params.cpp src/gnm.cpp)
 target_link_libraries(mocap_server PRIVATE video_reader)
 if(WIN32)
     target_link_libraries(mocap_server PRIVATE ws2_32 shell32)
@@ -357,7 +404,8 @@ set(ENGINE_TARGETS
     make_take hand_refine place_motion blend_bundle rig_infer rig_import retarget_rig
     export_character_mesh character_glb vmd_export npz_export vrma_export
     face_arkit_export face_rig_export face_points_probe
-    face_track cuda_probe refine_camera face_blend)
+    face_track_export face_map_apply
+    face_track cuda_probe refine_camera face_blend flame_forward)
 set(DEV_TARGETS
     runner attn_probe graph_determinism mhr_test check_artifacts check_smpl
     video_probe detect_video
@@ -370,7 +418,9 @@ set(DEV_TARGETS
 install(TARGETS mocap_server RUNTIME DESTINATION bin)
 install(TARGETS ${ENGINE_TARGETS} RUNTIME DESTINATION engine)
 # The Blender scene builder runs inside Blender, so it travels as data.
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/blend_export_scene.py" DESTINATION engine)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/blend_export_scene.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/rigify_face.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/rigify_face_apply.py" DESTINATION engine)
 # The character importer writes the rig descriptor the same way: inside Blender.
 # tpose_normalize is the shared rest-leveling pass both Blender scripts import.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/rig_import.py"
@@ -382,7 +432,11 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_arkit_import.py"
               "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_rig_import.py"
               "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_sample.py"
               "${CMAKE_CURRENT_SOURCE_DIR}/tools/face_blend_scene.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/flame_import.py"
         DESTINATION engine)
+# The FLAME head model ships as a build-time conversion, not a graph: this turns a
+# licensed FLAME .pkl into the .npz flame_forward reads.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/flame_to_npz.py" DESTINATION engine)
 # MMD characters arrive as PMX, which only MMD Tools reads; the importer enables it
 # from this folder, so it travels beside the script rather than in a user profile.
 # OpenCC (pure-Python) is what MMD Tools imports for name conversion.

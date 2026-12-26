@@ -68,16 +68,22 @@ bool run_child(const std::string& executable, const std::vector<std::string>& ar
 
 int main(int argc, char** argv) {
     const std::string source_text = option(argc, argv, "--source");
+    const std::string flame_text = option(argc, argv, "--flame-mesh");
     const std::string out_text = option(argc, argv, "--out");
-    if (source_text.empty() || out_text.empty()) {
-        std::fprintf(stderr, "usage: face_blend --source <head.vrm> --out <project.blend> "
-                             "[--arkit <json>] [--points <json>] [--rig <json>] [--scale 0.063]\n");
+    // A submitted blendshape head or the native FLAME head: the scene builder accepts one.
+    if (out_text.empty() || (source_text.empty() && flame_text.empty())) {
+        std::fprintf(stderr,
+                     "usage: face_blend (--source <head.vrm> | --flame-mesh <flame.npz>) "
+                     "--out <project.blend>\n"
+                     "         [--arkit <json>] [--points <json>] [--rig <json>] [--scale 0.063]\n");
         return 2;
     }
     std::error_code code;
-    if (!fs::is_regular_file(source_text, code)) {
-        std::fprintf(stderr, "error: no such file: %s\n", source_text.c_str());
-        return 1;
+    for (const std::string& input : {source_text, flame_text}) {
+        if (!input.empty() && !fs::is_regular_file(input, code)) {
+            std::fprintf(stderr, "error: no such file: %s\n", input.c_str());
+            return 1;
+        }
     }
 
     std::string engine_folder = option(argc, argv, "--engine");
@@ -109,7 +115,7 @@ int main(int argc, char** argv) {
         "-b", "--factory-startup", "--disable-autoexec", "--threads", "4",
         "--python-exit-code", "1", "--python", script, "--",
         "--source", source_text, "--out", staging.generic_string()};
-    for (const char* name : {"--arkit", "--points", "--rig", "--scale", "--stem"}) {
+    for (const char* name : {"--arkit", "--points", "--rig", "--scale", "--stem", "--flame-mesh"}) {
         const std::string value = option(argc, argv, name);
         if (!value.empty()) {
             arguments.push_back(name);

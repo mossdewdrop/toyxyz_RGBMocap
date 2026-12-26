@@ -552,6 +552,22 @@ here. That is the same reason the converted body-model store is not bundled (see
 `FLAME2020/` or the checkpoint; `models/` is git-ignored and absent from the
 installed layout (`MOCAP_MODEL_DIRS` links only `graphs body_models reid yolo`).
 
+### Optional face backend: GNM Head
+
+`face_track --backend gnm` (and the sidebar's backend selector, project option
+`face_backend: "gnm"`) drives the face from Google's
+[GNM Head v4](https://github.com/google/GNM) (Apache-2.0): GLR 729-point
+landmarks, GMR mesh regression, a C++ port of the official fitter
+(`--gnm-fit` per-frame refinement, `--gnm-calibration` keyframe calibration,
+`--gnm-temporal` chunked temporal fitting, plus the sticky-lips, eyeball and
+convex-hull anatomical terms), the OpenXR mapper, the post-processors and the
+ARKit-52 / 24-channel exports. The GNM weights are not bundled (`models/` is
+git-ignored); the converted ONNX graphs, shape model, metadata, vertex groups
+and precomputed tables live under `models/graphs/face/gnm/` and are listed in
+`GET /api/models`. See [`docs/gnm-integration.md`](docs/gnm-integration.md) for
+the model files, the TFLite → ONNX conversion, the fitting stages and the
+validation results.
+
 ## Performance
 
 Single-run observations, not a benchmark suite: one 1080p clip per table, page

@@ -93,6 +93,21 @@
     const faceBackend = document.getElementById("face-backend");
     if (faceBackend && body.face_backend !== undefined)
       faceBackend.value = String(body.face_backend);
+    const gnmFit = document.getElementById("gnm-fit-steps");
+    if (gnmFit && body.face_gnm_fit !== undefined)
+      gnmFit.value = String(body.face_gnm_fit);
+    const gnmTemporal = document.getElementById("gnm-temporal-steps");
+    if (gnmTemporal && body.face_gnm_temporal !== undefined)
+      gnmTemporal.value = String(body.face_gnm_temporal);
+    const gnmCalibration = document.getElementById("gnm-calibration-steps");
+    if (gnmCalibration && body.face_gnm_calibration !== undefined)
+      gnmCalibration.value = String(body.face_gnm_calibration);
+    const gnmIdentity = document.getElementById("toggle-gnm-fit-identity");
+    if (gnmIdentity && body.face_gnm_fit_identity !== undefined)
+      gnmIdentity.checked = Boolean(body.face_gnm_fit_identity);
+    const gnmFocal = document.getElementById("toggle-gnm-fit-focal");
+    if (gnmFocal && body.face_gnm_fit_focal !== undefined)
+      gnmFocal.checked = Boolean(body.face_gnm_fit_focal);
   }
 
   // The camera and the overlay switches belong to the project, as in the original:
@@ -101,6 +116,7 @@
     grid: "toggle-grid", bones: "toggle-bones", correctionFloor: "toggle-floor",
     motionPath: "toggle-path", locks: "toggle-lock", names: "toggle-names",
     camera: "toggle-camera", followActor: "toggle-follow", face: "toggle-face-view",
+    gnmHead: "toggle-gnm-head", gnmPoints: "toggle-gnm-points",
   };
 
   function applyWorkspace(project) {
@@ -119,6 +135,17 @@
       const combo = document.getElementById("view-combo");
       if (combo && workspace.view.view) combo.value = workspace.view.view;
     }
+    const head = workspace.gnmHead || {};
+    const headOffsetInput = document.getElementById("gnm-head-offset");
+    const headScaleInput = document.getElementById("gnm-head-scale");
+    const layout = {
+      offset: Number.isFinite(Number(head.offset)) && head.offset !== undefined ? Number(head.offset) : 1,
+      scale: Number.isFinite(Number(head.scale)) && Number(head.scale) > 0 && head.scale !== undefined
+        ? Number(head.scale) : 1,
+    };
+    if (headOffsetInput) headOffsetInput.value = String(layout.offset);
+    if (headScaleInput) headScaleInput.value = String(layout.scale);
+    state.renderer.setGnmHeadLayout(layout);
   }
 
   let workspaceTimer = 0;
@@ -129,9 +156,20 @@
       const settings = {};
       for (const name of Object.keys(OVERLAY_BOXES))
         settings[name] = Boolean(state.renderer.state.overlays[name]);
+      const headOffsetInput = document.getElementById("gnm-head-offset");
+      const headScaleInput = document.getElementById("gnm-head-scale");
+      const gnmHead = {};
+      if (headOffsetInput) {
+        const value = Number(headOffsetInput.value);
+        if (Number.isFinite(value)) gnmHead.offset = value;
+      }
+      if (headScaleInput) {
+        const value = Number(headScaleInput.value);
+        if (Number.isFinite(value) && value > 0) gnmHead.scale = value;
+      }
       try {
         await api.post(`${api.projectPath(state.projectId)}/workspace`,
-                       {view: state.renderer.getCamera(), settings});
+                       {view: state.renderer.getCamera(), settings, gnmHead});
       } catch (problem) {
         /* a workspace that cannot be saved must not block the viewport */
       }
@@ -263,6 +301,71 @@
     select.disabled = characters.length === 0;
   }
 
+  // The ARKit weight a shape key's name carries: the same comparison key the engine's
+  // `face_arkit::key` uses (case, separators and the `_L` / `L` / `Left` side spellings
+  // collapse to one form), so a VRM 1.0 head's `browDownLeft` meets the canonical
+  // `browDown_L` column.
+  function arkitKey(name) {
+    let flat = "";
+    for (const letter of String(name))
+      if (letter !== "_" && letter !== " " && letter !== "-" && letter !== ".")
+        flat += letter.toLowerCase();
+    let side = "";
+    for (const word of ["left", "right"]) {
+      if (flat.length > word.length && flat.endsWith(word)) {
+        side = word;
+        flat = flat.slice(0, -word.length);
+        break;
+      }
+    }
+    if (!side && flat.length > 1 && (flat.endsWith("l") || flat.endsWith("r"))) {
+      side = flat.endsWith("l") ? "left" : "right";
+      flat = flat.slice(0, -1);
+    }
+    return `${flat}|${side}`;
+  }
+
+  // The project's ARKit-52 track bound to the character's own shape keys: only the keys a
+  // weight can drive are kept, as offsets into the rig's delta buffer.
+  async function loadCharacterExpression(rig) {
+    if (!rig || !state.projectId) return null;
+    let document_;
+    try {
+      const reply = await fetch(`${api.projectPath(state.projectId)}/face_arkit.json`);
+      if (!reply.ok) return null;
+      document_ = await reply.json();
+    } catch (problem) {
+      return null;
+    }
+    const names = document_ && Array.isArray(document_.names) ? document_.names : [];
+    const rows = document_ && Array.isArray(document_.weights) ? document_.weights : [];
+    if (!names.length || !rows.length) return null;
+    const columns = new Map();
+    for (let index = 0; index < names.length; index += 1)
+      columns.set(arkitKey(names[index]), index);
+    const bindings = [];
+    for (const mesh of rig.meshes) {
+      if (!mesh.shapeDeltas || !mesh.shapeKeys) continue;
+      const vertexCount = mesh.positions.length / 3;
+      for (let key = 1; key < mesh.shapeKeys.length; key += 1) {
+        const column = columns.get(arkitKey(mesh.shapeKeys[key]));
+        if (column === undefined) continue;
+        bindings.push({deltas: mesh.shapeDeltas, keyOffset: key * vertexCount * 3,
+                       vertexBase: mesh.vertexBase, vertexCount, column});
+      }
+    }
+    if (!bindings.length) return null;
+    const stride = names.length;
+    const weights = new Float32Array(rows.length * stride);
+    for (let frame = 0; frame < rows.length; frame += 1) {
+      const row = rows[frame];
+      if (!Array.isArray(row)) continue;
+      for (let column = 0; column < stride && column < row.length; column += 1)
+        weights[frame * stride + column] = Number(row[column]) || 0;
+    }
+    return {weights, stride, frames: rows.length, bindings};
+  }
+
   // The descriptor's skinning, as the renderer needs it: the inverse bind matrices and, per
   // mesh, the bind positions, the triangles and the flat (vertex, bone, weight) influences
   // `rig_import.py` writes.
@@ -305,15 +408,29 @@
           inverseBind[at + row * 4 + column] *= unitScale;
     }
     const meshes = [];
+    let vertexBase = 0;
     for (const mesh of document_.meshes || []) {
       const buffers = mesh.buffers || {};
       const positions = slice(buffers.positions);
       const indices = slice(buffers.indices);
       const weights = slice(buffers.weights);
       const pairs = slice(buffers.pairs);
+      const base = vertexBase;
+      vertexBase += positions ? positions.length / 3 : 0;
       // A prop without skinning would sit at the origin, which reads as a bug.
       if (!positions || !indices || !weights || !pairs || !weights.length) continue;
-      meshes.push({positions, indices, weights, pairs});
+      const entry = {positions, indices, weights, pairs, vertexBase: base};
+      // Shape keys travel with the rig: each key's displacement of the split vertices, so
+      // the viewer can apply the project's ARKit weights (`face_arkit.json`) to the face.
+      if (buffers.shape_deltas && Array.isArray(mesh.shape_keys) && mesh.shape_keys.length > 1) {
+        const deltas = slice(buffers.shape_deltas);
+        const count = positions.length / 3;
+        if (deltas && deltas.length === mesh.shape_keys.length * count * 3) {
+          entry.shapeKeys = mesh.shape_keys.slice();
+          entry.shapeDeltas = deltas;
+        }
+      }
+      meshes.push(entry);
     }
     // Bone names in descriptor order: the yaw check matches them against the take's
     // joint names to pair the two rest skeletons up.
@@ -434,7 +551,15 @@
           for (const name of Object.values(group || {}))
             if (name) mapped.add(name);
       }
-      const character = {name: id, parsed, rig, mapped};
+      // The map's Head slot names the take's joint whose rotation carries the face keys.
+      let headJoint = -1;
+      if (map && map.body && map.body.Head && parsed.joints) {
+        const wanted = map.body.Head;
+        for (let index = 0; index < parsed.joints.length; index += 1)
+          if (parsed.joints[index].name === wanted) { headJoint = index; break; }
+      }
+      const character = {name: id, parsed, rig, mapped, headJoint, expression: null};
+      if (rig) character.expression = await loadCharacterExpression(rig);
       // A baked surface beside the take is what the standard person gets, and it is what the
       // viewport prefers: skinning in the browser costs about 45 ms a frame.
       characterMesh.metadata = null;
@@ -591,6 +716,50 @@
     if (faceBackend)
       faceBackend.addEventListener("change",
         () => save(faceBackend, {face_backend: faceBackend.value}));
+    // GNM refinement settings: Adam steps against the GLR landmarks, and whether
+    // the identity and/or focal length are refined too (first 100 frames).
+    const gnmFit = document.getElementById("gnm-fit-steps");
+    if (gnmFit)
+      gnmFit.addEventListener("change", () => {
+        const steps = Math.max(0, Math.min(20000, Math.round(Number(gnmFit.value) || 0)));
+        save(gnmFit, {face_gnm_fit: steps});
+      });
+    const gnmTemporal = document.getElementById("gnm-temporal-steps");
+    if (gnmTemporal)
+      gnmTemporal.addEventListener("change", () => {
+        const steps = Math.max(0, Math.min(20000, Math.round(Number(gnmTemporal.value) || 0)));
+        save(gnmTemporal, {face_gnm_temporal: steps});
+      });
+    const gnmCalibration = document.getElementById("gnm-calibration-steps");
+    if (gnmCalibration)
+      gnmCalibration.addEventListener("change", () => {
+        const steps = Math.max(0, Math.min(20000, Math.round(Number(gnmCalibration.value) || 0)));
+        save(gnmCalibration, {face_gnm_calibration: steps});
+      });
+    const gnmIdentity = document.getElementById("toggle-gnm-fit-identity");
+    if (gnmIdentity)
+      gnmIdentity.addEventListener("change", async () => {
+        try {
+          applyRunOptions(await api.post(`${api.projectPath(state.projectId)}/options`,
+                                         {face_gnm_fit_identity: gnmIdentity.checked}));
+          shell.setStatus("message.optionsSaved", "ok");
+        } catch (problem) {
+          gnmIdentity.checked = !gnmIdentity.checked;
+          shell.setStatus("message.error", "bad", {message: problem.message});
+        }
+      });
+    const gnmFocal = document.getElementById("toggle-gnm-fit-focal");
+    if (gnmFocal)
+      gnmFocal.addEventListener("change", async () => {
+        try {
+          applyRunOptions(await api.post(`${api.projectPath(state.projectId)}/options`,
+                                         {face_gnm_fit_focal: gnmFocal.checked}));
+          shell.setStatus("message.optionsSaved", "ok");
+        } catch (problem) {
+          gnmFocal.checked = !gnmFocal.checked;
+          shell.setStatus("message.error", "bad", {message: problem.message});
+        }
+      });
   }
 
   // The finger pass is one project option; the checkbox only mirrors it.
@@ -666,6 +835,7 @@
     loadClip();
     loadTracking();
     loadFace();
+    loadGnm();
     RGB.Sidebar.load(state.project);
     loadHandsOption(id);
     loadRunOptions(id);
@@ -811,6 +981,7 @@
     if (parsed && index >= 0 && index < parsed.frames.length && state.renderer)
       state.renderer.setFrame(index);
     ensureCharacterFrame(index);
+    ensureGnmFrame(index);
     RGB.Timeline.onFrame(value);
     drawOverlays(index);
     if (elements.clip && !elements.clip.hidden && elements.clip.readyState >= 2) {
@@ -918,6 +1089,155 @@
     redrawOverlays();
   }
 
+  // GNM preview data: the head mesh topology and per-frame posed vertices for the 3-D
+  // viewport (the server runs the C++ GNM forward over face_gnm.npz), and the 729 GLR
+  // sample landmarks for the clip overlay. Loaded lazily when an overlay is switched on.
+  function gnmOverlayOn() {
+    for (const id of ["toggle-gnm-head", "toggle-gnm-points"]) {
+      const box = document.getElementById(id);
+      if (box && box.checked) return true;
+    }
+    return false;
+  }
+
+  function loadGnm() {
+    const has = Boolean(state.project && state.project.has_gnm);
+    for (const id of ["label-gnm-head", "label-gnm-points", "label-gnm-sample"]) {
+      const label = document.getElementById(id);
+      if (label) label.hidden = !has;
+    }
+    state.gnmMesh = null;
+    state.gnmMeshPromise = null;
+    state.gnmHeadFrames = new Map();
+    state.gnmHeadPending = new Set();
+    state.gnmSample2d = null;
+    state.gnmSamplePromise = null;
+    const headToggle = document.getElementById("toggle-gnm-head");
+    const pointsToggle = document.getElementById("toggle-gnm-points");
+    const sampleToggle = document.getElementById("toggle-gnm-sample");
+    if (headToggle) headToggle.checked = false;
+    if (pointsToggle) pointsToggle.checked = false;
+    if (sampleToggle) sampleToggle.checked = false;
+    if (state.renderer) {
+      state.renderer.setOverlay("gnmHead", false);
+      state.renderer.setOverlay("gnmPoints", false);
+      state.renderer.setGnmMesh(null);
+    }
+  }
+
+  async function loadGnmMesh() {
+    if (state.gnmMesh) return state.gnmMesh;
+    if (!state.project || !state.project.has_gnm) return null;
+    if (state.gnmMeshPromise) return state.gnmMeshPromise;
+    const project = state.projectId;
+    state.gnmMeshPromise = (async () => {
+      try {
+        const reply = await fetch(`${api.projectPath(project)}/gnm/mesh`);
+        if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+        const buffer = await reply.arrayBuffer();
+        if (state.projectId !== project) return null;
+        const view = new DataView(buffer);
+        if (buffer.byteLength < 16) throw new Error("short mesh header");
+        const vertexCount = view.getUint32(0, true);
+        const triangleCount = view.getUint32(4, true);
+        const landmarkCount = view.getUint32(8, true);
+        const frames = view.getUint32(12, true);
+        let offset = 16;
+        if (buffer.byteLength !== 16 + (triangleCount * 3 + landmarkCount) * 4)
+          throw new Error("mesh payload size mismatch");
+        const triangles = new Uint32Array(buffer, offset, triangleCount * 3);
+        offset += triangleCount * 3 * 4;
+        const landmarks = new Uint32Array(buffer, offset, landmarkCount);
+        const mesh = {vertexCount, triangleCount, landmarkCount, frames, triangles,
+                      landmarks};
+        state.gnmMesh = mesh;
+        if (state.renderer) state.renderer.setGnmMesh(mesh);
+        return mesh;
+      } catch (problem) {
+        state.gnmMesh = null;
+        return null;
+      } finally {
+        state.gnmMeshPromise = null;
+      }
+    })();
+    return state.gnmMeshPromise;
+  }
+
+  async function requestGnmFrame(frame, mesh) {
+    if (state.gnmHeadFrames.has(frame) || state.gnmHeadPending.has(frame)) return;
+    state.gnmHeadPending.add(frame);
+    const project = state.projectId;
+    try {
+      const reply = await fetch(`${api.projectPath(project)}/gnm/head?frame=${frame}`);
+      if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+      const data = new Float32Array(await reply.arrayBuffer());
+      if (state.projectId !== project) return;
+      if (data.length !== mesh.vertexCount * 3) throw new Error("unexpected vertex count");
+      state.gnmHeadFrames.set(frame, data);
+      while (state.gnmHeadFrames.size > 128) {
+        const oldest = state.gnmHeadFrames.keys().next().value;
+        if (oldest === frame) break;
+        state.gnmHeadFrames.delete(oldest);
+      }
+      state.renderer.setGnmFrame(frame, data);
+    } catch (problem) {
+      /* the target frame simply stays without a head mesh */
+    } finally {
+      state.gnmHeadPending.delete(frame);
+    }
+  }
+
+  // Playback needs the next frames before they are shown: request a short look-ahead
+  // window, bounded by the in-flight requests so scrubbing stays responsive.
+  function prefetchGnmFrames(center, mesh) {
+    for (let ahead = 1; ahead <= 6; ahead += 1) {
+      if (state.gnmHeadPending.size >= 4) break;
+      const frame = center + ahead;
+      if (frame < 0 || frame >= mesh.frames) continue;
+      if (state.gnmHeadFrames.has(frame) || state.gnmHeadPending.has(frame)) continue;
+      requestGnmFrame(frame, mesh);
+    }
+  }
+
+  async function ensureGnmFrame(index) {
+    if (!state.project || !state.project.has_gnm || !state.renderer) return;
+    if (!gnmOverlayOn()) return;
+    const mesh = state.gnmMesh || (await loadGnmMesh());
+    if (!mesh) return;
+    const frame = Math.max(0, Math.min(index | 0, mesh.frames - 1));
+    if (!Number.isFinite(frame)) return;
+    const cached = state.gnmHeadFrames.get(frame);
+    if (cached) {
+      state.renderer.setGnmFrame(frame, cached);
+    } else {
+      requestGnmFrame(frame, mesh);
+    }
+    prefetchGnmFrames(frame, mesh);
+  }
+
+  async function loadGnmSample2d() {
+    if (state.gnmSample2d) return true;
+    if (!state.project || !state.project.has_gnm) return false;
+    if (state.gnmSamplePromise) return state.gnmSamplePromise;
+    const project = state.projectId;
+    state.gnmSamplePromise = (async () => {
+      try {
+        const reply = await fetch(`${api.projectPath(project)}/gnm/landmarks2d`);
+        if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+        const data = new Float32Array(await reply.arrayBuffer());
+        if (state.projectId !== project) return false;
+        state.gnmSample2d = data;
+        return true;
+      } catch (problem) {
+        state.gnmSample2d = null;
+        return false;
+      } finally {
+        state.gnmSamplePromise = null;
+      }
+    })();
+    return state.gnmSamplePromise;
+  }
+
   // A `.npy` holding one float32 array: the header is a literal dict whose length the file
   // states, so the data starts at 10 + that length (12 + for the 2-byte version).
   function parseNpyFloat32(buffer) {
@@ -956,7 +1276,9 @@
     if (canvas.hidden) return;
     const toggle = document.getElementById("toggle-face");
     const faceOn = Boolean(state.face && toggle && toggle.checked);
-    if (!state.tracking && !faceOn) return;
+    const gnmToggle = document.getElementById("toggle-gnm-sample");
+    const gnmSampleOn = Boolean(state.gnmSample2d && gnmToggle && gnmToggle.checked);
+    if (!state.tracking && !faceOn && !gnmSampleOn) return;
     const sourceWidth = (state.tracking && state.tracking.width) || clip.videoWidth || width;
     const sourceHeight = (state.tracking && state.tracking.height) || clip.videoHeight || height;
     // The clip is drawn with `object-fit: contain`, so it is letterboxed inside the
@@ -994,6 +1316,24 @@
     }
     if (faceOn) {
       drawFaceMesh(context, index, scale, left, top);
+    }
+    if (gnmSampleOn) drawGnmSample2d(context, index, scale, left, top);
+  }
+
+  // The GNM backend's 729 GLR sample landmarks (the fitter's observations) as dots on the clip.
+  const GNM_LANDMARK_COUNT = 729;
+  function drawGnmSample2d(context, index, scale, left, top) {
+    const points = state.gnmSample2d;
+    if (!points) return;
+    const frames = Math.floor(points.length / (GNM_LANDMARK_COUNT * 2));
+    if (index < 0 || index >= frames) return;
+    const base = index * GNM_LANDMARK_COUNT * 2;
+    context.fillStyle = "rgba(255, 196, 92, 0.95)";
+    for (let point = 0; point < GNM_LANDMARK_COUNT; point += 1) {
+      const x = points[base + point * 2];
+      const y = points[base + point * 2 + 1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      context.fillRect(left + x * scale - 1.2, top + y * scale - 1.2, 2.4, 2.4);
     }
   }
 
@@ -1288,6 +1628,46 @@
       renderer.setOverlay("face", event.target.checked);
       saveWorkspace();
     });
+    const gnmHeadToggle = document.getElementById("toggle-gnm-head");
+    if (gnmHeadToggle)
+      gnmHeadToggle.addEventListener("change", (event) => {
+        renderer.setOverlay("gnmHead", event.target.checked);
+        saveWorkspace();
+        if (event.target.checked)
+          ensureGnmFrame(state.frame - (state.takeBegin || 0));
+      });
+    const gnmPointsToggle = document.getElementById("toggle-gnm-points");
+    if (gnmPointsToggle)
+      gnmPointsToggle.addEventListener("change", (event) => {
+        renderer.setOverlay("gnmPoints", event.target.checked);
+        saveWorkspace();
+        if (event.target.checked)
+          ensureGnmFrame(state.frame - (state.takeBegin || 0));
+      });
+    const gnmSampleToggle = document.getElementById("toggle-gnm-sample");
+    if (gnmSampleToggle)
+      gnmSampleToggle.addEventListener("change", async (event) => {
+        if (event.target.checked) await loadGnmSample2d();
+        redrawOverlays();
+      });
+    const gnmHeadOffsetInput = document.getElementById("gnm-head-offset");
+    if (gnmHeadOffsetInput)
+      gnmHeadOffsetInput.addEventListener("change", () => {
+        const value = Number(gnmHeadOffsetInput.value);
+        const clamped = Number.isFinite(value) ? Math.max(-5, Math.min(5, value)) : 1;
+        gnmHeadOffsetInput.value = String(clamped);
+        renderer.setGnmHeadLayout({offset: clamped});
+        saveWorkspace();
+      });
+    const gnmHeadScaleInput = document.getElementById("gnm-head-scale");
+    if (gnmHeadScaleInput)
+      gnmHeadScaleInput.addEventListener("change", () => {
+        const value = Number(gnmHeadScaleInput.value);
+        const clamped = Number.isFinite(value) ? Math.max(0.2, Math.min(3, value)) : 1;
+        gnmHeadScaleInput.value = String(clamped);
+        renderer.setGnmHeadLayout({scale: clamped});
+        saveWorkspace();
+      });
     document.getElementById("toggle-follow").addEventListener("change", (event) => {
       renderer.setOverlay("followActor", event.target.checked);
       saveWorkspace();
@@ -1377,6 +1757,72 @@
       return;
     }
     downloadFile(id, file, file);
+  }
+
+  // The native FLAME head: the server runs the FLAME forward over the take and, when Blender
+  // is provisioned, builds the animated head into a `.blend`. Both are offered as downloads
+  // here; the head is scaled at the origin, so this is run + download, not a viewport render.
+  // `from === "arkit"` drives it from this take's ARKit-52 weights through the fitted map
+  // instead of the SMIRK coefficients, writing flame_arkit_coeff.npz as the mapped data.
+  async function runFlame(from) {
+    const id = state.project && state.project.id;
+    if (!id) {
+      shell.setStatus("message.noProject", "bad");
+      return;
+    }
+    let receipt = null;
+    try {
+      receipt = await api.post(`${api.projectPath(id)}/face/flame`, from ? {from} : {});
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: api.localize(problem)});
+      return;
+    }
+    await refreshProject();
+    const listing = document.getElementById("flame-downloads");
+    if (listing) {
+      listing.textContent = "";
+      const add = (file) => {
+        const link = document.createElement("a");
+        link.href = `${api.projectPath(id)}/${file}`;
+        link.download = file;
+        link.textContent = file;
+        listing.appendChild(link);
+      };
+      if (receipt && receipt.source === "arkit_map") add("flame_arkit_coeff.npz");
+      add("flame.npz");
+      if (receipt && receipt.blend) add(receipt.blend);
+      listing.hidden = false;
+    }
+    shell.setStatus("message.flameDone", "good");
+  }
+
+  // One unified face track: the ARKit-52 weights, the head pose values and a reference to the
+  // FLAME coefficients in a single file, so a rig, an ARKit head and the FLAME head all read
+  // the same source. Written on request from the face stage's artifact.
+  async function runFaceTrack() {
+    const id = state.project && state.project.id;
+    if (!id) {
+      shell.setStatus("message.noProject", "bad");
+      return;
+    }
+    try {
+      await api.post(`${api.projectPath(id)}/face/track`, {});
+    } catch (problem) {
+      shell.setStatus("message.error", "bad", {message: api.localize(problem)});
+      return;
+    }
+    await refreshProject();
+    const listing = document.getElementById("facetrack-downloads");
+    if (listing) {
+      listing.textContent = "";
+      const link = document.createElement("a");
+      link.href = `${api.projectPath(id)}/face_track.json`;
+      link.download = "face_track.json";
+      link.textContent = "face_track.json";
+      listing.appendChild(link);
+      listing.hidden = false;
+    }
+    shell.setStatus("message.faceTrackDone", "good");
   }
 
   // The face Blender project: the head is submitted here, judged by the server against ARKit's
@@ -1667,6 +2113,23 @@
         scene.title = t("dialog.export.sceneNote");
         row("dialog.export.scene", scene);
 
+        // The GNM Head v4 mesh with the face stage's per-frame expression, mounted on the
+        // body's head in the Blender project; only a project with a GNM face solve has it.
+        const gnmHead = document.createElement("input");
+        gnmHead.type = "checkbox";
+        gnmHead.id = "export-gnm-head";
+        gnmHead.title = t("dialog.export.gnmHeadNote");
+        const gnmHeadRow = row("dialog.export.gnmHead", gnmHead);
+        if (!project.has_gnm) gnmHeadRow.hidden = true;
+
+        // Temporary test option: a generated Rigify Human rig (bones only) in the Blender
+        // project, its face controls keyed from the same face track.
+        const rigifyRig = document.createElement("input");
+        rigifyRig.type = "checkbox";
+        rigifyRig.id = "export-rigify-rig";
+        rigifyRig.title = t("dialog.export.rigifyRigNote");
+        row("dialog.export.rigifyRig", rigifyRig);
+
         // Which camera the deliverable carries, and whether the FBX animates it. The tracked
         // view is the one the motion was reconstructed against; the shared scene camera is the
         // one a cast's actors were placed in.
@@ -1866,6 +2329,8 @@
           profile.disabled = choice !== "bvh";
           mesh.disabled = choice !== "blend";
           scene.disabled = choice !== "blend";
+          gnmHead.disabled = choice !== "blend" || !project.has_gnm;
+          rigifyRig.disabled = choice !== "blend";
           camera.disabled = choice !== "fbx";
           const poseOnly = choice === "bvh" || choice === "vmd" || choice === "npz" ||
             choice === "vrma";
@@ -1914,7 +2379,8 @@
                             mmd: useMmd.checked, model: pmx.value, name: name.value,
                             root_motion: rootMotion.value,
                             character: modelCharacters[pmx.value] || "",
-                            face_head: headUploadName});
+                            face_head: headUploadName, gnm_head: gnmHead.checked,
+                            rigify_rig: rigifyRig.checked});
         api.get(`${api.projectPath(project.id)}/export`).then((settings) => {
           profile.value = settings.profile || "generic";
           tpose.checked = Boolean(settings.tpose);
@@ -1922,6 +2388,8 @@
           symmetric.checked = Boolean(settings.symmetric);
           mesh.checked = Boolean(settings.mesh);
           scene.checked = Boolean(settings.scene);
+          gnmHead.checked = Boolean(settings.gnm_head);
+          rigifyRig.checked = Boolean(settings.rigify_rig);
           camera.checked = Boolean(settings.camera);
           if (settings.camera_source === "scene") cameraSource.value = "scene";
           useMmd.checked = Boolean(settings.mmd);
@@ -1982,7 +2450,8 @@
                        ? Number(settings.camera_move) : 100,
                      mmd: Boolean(settings.mmd), model: settings.model || "",
                      character: settings.character || "",
-                     face_head: settings.face_head || "", format};
+                     face_head: settings.face_head || "", gnm_head: Boolean(settings.gnm_head),
+                     rigify_rig: Boolean(settings.rigify_rig), format};
     if (settings.name) payload.name = settings.name;
     await api.post(`${api.projectPath(id)}/export`, payload);
     if (format === "vmd") {
@@ -2274,6 +2743,13 @@
         text.className = "dialog-text";
         text.textContent = t("dialog.controls.text");
         body.appendChild(text);
+        for (const key of ["dialog.controls.gnmTitle", "dialog.controls.gnmFast",
+                           "dialog.controls.gnmQuality", "dialog.controls.gnmNote"]) {
+          const line = document.createElement("p");
+          line.className = "dialog-text";
+          line.textContent = t(key);
+          body.appendChild(line);
+        }
       },
       buttons: [{labelKey: "dialog.close"}],
     });
@@ -3532,6 +4008,15 @@
         // The face stage reads the tracking table and nothing else, so it can run on its own
         // without invalidating the motion cache.
         runFace: () => startJob("face"),
+        // The native FLAME head is a run + download: the forward runs over the take and the
+        // head is built into a `.blend`. It does not touch the motion cache or the viewport.
+        runFlame: () => runFlame(),
+        // Same head, driven from this take's ARKit-52 weights through the fitted map instead
+        // of the SMIRK coefficients — so a take with only ARKit data still yields a head.
+        runFlameArkit: () => runFlame("arkit"),
+        // The unified face track: one file carrying the ARKit-52 weights, the head-pose values
+        // and a reference to the FLAME coeffs, so a rig/ARKit/FLAME consumer reads one source.
+        runFaceTrack: () => runFaceTrack(),
         // The two face deliverables are written from the stage's own artifact, on demand: the
         // ARKit weight track, and the rig a control point drives.
         exportFaceArkit: () => exportFace("face/arkit", "face_arkit.json"),

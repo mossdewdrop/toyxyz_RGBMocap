@@ -41,7 +41,12 @@ def parse() -> argparse.Namespace:
     argv = sys.argv
     argv = argv[argv.index("--") + 1:] if "--" in argv else []
     parser = argparse.ArgumentParser(description="Build the face Blender project")
-    parser.add_argument("--source", required=True, help="the head model: .vrm/.glb/.gltf/.fbx")
+    # `--source` and `--flame-mesh` are alternatives: a submitted blendshape head, or the
+    # native FLAME head baked from coefficients. Neither is `required`, so a missing one is
+    # a reported error rather than an argparse exit.
+    parser.add_argument("--source", default="", help="the head model: .vrm/.glb/.gltf/.fbx")
+    parser.add_argument("--flame-mesh", default="",
+                        help="flame.npz: build the animated native FLAME head instead")
     parser.add_argument("--arkit", default="", help="face_arkit.json")
     parser.add_argument("--points", default="", help="face_points.json")
     parser.add_argument("--rig", default="", help="face_rig.json")
@@ -57,20 +62,31 @@ def main() -> int:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
 
-    faces = load("face_arkit_import")
-    faces.import_model(options.source)
-    head = faces.head_object("")
-    if head is None:
-        raise SystemExit("face_blend_scene: the head has no shape keys: " + options.source)
+    if options.flame_mesh:
+        # The native FLAME head is already animated (one shape key per frame), so it needs
+        # no ARKit keying and no submitted source head. Only its own scale and frame range.
+        flame = load("flame_import")
+        report = flame.build(options.flame_mesh, options.scale)
+        summary = {"source": Path(options.flame_mesh).name, "object": report["object"],
+                   "keyed": report["keyed"], "frames": report["frames"], "bones": 0,
+                   "parent": "", "points": 0, "scale": options.scale}
+    else:
+        if not options.source:
+            raise SystemExit("face_blend_scene: --source or --flame-mesh is required")
+        faces = load("face_arkit_import")
+        faces.import_model(options.source)
+        head = faces.head_object("")
+        if head is None:
+            raise SystemExit("face_blend_scene: the head has no shape keys: " + options.source)
 
-    summary = {"source": Path(options.source).name, "object": head.name, "keyed": 0,
-               "frames": 0, "bones": 0, "parent": "", "points": 0, "scale": options.scale}
-    if options.arkit:
-        report = faces.run(options.arkit)
-        summary["keyed"] = len(report["keyed"])
-        summary["frames"] = report["frames"]
-        summary["missing"] = len(report["missing_shape_keys"])
-        summary["stale_take"] = report.get("stale_take", "")
+        summary = {"source": Path(options.source).name, "object": head.name, "keyed": 0,
+                   "frames": 0, "bones": 0, "parent": "", "points": 0, "scale": options.scale}
+        if options.arkit:
+            report = faces.run(options.arkit)
+            summary["keyed"] = len(report["keyed"])
+            summary["frames"] = report["frames"]
+            summary["missing"] = len(report["missing_shape_keys"])
+            summary["stale_take"] = report.get("stale_take", "")
     if options.rig and Path(options.rig).is_file():
         rig = load("face_rig_import")
         report = rig.build(options.rig, options.points, options.scale, "", "FaceRig", "")

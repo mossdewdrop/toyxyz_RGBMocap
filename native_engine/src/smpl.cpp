@@ -161,6 +161,10 @@ void matrix_to_rot6d(const double* matrices, int count, std::vector<float>& out)
 bool Model::load(const std::string& path, std::string& error) {
     artifacts::Archive archive;
     if (!artifacts::load_npz(path, archive, error)) return false;
+    return load(archive, error);
+}
+
+bool Model::load(const artifacts::Archive& archive, std::string& error) {
     const artifacts::Array* v_template = archive.find("v_template");
     const artifacts::Array* shapedirs = archive.find("shapedirs");
     const artifacts::Array* posedirs = archive.find("posedirs");
@@ -181,6 +185,10 @@ bool Model::load(const std::string& path, std::string& error) {
             error = "body model arrays must be float32 or float64";
             return false;
         }
+    if (posedirs->shape.size() < 3 || shapedirs->shape.size() < 3) {
+        error = "shape and pose blendshapes must be three-dimensional";
+        return false;
+    }
     vertices_ = static_cast<int>(v_template->shape[0]);
     shapes_ = static_cast<int>(shapedirs->shape[2]);
     pose_basis_ = static_cast<int>(posedirs->shape[2]);

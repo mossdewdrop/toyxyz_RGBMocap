@@ -4,7 +4,7 @@
 //                     (--prediction <npz> | --cast <cast.json>) [--scene-camera <json>]
 //                     [--stem <name>] [--mesh] [--animate-camera 0|1]
 //                     [--camera-scale <f>] [--prepend-tpose 1] [--profile <name>]
-//                     [--blender <exe>]
+//                     [--gnm-head --gnm-model <gnm_head.npz>] [--blender <exe>]
 //
 // The bundle is a folder holding the source clip, the retargeted animation and the
 // reconstructed camera; Blender itself turns that into the `.blend`. Mirrors
@@ -26,12 +26,16 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "../src/artifacts.h"
 #include "../src/blender.h"
 #include "../src/face_arkit.h"
+#include "../src/face_params.h"
+#include "../src/gnm.h"
+#include "../src/gnm_openxr.h"
 #include "../src/json.h"
 #include "../src/platform.h"
 #include "../src/progress.h"
@@ -414,6 +418,90 @@ bool bake_surface(smpl::Model& model, const std::vector<uint32_t>& triangles,
     return true;
 }
 
+std::string read_whole(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+// The blendshape names a glTF/GLB head carries (`mesh.extras.targetNames`), in file order.
+std::vector<std::string> head_blendshapes(const fs::path& path) {
+    const std::string bytes = read_whole(path);
+    std::string json;
+    if (bytes.size() > 12 && bytes.compare(0, 4, "glTF") == 0) {
+        size_t offset = 12;
+        while (offset + 8 <= bytes.size()) {
+            uint32_t length = 0, kind = 0;
+            std::memcpy(&length, bytes.data() + offset, 4);
+            std::memcpy(&kind, bytes.data() + offset + 4, 4);
+            const size_t start = offset + 8;
+            if (start + length > bytes.size()) break;
+            if (kind == 0x4E4F534A) {  // "JSON"
+                json = bytes.substr(start, length);
+                break;
+            }
+            offset = start + length;
+        }
+    } else {
+        json = bytes;
+    }
+    std::vector<std::string> names;
+    Value document;
+    std::string error;
+    if (json.empty() || !Value::parse(json, document, error)) return names;
+    const Value* meshes = document.find("meshes");
+    if (meshes == nullptr) return names;
+    std::set<std::string> seen;
+    for (const Value& mesh : meshes->items()) {
+        const Value* extras = mesh.find("extras");
+        if (extras == nullptr) continue;
+        const Value* targets = extras->find("targetNames");
+        if (targets == nullptr) continue;
+        for (const Value& name : targets->items()) {
+            if (!name.is_string()) continue;
+            if (seen.insert(name.text()).second) names.push_back(name.text());
+        }
+    }
+    return names;
+}
+
+// The shape keys of a character's rig.json meshes, in file order.
+std::vector<std::string> character_shape_keys(const fs::path& folder) {
+    std::vector<std::string> names;
+    Value rig;
+    bool stored = false;
+    std::string error;
+    if (!project::read_json((folder / "rig.json").generic_string(), stored, rig, error) ||
+        !stored || !rig.is_object())
+        return names;
+    std::set<std::string> seen;
+    if (const Value* meshes = rig.find("meshes"))
+        for (const Value& mesh : meshes->items()) {
+            const Value* keys = mesh.find("shape_keys");
+            if (keys == nullptr) continue;
+            for (const Value& key : keys->items())
+                if (key.is_string() && seen.insert(key.text()).second) names.push_back(key.text());
+        }
+    return names;
+}
+
+// ARKit name -> the model's own shape key whose comparison key matches.
+void match_arkit(const std::vector<std::string>& model_names, Value& matched, Value& unmatched) {
+    matched = Value::object();
+    unmatched = Value::array();
+    for (const std::string& name : face_arkit::canonical()) {
+        const std::string wanted = face_arkit::key(name);
+        bool found = false;
+        for (const std::string& target : model_names)
+            if (face_arkit::key(target) == wanted) {
+                matched.set(name, Value(target));
+                found = true;
+                break;
+            }
+        if (!found) unmatched.push(Value(name));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -460,6 +548,18 @@ int main(int argc, char** argv) {
     // A blendshape head staged beside the body, so the project shows expressions: a `.glb`/`.vrm`
     // speaking the ARKit set, or an `.fbx` doing the same in another skin.
     const std::string face_head = option(argc, argv, "--face-head");
+    // The GNM head: the fitted GNM Head v4 mesh with its per-frame expression, placed on the
+    // body's head the way the viewer lays it out. `--gnm-model` is the GNM shape model
+    // (gnm_head.npz); the track is the project's face_gnm.npz.
+    const bool gnm_head = flag(argc, argv, "--gnm-head");
+    const std::string gnm_model = option(argc, argv, "--gnm-model");
+    // The ARKit-52 -> generated Rigify Human face control table (models/face/
+    // rigify_face_map.json): staged beside the track so the scene builder keys a Rigify
+    // face rig, and embedded in arkit_mapping.json for the zip.
+    const std::string rigify_map = option(argc, argv, "--rigify-map");
+    // Temporary test option: build a generated Rigify Human rig into the scene (bones
+    // only, face controls keyed from the face track).
+    const bool rigify_rig = flag(argc, argv, "--rigify-rig");
     // The character slot map's head bone, read when the character is staged; a head without
     // a character falls back to the body rig's own head inside the scene builder.
     std::string head_bone;
@@ -714,6 +814,16 @@ int main(int argc, char** argv) {
                     retarget.push_back("1");
                 }
             }
+            {
+                const fs::path face_head = project / "face_gnm.npz";
+                const fs::path camera_track = project / "flow_camera.npz";
+                std::error_code track_code;
+                if (fs::is_regular_file(face_head, track_code) &&
+                    fs::is_regular_file(camera_track, track_code))
+                    retarget.insert(retarget.end(),
+                                    {"--face-head", face_head.generic_string(), "--camera",
+                                     camera_track.generic_string()});
+            }
             if (!run_child((fs::path(engine_text) / platform::exe("retarget_rig")).generic_string(),
                            retarget, {}, status, error))
                 return fail(error);
@@ -847,13 +957,32 @@ int main(int argc, char** argv) {
 
     // -- facial expression track, when the face stage ran ---------------------
     std::string face_arkit_file;
+    bool gnm_arkit = false;
     {
         std::error_code face_code;
         const fs::path face_params = project / "face_params.npz";
+        const fs::path face_gnm = project / "face_gnm.npz";
         const fs::path existing_arkit = project / "face_arkit.json";
         const fs::path staged_arkit = staging / "face_arkit.json";
         const fs::path arkit_tool = fs::path(engine_text) / platform::exe("face_arkit_export");
-        if (fs::is_regular_file(face_params, face_code) &&
+        if (fs::is_regular_file(face_gnm, face_code)) {
+            artifacts::Archive archive;
+            std::string read_error;
+            if (artifacts::load_npz(face_gnm.generic_string(), archive, read_error)) {
+                const artifacts::Array* arkit = archive.find("arkit");
+                gnm_arkit = arkit != nullptr && arkit->count() > 0 && arkit->count() % 52 == 0;
+            }
+        }
+        // A newer 24-channel solve supersedes the GNM track left beside it.
+        if (gnm_arkit && fs::is_regular_file(face_params, face_code)) {
+            std::error_code time_code;
+            const auto gnm_time = fs::last_write_time(face_gnm, time_code);
+            if (!time_code) {
+                const auto params_time = fs::last_write_time(face_params, time_code);
+                if (!time_code && gnm_time < params_time) gnm_arkit = false;
+            }
+        }
+        if ((fs::is_regular_file(face_params, face_code) || gnm_arkit) &&
             fs::is_regular_file(arkit_tool, face_code)) {
             // The track is written in the body's own language. An MMD character speaks
             // Japanese morph names — the rig record gathered them at import, and the MMD
@@ -861,8 +990,13 @@ int main(int argc, char** argv) {
             // staged head's ARKit names find columns too. A VRM/GLB character names its
             // own blendshapes; the head narrows to what it can show. Anything else keeps
             // the canonical 52.
-            std::vector<std::string> face_args{"--face", face_params.generic_string(),
-                                               "--out", staged_arkit.generic_string()};
+            std::vector<std::string> face_args;
+            if (gnm_arkit)
+                face_args = {"--gnm", face_gnm.generic_string(), "--out",
+                             staged_arkit.generic_string()};
+            else
+                face_args = {"--face", face_params.generic_string(), "--out",
+                             staged_arkit.generic_string()};
             std::string vocabulary_kind;
             for (const Actor& actor : actors)
                 if (!actor.character_kind.empty()) {
@@ -931,6 +1065,251 @@ int main(int argc, char** argv) {
         }
     }
 
+    // -- the GNM head, when the export asked for it ----------------------------
+    bool gnm_head_staged = false;
+    if (gnm_head) {
+        const fs::path face_gnm = project / "face_gnm.npz";
+        std::error_code head_code;
+        if (!fs::is_regular_file(face_gnm, head_code) || gnm_model.empty() ||
+            !fs::is_regular_file(gnm_model, head_code)) {
+            std::fprintf(stderr, "bundle: no GNM face output (%s) or model (%s); the GNM head "
+                                 "is skipped\n",
+                         face_gnm.generic_string().c_str(), gnm_model.c_str());
+        } else {
+            gnm::Model model;
+            artifacts::Archive track;
+            std::string gnm_error;
+            if (!model.load(gnm_model, gnm_error)) {
+                std::fprintf(stderr, "bundle: GNM model: %s\n", gnm_error.c_str());
+            } else if (!artifacts::load_any(face_gnm.generic_string(), track, gnm_error)) {
+                std::fprintf(stderr, "bundle: GNM face output: %s\n", gnm_error.c_str());
+            } else {
+                const artifacts::Array* identity = track.find("identity");
+                const artifacts::Array* expression = track.find("expression");
+                const int64_t identity_dim = model.identity_dim();
+                const int64_t expression_dim = model.expression_dim();
+                const int64_t rotation_count = static_cast<int64_t>(model.joints()) * 3;
+                const int64_t rows =
+                    identity != nullptr && identity_dim > 0 ? identity->count() / identity_dim : 0;
+                if (identity == nullptr || expression == nullptr || rows <= 0 ||
+                    expression->count() != rows * expression_dim) {
+                    std::fprintf(stderr, "bundle: face_gnm.npz is missing its parameter arrays\n");
+                } else {
+                    const int64_t total = std::min<int64_t>(rows, frames);
+                    const int64_t vertices = model.vertices();
+                    artifacts::Array head = artifacts::Array::make_f32(
+                        "vertices", {total, vertices, 3});
+                    std::vector<float> identity_row(static_cast<size_t>(identity_dim));
+                    std::vector<float> expression_row(static_cast<size_t>(expression_dim));
+                    std::vector<float> rotation_row(static_cast<size_t>(rotation_count), 0.0f);
+                    std::vector<float> translation_row(3, 0.0f);
+                    std::vector<float> posed;
+                    bool staged = true;
+                    for (int64_t frame = 0; frame < total && staged; ++frame) {
+                        auto copy_row = [](const artifacts::Array* array, int64_t frame,
+                                           size_t stride, std::vector<float>& out) {
+                            for (size_t index = 0; index < stride; ++index) {
+                                const int64_t at = frame * static_cast<int64_t>(stride) +
+                                                   static_cast<int64_t>(index);
+                                double value = 0.0;
+                                switch (array->dtype) {
+                                    case artifacts::Dtype::F32: value = array->f32()[at]; break;
+                                    case artifacts::Dtype::F64: value = array->f64()[at]; break;
+                                    default: break;
+                                }
+                                out[index] = static_cast<float>(value);
+                            }
+                        };
+                        copy_row(identity, frame, identity_row.size(), identity_row);
+                        copy_row(expression, frame, expression_row.size(), expression_row);
+                        // Canonical template orientation, as the viewer's /gnm/head route
+                        // serves it: no head-pose rotation or translation; the scene builder
+                        // places the head on the body's head frame.
+                        staged = model.forward(identity_row.data(), expression_row.data(),
+                                               rotation_row.data(), translation_row.data(),
+                                               posed, gnm_error);
+                        if (staged)
+                            std::memcpy(head.f32() + static_cast<size_t>(frame) * vertices * 3,
+                                        posed.data(), posed.size() * sizeof(float));
+                    }
+                    const std::vector<int32_t> triangles = model.triangles();
+                    artifacts::Array faces = artifacts::Array::make_i64(
+                        "triangles", {static_cast<int64_t>(triangles.size() / 3), 3});
+                    int64_t* face_out = reinterpret_cast<int64_t*>(faces.u8());
+                    for (size_t index = 0; index < triangles.size(); ++index)
+                        face_out[index] = triangles[index];
+                    artifacts::Archive archive;
+                    archive.arrays.push_back(std::move(head));
+                    archive.arrays.push_back(std::move(faces));
+                    if (!staged ||
+                        !artifacts::save_npz((staging / "gnm_head.npz").generic_string(), archive,
+                                             gnm_error))
+                        std::fprintf(stderr, "bundle: the GNM head was not written: %s\n",
+                                     gnm_error.c_str());
+                    else
+                        gnm_head_staged = true;
+                }
+            }
+        }
+    }
+
+    // -- the Rigify face mapping table, when the deployment carries one ------
+    if (!rigify_map.empty() && fs::is_regular_file(rigify_map, code)) {
+        std::string map_error;
+        if (!copy_file_bytes(rigify_map, staging / "rigify_face_map.json", map_error))
+            std::fprintf(stderr, "bundle: rigify map: %s\n", map_error.c_str());
+    }
+
+    // -- the ARKit track's mapping and relationship table ----------------------
+    // Kept beside the weights so a consumer can read what each ARKit weight is made from
+    // and which shape key of the exported model it drives.
+    {
+        const bool have_arkit =
+            !face_arkit_file.empty() && fs::is_regular_file(staging / "face_arkit.json", code);
+        if (have_arkit) {
+            Value mapping = Value::object();
+            mapping.set("schema", Value(std::string("rgbmocap.arkitmap/1")));
+            mapping.set("source", Value(std::string(gnm_arkit ? "gnm" : "face")));
+            mapping.set("weights_file", Value("face_arkit.json"));
+            mapping.set("frames", Value(int64_t{frames}));
+            mapping.set("fps", Value(fps));
+            Value names = Value::array();
+            for (const std::string& name : face_arkit::canonical()) names.push(Value(name));
+            mapping.set("arkit_names", std::move(names));
+            Value channels = Value::object();
+            if (gnm_arkit) {
+                for (const gnm_openxr::ArkitEntry& entry : gnm_openxr::arkit_table()) {
+                    Value sources = Value::array();
+                    for (const gnm_openxr::ArkitSource& source : entry.sources) {
+                        Value item = Value::object();
+                        item.set("openxr", Value(source.openxr));
+                        item.set("weight", Value(source.weight));
+                        sources.push(std::move(item));
+                    }
+                    Value channel = Value::object();
+                    channel.set("openxr", std::move(sources));
+                    if (entry.arkit == "eyeBlink_L" || entry.arkit == "eyeBlink_R")
+                        channel.set("remap", Value(std::string(
+                                        "clamp((raw_eyes_closed - 0.2) / 0.3, 0, 1)")));
+                    channels.set(entry.arkit, std::move(channel));
+                }
+            } else {
+                for (const std::string& name : face_arkit::canonical()) {
+                    Value sources = Value::array();
+                    for (const face_arkit::Weight& weight : face_arkit::weights()) {
+                        if (face_arkit::key(weight.name) != face_arkit::key(name)) continue;
+                        Value item = Value::object();
+                        item.set("channel",
+                                 Value(face::names()[static_cast<size_t>(weight.channel)]));
+                        item.set("scale", Value(weight.scale));
+                        sources.push(std::move(item));
+                    }
+                    Value channel = Value::object();
+                    channel.set("face", std::move(sources));
+                    channels.set(name, std::move(channel));
+                }
+            }
+            mapping.set("channels", std::move(channels));
+            Value targets = Value::array();
+            std::vector<std::pair<std::string, Value>> target_columns;
+            if (!character_model.empty() && !character_dir.empty()) {
+                Value matched;
+                Value unmatched;
+                match_arkit(character_shape_keys(fs::path(character_dir)), matched, unmatched);
+                Value entry = Value::object();
+                const std::string name = character_name.empty() ? "character" : character_name;
+                entry.set("name", Value(name));
+                std::string ext = fs::path(character_model).extension().generic_string();
+                for (char& letter : ext)
+                    letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+                if (ext.empty()) ext = ".pmx";
+                entry.set("file", Value("character" + ext));
+                entry.set("kind", Value(std::string(
+                                   (ext == ".pmx" || ext == ".pmd") ? "pmx" : ext.substr(1))));
+                entry.set("shape_keys", matched);
+                entry.set("unmatched", unmatched);
+                targets.push(entry);
+                target_columns.emplace_back(name, matched);
+            }
+            if (!face_head.empty()) {
+                std::string ext = fs::path(face_head).extension().generic_string();
+                for (char& letter : ext)
+                    letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+                const fs::path staged = staging / ("face_head" + ext);
+                if (fs::is_regular_file(staged, code)) {
+                    Value matched;
+                    Value unmatched;
+                    match_arkit(head_blendshapes(staged), matched, unmatched);
+                    Value entry = Value::object();
+                    entry.set("name", Value("face_head"));
+                    entry.set("file", Value("face_head" + ext));
+                    entry.set("kind", Value(ext.substr(1)));
+                    entry.set("shape_keys", matched);
+                    entry.set("unmatched", unmatched);
+                    targets.push(entry);
+                    target_columns.emplace_back("face_head", matched);
+                }
+            }
+            mapping.set("targets", std::move(targets));
+            // The ARKit -> generated Rigify Human face control table, when staged.
+            if (fs::is_regular_file(staging / "rigify_face_map.json", code)) {
+                Value rigify;
+                std::string rigify_error;
+                if (Value::parse(read_whole(staging / "rigify_face_map.json"), rigify,
+                                 rigify_error) &&
+                    rigify.is_object())
+                    mapping.set("rigify", std::move(rigify));
+            }
+            std::string mapping_error;
+            if (!project::atomic_json((staging / "arkit_mapping.json").generic_string(), mapping,
+                                      mapping_error))
+                std::fprintf(stderr, "bundle: the ARKit mapping was not written: %s\n",
+                             mapping_error.c_str());
+            // The same table as a CSV: one row per ARKit weight, its source channels and the
+            // shape key each target drives.
+            std::ofstream csv(staging / "arkit_mapping.csv", std::ios::binary);
+            if (csv) {
+                csv << "arkit,source,weight";
+                for (const auto& column : target_columns) csv << "," << column.first;
+                csv << "\n";
+                for (const std::string& name : face_arkit::canonical()) {
+                    std::string sources;
+                    std::string weights;
+                    if (gnm_arkit) {
+                        for (const gnm_openxr::ArkitEntry& entry : gnm_openxr::arkit_table()) {
+                            if (entry.arkit != name) continue;
+                            for (const gnm_openxr::ArkitSource& source : entry.sources) {
+                                if (!sources.empty()) sources += ";";
+                                if (!weights.empty()) weights += ";";
+                                sources += source.openxr;
+                                char number[32];
+                                std::snprintf(number, sizeof(number), "%.3f", source.weight);
+                                weights += number;
+                            }
+                            break;
+                        }
+                    } else {
+                        for (const face_arkit::Weight& weight : face_arkit::weights()) {
+                            if (face_arkit::key(weight.name) != face_arkit::key(name)) continue;
+                            if (!sources.empty()) sources += ";";
+                            if (!weights.empty()) weights += ";";
+                            sources += face::names()[static_cast<size_t>(weight.channel)];
+                            char number[32];
+                            std::snprintf(number, sizeof(number), "%.3f", weight.scale);
+                            weights += number;
+                        }
+                    }
+                    csv << name << "," << sources << "," << weights;
+                    for (const auto& column : target_columns) {
+                        const Value* key = column.second.find(name);
+                        csv << "," << (key != nullptr && key->is_string() ? key->text() : "");
+                    }
+                    csv << "\n";
+                }
+            }
+        }
+    }
+
     // -- what the scene builder reads ----------------------------------------
     {
         Value job = Value::object();
@@ -942,9 +1321,29 @@ int main(int argc, char** argv) {
         job.set("world_to_camera", matrix_value(track.data(), 4, 4));
         job.set("K", matrix_value(k, 3, 3));
         job.set("prepend_tpose", Value(prepend_tpose));
+        if (rigify_rig) job.set("rigify_rig", Value(true));
         job.set("video_offset", Value(int64_t{take_begin}));
         job.set("camera_track", bake_camera ? Value("camera.npy") : Value());
         if (!face_arkit_file.empty()) job.set("face_arkit", Value(face_arkit_file));
+        if (gnm_head_staged) {
+            Value head = Value::object();
+            head.set("file", Value("gnm_head.npz"));
+            head.set("frames", Value(int64_t{frames}));
+            // The viewer's layout (workspace.gnmHead): the head is shifted right of the head
+            // bone by `offset` head widths and scaled by `scale`.
+            double offset = 1.0, head_scale = 1.0;
+            if (const Value* workspace = manifest.find("workspace"))
+                if (const Value* layout = workspace->find("gnmHead")) {
+                    if (const Value* value = layout->find("offset"))
+                        if (value->is_number()) offset = value->number();
+                    if (const Value* value = layout->find("scale"))
+                        if (value->is_number() && value->number() > 0.0)
+                            head_scale = value->number();
+                }
+            head.set("offset", Value(offset));
+            head.set("scale", Value(head_scale));
+            job.set("gnm_head", std::move(head));
+        }
         if (fs::is_regular_file(staging / "face_head.glb", code) ||
             fs::is_regular_file(staging / "face_head.vrm", code) ||
             fs::is_regular_file(staging / "face_head.gltf", code) ||
@@ -1032,6 +1431,13 @@ int main(int argc, char** argv) {
         if (with_mesh)
             readme << "Each body is skinned to its skeleton (Armature modifier, one "
                       "vertex group per bone), so bones move the surface.\n";
+        if (gnm_head_staged)
+            readme << "GNM head: the GNM Head v4 mesh, animated by gnm_head.pc2 (Mesh Cache "
+                      "modifier) and laid on the body's head as in the viewport.\n";
+        if (!face_arkit_file.empty())
+            readme << "Face track: face_arkit.json holds the ARKit-52 weights per frame; "
+                      "arkit_mapping.json and arkit_mapping.csv name each weight's source "
+                      "channels and the shape key it drives.\n";
         readme << "Camera movement may include reconstruction error and arbitrary scale; "
                   "it is not measured calibration.\n"
                << "See camera_report.json. Source motion and original camera files were "
@@ -1068,8 +1474,10 @@ int main(int argc, char** argv) {
     }
     if (!fs::is_regular_file(staging / (stem + ".blend"), code))
         return fail("Blender did not save the project");
-    for (const char* name : {"blend-job.json", "blender.log", "camera.npy",
-                             "motion_camera.npz", "face_arkit.json"})
+    // face_arkit.json stays in the bundle: the zip carries the ARKit track and its mapping
+    // table beside the Blender project.
+    for (const char* name : {"blend-job.json", "blender.log", "camera.npy", "motion_camera.npz",
+                             "gnm_head.npz"})
         fs::remove(staging / name, code);
     for (const Actor& actor : actors) {
         if (actor.character_take.empty()) fs::remove(staging / actor.fbx, code);

@@ -690,6 +690,29 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
         buffers.add(stem + "_pairs", [value for item in weights for value in item[:2]],
                     [len(weights), 2], "i32")
 
+        # Shape keys: each key's displacement of the bind mesh, in the same world metres
+        # and split-vertex order as `positions`, so a viewer can apply expression weights
+        # (`face_arkit.json`) to the character. Row 0 (Basis) is zero so a key's row is its
+        # index in `shape_keys`.
+        shape_keys = [key.name for key in mesh.shape_keys.key_blocks] \
+            if mesh.shape_keys is not None else []
+        shape_deltas: list[float] = []
+        if len(shape_keys) > 1:
+            rotation = matrix.to_3x3()
+            blocks = mesh.shape_keys.key_blocks
+            basis = blocks[0].data
+            for key_index in range(len(shape_keys)):
+                if key_index == 0:
+                    shape_deltas.extend([0.0] * (len(vertex_of_split) * 3))
+                    continue
+                block = blocks[key_index].data
+                for original in vertex_of_split:
+                    delta = block[original].co - basis[original].co
+                    world = rotation @ delta
+                    shape_deltas.extend((world.x * scale, world.y * scale, world.z * scale))
+            buffers.add(stem + "_shape_deltas", shape_deltas,
+                        [len(shape_keys), len(vertex_of_split), 3], "f32")
+
         materials = []
         for material in mesh.materials:
             if material is None:
@@ -716,11 +739,12 @@ def collect_meshes(bone_names: list[str], buffers: Buffers, scale: float = 1.0) 
             "vertex_groups": [group.name for group in obj.vertex_groups],
             "materials": materials,
             "matrix_world": [round(float(value), 9) for row in matrix for value in row],
-            "shape_keys": [key.name for key in mesh.shape_keys.key_blocks]
-            if mesh.shape_keys is not None else [],
+            "shape_keys": shape_keys,
             "buffers": {"positions": stem + "_positions", "indices": stem + "_indices",
                         "uv": stem + "_uv", "weights": stem + "_weights",
-                        "pairs": stem + "_pairs", "materials": stem + "_materials"},
+                        "pairs": stem + "_pairs", "materials": stem + "_materials",
+                        **({"shape_deltas": stem + "_shape_deltas"}
+                           if shape_deltas else {})},
             "weights": len(weights),
         })
     return records

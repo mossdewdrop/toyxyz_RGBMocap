@@ -267,6 +267,24 @@ The Python reference has `mocap/retarget/` (Blender-based, Mixamo/VRM/PMX only,
 a reference for *semantics* — offsets, stabilisation, foot calibration — not for
 the UI or the mapping model.
 
+The name rules in `rig_map.cpp` claim a chest / upper chest pair as Spine1 /
+Spine2 (VRM humanoids: Spine → Chest → UpperChest) and a lone chest as Spine2.
+Before 2026-12-25 both `chest` and `upperchest` matched the same slot, so a
+VRoid rig mapped Spine1 and Spine2 to `J_Bip_C_Chest` and left
+`J_Bip_C_UpperChest` unmapped (the chest was driven by the source's Spine2 and
+the upper chest inherited it). The rules now give `upperchest` slot 9 and
+`chest` slot 6 when an upper chest exists.
+
+`retarget_rig`'s rest alignment (the constant rotation that makes a target's
+rest bone direction match the source's before the source rotation is applied)
+now skips the trunk — Spine, Spine1, Spine2 and Neck — as it already skipped
+the multi-branch pelvis and chest. The source's rest spine directions are a
+joint-layout curve (its Spine1→Spine2 leans 21° forward, Neck→Head 37°), not a
+pose its own mesh carries; aligning a VRoid spine bone to it bent the chest
+29° and the neck 31° forward at every frame (MMD neck 41°). The trunk now
+takes the source's world rotations untouched (measured 0.00° offset per slot);
+only the limbs, hands and fingers keep their rest alignment.
+
 ### B.1 Data model
 
 Two files per character, one schema for presets. Both live in the character

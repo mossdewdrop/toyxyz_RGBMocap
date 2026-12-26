@@ -13,11 +13,15 @@ them. One actor gives the reference's single-take project
 skeleton per person, with the body skinned to it when the bundle carries a surface.
 """
 import json
+import math
+import struct
 import sys
 from pathlib import Path
 
 import bpy
 from mathutils import Matrix, Vector
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def progress(current, total, message):
@@ -111,6 +115,39 @@ def apply_face_arkit(meshes, arkit_path, frame_offset):
                     block.keyframe_insert(data_path='value', frame=target_frame)
         total_keyed += len(matched)
     return total_keyed
+
+
+def apply_rigify_face_track(armature, frame_offset, actor):
+    """Key a generated Rigify Human face rig from the ARKit track, when the armature has one."""
+    if not job.get('face_arkit') or not actor.get('face', True):
+        return 0
+    path = folder / 'rigify_face_map.json'
+    if not path.is_file():
+        path = Path(__file__).resolve().parent / 'rigify_face_map.json'
+    if not path.is_file():
+        return 0
+    import rigify_face
+    if not rigify_face.has_rigify_face(armature):
+        return 0
+    return rigify_face.apply_rigify_face(
+        armature, folder / job['face_arkit'], path, frame_offset,
+        log=lambda message: print(message, flush=True))
+
+
+def head_bone_of(armature):
+    """The armature's head bone: an exact `head`/`頭` name first, otherwise the shortest
+    name that contains `head` without being an end/tip helper (`J_Bip_C_Head` for a VRM,
+    `head` for the SMPL body rig, `Head` for Mixamo)."""
+    candidates = []
+    for bone in armature.pose.bones:
+        lowered = bone.name.lower()
+        if lowered in ('head', '頭') or '頭' in bone.name:
+            return bone
+        if 'head' in lowered and not any(word in lowered for word in ('top', 'end', 'tip', 'nub')):
+            candidates.append(bone)
+    if not candidates:
+        return None
+    return min(candidates, key=lambda bone: (len(bone.name), bone.name))
 
 
 def purge_gltf_helper():
@@ -324,6 +361,129 @@ def import_character(actor, first, end, group):
 
 
 HEAD_HINTS = ('Head', 'head', '頭', 'J_Bip_C_Head', 'mixamorig:Head', 'Head_M', 'head_')
+
+# The GNM Head v4 template's head box (metres): the head sits above the neck and the mesh
+# also carries a neck/shoulder bust, so the size is matched on this box, not the whole mesh.
+GNM_HEAD_CENTRE = (0.0, 0.2836, 0.0388)
+GNM_HEAD_HEIGHT = 0.2471
+GNM_HEAD_WIDTH = 0.1828
+
+
+def import_gnm_head(arm, group, start):
+    """The GNM Head v4 mesh with its per-frame expression, laid on the body's head.
+
+    The mesh is the frame-0 canonical vertices (template + identity + expression, no head
+    pose); a PC2 vertex cache carries the world-space vertices of every frame, placed the
+    way the viewport lays the head out: up from hips to head, front from the shoulder line,
+    the head size from the body height, shifted right of the head bone by the layout offset.
+    """
+    info = job.get('gnm_head') or {}
+    path = folder / info.get('file', 'gnm_head.npz')
+    if not path.is_file():
+        return None
+    import numpy as np
+    with np.load(path, allow_pickle=False) as data:
+        canonical = data['vertices'].astype(np.float64)
+        triangles = data['triangles'].astype(np.int64)
+    frames = int(canonical.shape[0])
+    if frames <= 0 or canonical.shape[1] == 0 or triangles.size == 0:
+        return None
+    offset = float(info.get('offset', 1.0))
+    head_scale = float(info.get('scale', 1.0))
+    if not np.isfinite(head_scale) or head_scale <= 0.0:
+        head_scale = 1.0
+
+    def bone(names):
+        for wanted in names:
+            for candidate in arm.pose.bones:
+                if candidate.name.lower() == wanted.lower():
+                    return candidate
+        return None
+
+    head = bone(HEAD_HINTS) or head_bone_of(arm)
+    hips = bone(('Hips', 'Pelvis', '下半身', 'J_Bip_C_Hips', 'mixamorig:Hips'))
+    shoulder_l = bone(('LeftArm', 'LeftShoulder', '左腕', '左肩', 'J_Bip_L_Shoulder',
+                       'J_Bip_L_UpperArm'))
+    shoulder_r = bone(('RightArm', 'RightShoulder', '右腕', '右肩', 'J_Bip_R_Shoulder',
+                       'J_Bip_R_UpperArm'))
+    hip_l = bone(('LeftUpLeg', '左足', 'J_Bip_L_UpperLeg'))
+    hip_r = bone(('RightUpLeg', '右足', 'J_Bip_R_UpperLeg'))
+    if head is None:
+        raise ValueError('the GNM head needs a head bone on the armature')
+
+    cx, cy, cz = GNM_HEAD_CENTRE
+    centre_offset = np.array([cx, cy, cz])
+    placed = np.empty((frames, canonical.shape[1], 3), dtype=np.float64)
+    body_height = None
+    for frame in range(frames):
+        scene.frame_set(start + frame)
+        bpy.context.view_layer.update()
+        matrix = arm.matrix_world
+        head_at = matrix @ head.head
+        if body_height is None:
+            top = max((matrix @ item.head).z for item in arm.pose.bones)
+            body_height = max(0.6, top + 0.16)
+        head_size = max(0.12, body_height * 0.145)
+        up = (head_at - (matrix @ hips.head)) if hips is not None else Vector((0.0, 0.0, 1.0))
+        if up.length < 1e-5:
+            up = Vector((0.0, 0.0, 1.0))
+        up = up.normalized()
+        if shoulder_l is not None and shoulder_r is not None:
+            across = (matrix @ shoulder_r.head) - (matrix @ shoulder_l.head)
+        elif hip_l is not None and hip_r is not None:
+            across = (matrix @ hip_r.head) - (matrix @ hip_l.head)
+        else:
+            across = Vector((1.0, 0.0, 0.0))
+        across = across - up * across.dot(up)
+        if across.length < 1e-5:
+            across = Vector((1.0, 0.0, 0.0))
+        across = across.normalized()
+        front = up.cross(across).normalized()
+        right = up.cross(front).normalized()
+        subject_right = -right
+        k = (head_size * head_scale) / GNM_HEAD_HEIGHT
+        centre = (head_at + up * (0.42 * head_size) +
+                  subject_right * (offset * GNM_HEAD_WIDTH * k))
+        local = (canonical[frame] - centre_offset) * k
+        placed[frame] = (np.array(centre, dtype=np.float64)
+                         + np.array(-subject_right, dtype=np.float64)[None, :] * local[:, 0:1]
+                         + np.array(up, dtype=np.float64)[None, :] * local[:, 1:2]
+                         + np.array(front, dtype=np.float64)[None, :] * local[:, 2:3])
+
+    # The base mesh is frame 0 in world space; the PC2 cache carries every frame's world
+    # positions, so the object itself stays at the origin.
+    mesh = bpy.data.meshes.new('GNM head')
+    mesh.from_pydata(placed[0].tolist(), [], triangles.tolist())
+    mesh.update()
+    for polygon in mesh.polygons:
+        polygon.use_smooth = True
+    obj = bpy.data.objects.new('GNM head', mesh)
+    group.objects.link(obj)
+    material = bpy.data.materials.new('GNM head skin')
+    material.diffuse_color = (0.78, 0.62, 0.5, 1.0)
+    material.use_nodes = True
+    bsdf = material.node_tree.nodes.get('Principled BSDF')
+    if bsdf:
+        bsdf.inputs['Base Color'].default_value = (0.78, 0.62, 0.5, 1.0)
+        bsdf.inputs['Roughness'].default_value = 0.6
+    mesh.materials.append(material)
+    cache = folder / 'gnm_head.pc2'
+    with open(cache, 'wb') as handle:
+        handle.write(b'POINTCACHE2\0')
+        handle.write(struct.pack('<i', 1))
+        handle.write(struct.pack('<i', int(canonical.shape[1])))
+        handle.write(struct.pack('<f', 0.0))
+        handle.write(struct.pack('<f', 1.0))
+        handle.write(struct.pack('<i', frames))
+        handle.write(placed.astype('<f4').tobytes())
+    modifier = obj.modifiers.new('GNM head animation', 'MESH_CACHE')
+    modifier.cache_format = 'PC2'
+    modifier.filepath = '//gnm_head.pc2'
+    modifier.frame_start = float(start)
+    modifier.frame_scale = 1.0
+    scene['RGBMoCap gnm head'] = ('GNM Head v4: %d frames, %d vertices' %
+                                  (frames, canonical.shape[1]))
+    return obj
 WHOLE_BODY_WORDS = ('hips', 'pelvis', 'spine', 'leg', 'thigh', 'shin', 'foot', 'toe',
                     'shoulder', 'clavicle', 'arm', 'hand', 'chest')
 
@@ -571,15 +731,20 @@ rigs = collection('Reference skeletons') if shared else scene.collection
 bodies = collection('Animated bodies') if shared else scene.collection
 character_face = 0
 head_face = 0
+rigify_face_keyed = 0
 head_name = ''
+primary_arm = None
 for index, actor in enumerate(actors):
     progress(index, len(actors), 'Building animated body: ' + actor['name'])
     first = int(actor.get('first', 0))
     end = int(actor.get('end', job['frames']))
     if actor.get('character'):
         model, face_keyed = import_character(actor, first, end, bodies)
+        if primary_arm is None:
+            primary_arm = model
         if face_keyed > 0:
             character_face += face_keyed
+        rigify_face_keyed += apply_rigify_face_track(model, first + start, actor)
         if job.get('face_head'):
             head_keyed, head_file = import_face_head(
                 model, bodies, first + start, actor.get('head_bone'))
@@ -596,6 +761,9 @@ for index, actor in enumerate(actors):
     if len(armatures) != 1:
         raise ValueError('Expected one exported source armature per actor')
     arm = armatures[0]
+    if primary_arm is None:
+        primary_arm = arm
+    rigify_face_keyed += apply_rigify_face_track(arm, first + start, actor)
     for item in imported:
         move(item, rigs)
         item.show_in_front = False
@@ -659,6 +827,10 @@ for index, actor in enumerate(actors):
     obj.parent = arm
     if shared and (first != 0 or end != job['frames']):
         visibility(obj, first + start, end + start)
+
+if job.get('gnm_head') and primary_arm is not None:
+    progress(0, 0, 'Building the GNM head')
+    import_gnm_head(primary_arm, bodies, start)
 
 camera = bpy.data.cameras.new('Source video camera')
 obj = bpy.data.objects.new(camera.name, camera)
@@ -741,13 +913,69 @@ background.frame_method = 'FIT'
 scene['RGBMoCap video start'] = start
 scene['RGBMoCap camera'] = job.get('camera_mode', 'Stored reference camera')
 scene['RGBMoCap video'] = 'Keep video.mp4 next to this Blender project'
-if character_face or head_face:
+rigify_rig = None
+if job.get('rigify_rig'):
+    progress(0, 0, 'Building the Rigify skeleton')
+    import rigify_face as rigify_face_module
+    rigify_rig = rigify_face_module.build_rigify_human('Rigify', 'Rigify')
+    if rigify_rig is not None:
+        scene.frame_set(start)
+        bpy.context.view_layer.update()
+        # Put the rig's head joint on the first actor's head, turned toward the camera,
+        # scaled to the character's own height so the control layout sits on the face.
+        target = None
+        if primary_arm is not None:
+            head_bone = head_bone_of(primary_arm)
+            if head_bone is not None:
+                target = primary_arm.matrix_world @ head_bone.head
+        source_bone = rigify_rig.data.bones.get('ORG-spine.006')
+        if target is not None and source_bone is not None:
+            head_local = source_bone.head_local.copy()
+            scale = 1.0
+            if primary_arm is not None:
+                character_low = min((primary_arm.matrix_world @ bone.head).z
+                                    for bone in primary_arm.pose.bones)
+                rig_low = min(bone.head_local.z for bone in rigify_rig.data.bones)
+                rig_height = head_local.z - rig_low
+                character_height = target.z - character_low
+                if rig_height > 1e-3 and character_height > 1e-3:
+                    scale = max(0.25, min(2.0, character_height / rig_height))
+            yaw = 0.0
+            camera_obj = scene.camera
+            if camera_obj is not None:
+                camera_at = camera_obj.matrix_world.translation
+                dx = camera_at.x - target.x
+                dy = camera_at.y - target.y
+                if dx * dx + dy * dy > 1e-6:
+                    yaw = math.atan2(dx, -dy)
+            rigify_rig.rotation_mode = 'XYZ'
+            rigify_rig.rotation_euler = (0.0, 0.0, yaw)
+            rigify_rig.scale = (scale, scale, scale)
+            rigify_rig.location = target - (Matrix.Rotation(yaw, 3, 'Z') @ (head_local * scale))
+            print('@@RIGIFY placement target=(%.3f, %.3f, %.3f) scale=%.3f yaw=%.1f' % (
+                target.x, target.y, target.z, scale, math.degrees(yaw)), flush=True)
+        if job.get('face_arkit'):
+            map_path = folder / 'rigify_face_map.json'
+            if not map_path.is_file():
+                map_path = Path(__file__).resolve().parent / 'rigify_face_map.json'
+            if map_path.is_file():
+                rigify_face_keyed += rigify_face_module.apply_rigify_face(
+                    rigify_rig, folder / job['face_arkit'], map_path, start,
+                    log=lambda message: print(message, flush=True))
+        scene['RGBMoCap rigify'] = ('Rigify Human: %d bones, %d face controls keyed' %
+                                    (len(rigify_rig.data.bones), rigify_face_keyed))
+        print('@@RIGIFY rig=%s bones=%d controls=%d' % (
+            rigify_rig.name, len(rigify_rig.data.bones), rigify_face_keyed), flush=True)
+
+if character_face or head_face or rigify_face_keyed:
     parts = []
     if character_face:
         parts.append(f'character {character_face} channels')
     if head_face:
         parts.append(f'face head {head_name} {head_face} channels')
-    scene['RGBMoCap face'] = 'ARKit blendshapes keyed: ' + ', '.join(parts)
+    if rigify_face_keyed:
+        parts.append(f'Rigify face {rigify_face_keyed} controls')
+    scene['RGBMoCap face'] = 'ARKit face keyed: ' + ', '.join(parts)
 elif job.get('face_arkit'):
     scene['RGBMoCap face'] = 'ARKit face track present; no shape keys matched'
 if job.get('mesh'):
