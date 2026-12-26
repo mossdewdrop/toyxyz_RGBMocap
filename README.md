@@ -370,7 +370,9 @@ character's head, in one file.
 Those builder scripts run inside Blender (`bpy` comes from Blender itself, so the
 app still needs no Python installation of its own); the engine prepares the bundle
 and invokes Blender headless. The export dialog carries two project options: include
-the skinned mesh, and put every checked person in one project. The exact bundle
+the skinned mesh, and put every checked person in one project; with the GNM face
+backend it also offers the GNM head mesh and a test Rigify Human skeleton (the
+ARKit track keyed onto its face controls). The exact bundle
 layout, scene contents, options, failure handling and build order are in
 [docs/blender-export.md](docs/blender-export.md).
 
@@ -557,14 +559,32 @@ installed layout (`MOCAP_MODEL_DIRS` links only `graphs body_models reid yolo`).
 `face_track --backend gnm` (and the sidebar's backend selector, project option
 `face_backend: "gnm"`) drives the face from Google's
 [GNM Head v4](https://github.com/google/GNM) (Apache-2.0): GLR 729-point
-landmarks, GMR mesh regression, a C++ port of the official fitter
+landmarks (the default `large` model, the reference preset's `vit_large`;
+`--gnm-glr small` is the lightweight one), GMR mesh regression (the
+camera-conditioned graph, fitter intrinsics focal = max(width, height)), the
+reference PnP pose initializer, a C++ port of the official fitter
 (`--gnm-fit` per-frame refinement, `--gnm-calibration` keyframe calibration,
-`--gnm-temporal` chunked temporal fitting, plus the sticky-lips, eyeball and
+`--gnm-temporal` chunked temporal fitting with the reference loss weights,
+optimizer and temporal-term scaling, plus the sticky-lips, eyeball and
 convex-hull anatomical terms), the OpenXR mapper, the post-processors and the
-ARKit-52 / 24-channel exports. The GNM weights are not bundled (`models/` is
-git-ignored); the converted ONNX graphs, shape model, metadata, vertex groups
-and precomputed tables live under `models/graphs/face/gnm/` and are listed in
-`GET /api/models`. See [`docs/gnm-integration.md`](docs/gnm-integration.md) for
+ARKit-52 / 24-channel exports.
+
+The defaults follow the reference video preset: no per-frame refinement stage
+(`face_gnm_fit` 0), 2000 keyframe calibration steps and 2000 temporal steps per
+chunk (`face_gnm_calibration`, `face_gnm_temporal`; the sidebar shows both).
+The stage writes `face_arkit.json` (the 52 ARKit weights, with the blink weight
+rebuilt from the post-trim eyelid closure) and `face_gnm.npz` (identity,
+expression, rotations, translation, OpenXR and ARKit per frame); the viewer draws
+the GNM head and drives a character's ARKit shape keys from that track, and the
+portable Blender bundle carries the GNM head as a point cache (`gnm_head.pc2`),
+the ARKit track with its mapping tables (`arkit_mapping.json` / `.csv`) and, for
+a generated Rigify Human rig, face controls keyed from the same track
+([docs/gnm-rigify-face-mapping.md](docs/gnm-rigify-face-mapping.md)).
+
+The GNM weights are not bundled (`models/` is git-ignored); the converted ONNX
+graphs, shape model, metadata, vertex groups and precomputed tables live under
+`models/graphs/face/gnm/` and are listed in `GET /api/models`. See
+[`docs/gnm-integration.md`](docs/gnm-integration.md) for
 the model files, the TFLite → ONNX conversion, the fitting stages and the
 validation results.
 
@@ -654,7 +674,8 @@ above are what that decision is made from; they are constants in
 
 ```
 docs/                 design notes: build, model conversion, Blender export,
-                      configuration, roadmap
+                      configuration, GNM face backend and Rigify mapping,
+                      roadmap
 build.cmd | build.sh  configure, build and install into dist/
 check.cmd | check.sh  run the Python-parity checks (development)
 native_engine/src/    the engine: server, services, pipeline stages, maths
